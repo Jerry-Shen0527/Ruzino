@@ -1,13 +1,9 @@
 #ifdef GEOM_USD_EXTENSION
 
-#include <openvdb/openvdb.h>
-#include <openvdb/points/PointDataGrid.h>
-#include <openvdb/tools/ParticlesToLevelSet.h>
-#include <openvdb/tools/VolumeToMesh.h>
-
-#include "GCore/Components/MeshComponent.h"
 #include "GCore/Components/PointsComponent.h"
+#include "GCore/GOP.h"
 #include "geom_node_base.h"
+#include "volume_utils.hpp"
 
 NODE_DEF_OPEN_SCOPE
 NODE_DECLARATION_FUNCTION(points_to_mesh)
@@ -16,123 +12,30 @@ NODE_DECLARATION_FUNCTION(points_to_mesh)
     b.add_input<float>("Voxel Size").min(0.1).max(5).default_val(0.5f);
     b.add_output<Geometry>("Mesh");
 }
-using namespace openvdb;
-
-struct WrappingParticleList {
-    using PosType = openvdb::Vec3R;
-    WrappingParticleList(
-        const std::vector<glm::vec3>& points_vertices,
-        const std::vector<float>& points_widths)
-        : points_vertices(points_vertices),
-          points_widths(points_widths)
-    {
-    }
-
-    // Return the total number of particles in the list.
-    // Always required!
-    size_t size() const
-    {
-        return points_vertices.size();
-    }
-
-    // Get the world-space position of the nth particle.
-    // Required by rasterizeSpheres().
-    void getPos(size_t n, Vec3R& xyz) const
-    {
-        auto& point = points_vertices[n];
-        xyz = { point[0], point[1], point[2] };
-    }
-
-    // Get the world-space position and radius of the nth particle.
-    // Required by rasterizeSpheres().
-    void getPosRad(size_t n, Vec3R& xyz, Real& radius) const
-    {
-        radius = points_widths[n];
-        auto& point = points_vertices[n];
-        xyz = { point[0], point[1], point[2] };
-    }
-
-    // Get the world-space position, radius and velocity of the nth particle.
-    // Required by rasterizeTrails().
-    void getPosRadVel(size_t n, Vec3R& xyz, Real& radius, Vec3R& velocity)
-        const;
-
-    const std::vector<glm::vec3>& points_vertices;
-    const std::vector<float>& points_widths;
-};
 
 NODE_EXECUTION_FUNCTION(points_to_mesh)
 {
     auto points_geometry = params.get_input<Geometry>("Points");
-
     auto points = points_geometry.get_const_component<PointsComponent>();
-
     if (!points || points->get_vertices().empty()) {
         return false;
     }
 
+    const std::vector<glm::vec3> vertices = points->get_vertices();
+    const std::vector<float> radii = volume_utils::resolve_point_radii(
+        points->get_width(), vertices.size(), 0.1f);
+
+    // Same rasterizer as points_to_sdf / points_to_volume, then the surface is
+    // extracted from the resulting level set.
+    auto grid = volume_utils::rasterize_points_to_level_set(
+        vertices,
+        radii,
+        params.get_input<float>("Voxel Size"),
+        volume_utils::kDefaultHalfWidth);
+
     auto mesh_geometry = Geometry();
-    auto mesh_component = std::make_shared<MeshComponent>(&mesh_geometry);
-    mesh_geometry.attach_component(mesh_component);
-
-    std::vector<glm::vec3> points_vertices = points->get_vertices();
-    std::vector<float> points_widths = points->get_width();
-    if (points_widths.empty()) {
-        points_widths.resize(points_vertices.size(), 0.1f);
-    }
-
-    std::vector<glm::vec3> mesh_vertices;
-    std::vector<int> mesh_faceVertexCounts;
-    std::vector<int> mesh_faceVertexIndices;
-
-    auto pa = WrappingParticleList(points_vertices, points_widths);
-
-    float voxelSize = params.get_input<float>("Voxel Size");
-    voxelSize = std::clamp(voxelSize, .001f, std::numeric_limits<float>::max());
-    openvdb::FloatGrid::Ptr grid =
-        openvdb::createLevelSet<openvdb::FloatGrid>(voxelSize);
-    openvdb::tools::ParticlesToLevelSet<openvdb::FloatGrid> raster(*grid);
-
-    raster.setGrainSize(1);  // a value of zero disables threading
-    raster.rasterizeSpheres(pa);
-
-    std::vector<openvdb::Vec3s> converted_points;
-    std::vector<openvdb::Vec4I> converted_quads;
-    std::vector<openvdb::Vec3I> converted_triangles;
-
-    openvdb::tools::volumeToMesh(
-        *grid,
-        converted_points,
-        converted_triangles,
-        converted_quads,
-        0.f,
-        0.0f);
-
-    for (auto&& converted_point : converted_points) {
-        mesh_vertices.emplace_back(
-            converted_point[0], converted_point[1], converted_point[2]);
-    }
-
-    for (int i = 0; i < converted_quads.size(); ++i) {
-        mesh_faceVertexCounts.emplace_back(4);
-        // Reverse winding order: CCW -> CW or CW -> CCW
-        mesh_faceVertexIndices.emplace_back(converted_quads[i][0]);
-        mesh_faceVertexIndices.emplace_back(converted_quads[i][3]);
-        mesh_faceVertexIndices.emplace_back(converted_quads[i][2]);
-        mesh_faceVertexIndices.emplace_back(converted_quads[i][1]);
-    }
-
-    for (int i = 0; i < converted_triangles.size(); ++i) {
-        mesh_faceVertexCounts.emplace_back(3);
-        // Reverse winding order: CCW -> CW or CW -> CCW
-        mesh_faceVertexIndices.emplace_back(converted_triangles[i][0]);
-        mesh_faceVertexIndices.emplace_back(converted_triangles[i][2]);
-        mesh_faceVertexIndices.emplace_back(converted_triangles[i][1]);
-    }
-
-    mesh_component->set_vertices(mesh_vertices);
-    mesh_component->set_face_vertex_counts(mesh_faceVertexCounts);
-    mesh_component->set_face_vertex_indices(mesh_faceVertexIndices);
+    volume_utils::make_mesh_component(
+        mesh_geometry, volume_utils::grid_to_mesh_arrays(*grid, 0.0, 0.0));
 
     params.set_output("Mesh", std::move(mesh_geometry));
 
