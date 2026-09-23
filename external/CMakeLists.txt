@@ -159,11 +159,3 @@ if(TARGET autodiff)
         ARCHIVE DESTINATION lib
     )
 endif()
-
-
-# polyscope
-# add_subdirectory(polyscope)
-# set_target_properties(polyscope PROPERTIES ${OUTPUT_DIR})
-# set_target_properties(glad PROPERTIES ${OUTPUT_DIR})
-# set_target_properties(polyscope PROPERTIES FOLDER "ThirdParty")
-# set_target_properties(glad PROPERTIES FOLDER "ThirdParty")

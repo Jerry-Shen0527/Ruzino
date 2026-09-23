@@ -200,7 +200,7 @@ static void UpdateImGuiModifierKeys(
 ImGui_Renderer::ImGui_Renderer(DeviceManager* devManager)
     : IRenderPass(devManager)
 {
-    // 若使用Polyscope，则此时ImGui已经被初始化，不需要再次初始化
+    // 宿主程序可能已经初始化过 ImGui，此时复用已有 context
     if (!ImGui::GetCurrentContext()) {
         ImGui::CreateContext();
         contextInitialized = true;

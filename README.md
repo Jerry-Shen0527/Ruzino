@@ -109,7 +109,7 @@ pip install PyOpenGL PySide6 numpy
 
 -   例如，你可以用已经配置好CMake插件的VS Code打开文件夹，并将CMake插件中的编译器设置为MSVC(如Visual Studio Community 2022 - amd64)。
 
--   你也可以直接用VS打开文件夹，VS会自动进行CMake操作。当CMake操作完成后，就可以在屏幕上方的下拉菜单选择启动项，选择`USTC_CG_polyscope_test`即可点击调试运行。
+-   你也可以直接用VS打开文件夹，VS会自动进行CMake操作。当CMake操作完成后，就可以在屏幕上方的下拉菜单选择启动项，选择`Ruzino`即可点击调试运行。
 
 -   你也可以用CMake Gui打开文件夹，选择生成文件夹为`build`，选择MSVC编译器，点击Configure，然后点击Generate，生成的sln文件即可用VS打开。
 
@@ -187,7 +187,7 @@ python configure.py --all --build_variant Debug
 在构建依赖过程中python可能会缺少一些安装包，通过 pip install ... 安装后再次构建依赖即可
 
 ## 使用方法简介
-打开项目并编译后，运行`USTC_CG_polyscope_test`项目（可执行文件位于`Binaries/Debug`下），可以看到其中包含数个窗口，堆叠在右上角。如图所示：
+打开项目并编译后，运行`Ruzino`项目（可执行文件位于`Binaries/Debug`下），可以看到其中包含数个窗口，堆叠在右上角。如图所示：
 
 ![image-1](images/image_1.png)
 
@@ -199,8 +199,6 @@ python configure.py --all --build_variant Debug
 
 [//]: # ()
 [//]: # (![image-3]&#40;images/image_3.png&#41;)
-
-[//]: # (右击`mesh_0`，选择“Edit”即可打开节点编辑窗口。右击节点编辑窗口，选择并添加节点，例如通过`create_grid`和`write_polyscope`即可创建一个yz平面上的网格，并显示在`Polyscope Renderer`窗口中，转动视角即可看到网格，如图所示：)
 
 [//]: # ()
 [//]: # (![image-4]&#40;images/image_4.png&#41;)

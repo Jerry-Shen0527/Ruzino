@@ -28,14 +28,3 @@ target_link_libraries(Ruzino PUBLIC rzpython)
 target_link_libraries(rz_simulate PUBLIC rzpython)
 target_link_libraries(headless_render PUBLIC rzpython)
 target_link_libraries(py_importer PUBLIC rzpython)
-
-
-if(RUZINO_WITH_POLYSCOPE)
-    target_link_libraries(RUZINO_polyscope PUBLIC polyscope_widget)
-
-    add_dependencies(RUZINO_polyscope geometry_nodes)
-    add_dependencies(RUZINO_polyscope basic_nodes)
-    add_dependencies(RUZINO_polyscope polyscope_nodes)
-    add_dependencies(RUZINO_polyscope optimization)
-
-endif(RUZINO_WITH_POLYSCOPE)

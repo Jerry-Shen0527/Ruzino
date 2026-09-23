@@ -81,7 +81,6 @@ The `build_and_install.py` script supports the following options:
 ### Applications (Required)
 Installed to `<install_prefix>/bin/`:
 - Ruzino.exe
-- USTC_CG_polyscope.exe
 - clear_time_samples.exe
 - headless_geom_node_executor.exe
 - headless_render.exe

@@ -81,7 +81,6 @@ set(_ruzino_own_libs
     stage_listener
     hd_RUZINO
     usdview_widget
-    polyscope_widget
     rzsim
     RZFemBem
     BPM
