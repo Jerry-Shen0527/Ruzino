@@ -23,7 +23,6 @@ process-level singleton):
   emissive_many      5 emissive panels + LightBVH          192x128, 32 spp
   transmission       3 glass spheres (BTDF)                256x256, 32 spp
   complex_materials  MaterialX mixed shading networks      256x256, 32 spp
-  bounce_N           cornell at Max Bounces {2,5,10,20}    128x128, 16 spp
   raster_deferred    rasterize -> deferred direct lighting 256x256, 60 frames
   forest             (script) terrain+scatter+2 instancers 300 trees, 32 spp
   cloud_volume       (script, heavy) procedural volume     320px, gated
@@ -91,8 +90,6 @@ SCENARIOS = [
          env={"FOREST_TREES": "300", "FOREST_SPP": "32", "FOREST_RES": "512"},
          desc="terrain + scatter + 2 tree instancers + dome/distant (heavy)"),
 ]
-# bounce curve expands to bounce_2/5/10/20 after the base cornell scenario
-BOUNCE_CURVE = dict(base="cornell", size=(128, 128), spp=16, bounces=[2, 5, 10, 20])
 # gated behind --include-heavy (long RT dispatches; see memory on cloud freezes)
 HEAVY_SCENARIOS = [
     dict(name="cloud_volume", kind="script",
@@ -155,11 +152,6 @@ def _child(args):
         # accumulate "Max Samples" counts every render() call, warmup included
         _build_render_graph(hydra, args.warmup + args.spp)
 
-        tree = hydra.get_node_system().get_node_tree()
-        pt = next(n for n in tree.nodes if n.ui_name == "PathTracer")
-        executor = hydra.get_node_system().get_node_tree_executor()
-        executor.sync_node_from_external_storage(
-            pt.get_input_socket("Max Bounces"), core.to_meta_any(args.bounces))
         total = args.warmup + args.spp
     else:  # raster
         from test_raster_pipeline import (
@@ -220,7 +212,6 @@ def _run_child(scenario, out_dir, profiled, overrides):
         "--warmup", str(overrides.get("warmup", WARMUP_GRAPH)),
         "--spp", str(overrides.get("spp", scenario.get("spp", 1))),
         "--frames", str(overrides.get("frames", scenario.get("frames", 1))),
-        "--bounces", str(overrides.get("bounces", scenario.get("bounces", 20))),
         "--out-dir", str(out_dir),
     ]
     proc = subprocess.run(cmd, cwd=str(BIN), env=env, capture_output=True,
@@ -292,7 +283,6 @@ def main():
     parser.add_argument("--spp", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--frames", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--warmup", type=int, default=WARMUP_GRAPH, help=argparse.SUPPRESS)
-    parser.add_argument("--bounces", type=int, default=20, help=argparse.SUPPRESS)
     parser.add_argument("--out-dir", default="", help=argparse.SUPPRESS)
     parser.add_argument("--only", default="all",
                         help="comma list of scenario names (see --list)")
@@ -311,11 +301,6 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     scenarios = list(SCENARIOS)
-    for b in BOUNCE_CURVE["bounces"]:
-        scenarios.append(dict(
-            name=f"bounce_{b}", kind="pathtrace", scene=BOUNCE_CURVE["base"],
-            size=BOUNCE_CURVE["size"], spp=BOUNCE_CURVE["spp"], bounces=b,
-            desc=f"cornell Max Bounces={b} (bounce scaling curve)"))
     if args.include_heavy:
         scenarios += HEAVY_SCENARIOS
 

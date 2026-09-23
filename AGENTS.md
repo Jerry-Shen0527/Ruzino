@@ -145,6 +145,18 @@ python scripts/format_and_commit_manager.py
 
 Per-frame accumulation across ticks is driven by the **simulation-zone feedback loop**, not by per-node logic; Python-built zones must use `RuzinoGraph.createSimulationZone()` (bare `createNode` leaves `paired_node` null and silently stops accumulating). Full mechanism, `Node::storage` channels, and the three gates a headless `Stage.tick()` loop must open: `docs/simulation_mechanism.md`.
 
+## Node profiling (per-node timing)
+
+`RZ_NODE_PROFILE=1` enables per-node timing on BOTH executors, emitted as
+single-line JSON on stdout: `[RZ_NODE_PROFILE]` for the render graph
+(cpu_ms + GPU drain_ms per node) and `[RZ_GEOM_PROFILE]` for the geometry
+graph (cpu_ms + `cached` flag per node — cache hits are visible, so a fast
+cook shows why it was fast). Aggregation harnesses:
+`source/tests/perf_render_nodes.py`, `source/tests/perf_geom_nodes.py`.
+Mechanism, caveats (serialized drain = upper-bound frame time;
+`input_values` defeats the geometry cache) and consumption recipes:
+`docs/node_profiling.md`.
+
 ## Character walking demo (gameplay layer)
 
 Third-person walking BOT demo (`source/Runtime/input` + `source/Runtime/character`,
