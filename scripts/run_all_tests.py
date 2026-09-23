@@ -87,6 +87,21 @@ def cpp_to_exe_name(cpp_file: Path) -> str:
         return f"{base_name}_test{exe_suffix}"
 
 
+def exe_name_candidates(cpp_file: Path) -> List[str]:
+    """Exe names a test cpp may build to, in priority order.
+
+    The auto-test wrapper in AddLibrary.cmake names its gtest target
+    "<file stem>_test", so a test file that already ends in _test
+    (e.g. render_delegate_test.cpp) builds as render_delegate_test_test.exe,
+    which cpp_to_exe_name() alone does not predict. Return both spellings
+    and let the caller pick whichever exists on disk.
+    """
+    singular = cpp_to_exe_name(cpp_file)
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    doubled = f"{cpp_file.stem}_test{exe_suffix}"
+    return [singular] if singular == doubled else [singular, doubled]
+
+
 def should_run_test(exe_name: str, test_filter: Optional[str]) -> bool:
     """Check if a test should be run based on filter."""
     if test_filter is None:
@@ -221,18 +236,22 @@ def run_cpp_tests(test_dir: Path, binaries_dir: Path, test_filter: Optional[str]
     failed_tests = []
 
     for cpp_file in cpp_files:
-        exe_name = cpp_to_exe_name(cpp_file)
+        candidates = exe_name_candidates(cpp_file)
 
-        # Apply filter if specified
-        if test_filter and not should_run_test(exe_name, test_filter):
+        # Apply filter if specified (both candidates share the same stem)
+        if test_filter and not should_run_test(candidates[0], test_filter):
             continue
 
+        exe_name = next(
+            (name for name in candidates if (binaries_dir / name).exists()),
+            candidates[0])
         exe_path = binaries_dir / exe_name
 
         print(f"\n--- Running: {exe_name} (from {cpp_file.name}) ---")
 
         if not exe_path.exists():
-            print(f"⚠ SKIPPED: {exe_name} not found in {binaries_dir}")
+            print(f"⚠ SKIPPED: {exe_name} not found in {binaries_dir} "
+                  f"(tried: {', '.join(candidates)})")
             continue
 
         try:
