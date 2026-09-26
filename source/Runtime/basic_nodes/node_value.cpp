@@ -39,5 +39,18 @@ NODE_EXECUTION_FUNCTION(bool)
     return true;
 }
 
+NODE_DECLARATION_FUNCTION(string)
+{
+    b.add_input<std::string>("in_value").default_val("");
+    b.add_output<std::string>("out_value");
+}
+
+NODE_EXECUTION_FUNCTION(string)
+{
+    std::string val(params.get_input<std::string>("in_value").c_str());
+    params.set_output("out_value", val);
+    return true;
+}
+
 NODE_DECLARATION_UI(value);
 NODE_DEF_CLOSE_SCOPE

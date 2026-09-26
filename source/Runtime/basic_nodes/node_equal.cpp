@@ -36,6 +36,12 @@ NODE_EXECUTION_FUNCTION(equal)
         return true;
     }
 
+    if (type == entt::resolve<std::string>()) {
+        params.set_output(
+            "Equal", a.cast<std::string>() == b.cast<std::string>());
+        return true;
+    }
+
     params.set_output("Equal", a == b);
     return true;
 };

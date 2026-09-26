@@ -16,6 +16,24 @@
 RUZINO_NAMESPACE_OPEN_SCOPE
 namespace animation {
 
+namespace {
+    // Snapshot gameplay input into the graph payload so logic nodes can branch
+    // on player input. Identical for every prim cooked in this frame; the stage
+    // owns the process-wide InputState.
+    void fill_input_snapshot(GeomPayload& payload, Stage* stage)
+    {
+        if (!stage) {
+            return;
+        }
+        const auto& input_state = stage->get_input_state();
+        float axis_x = 0.0f;
+        float axis_y = 0.0f;
+        input_state.move_axis(axis_x, axis_y);
+        payload.move_axis = glm::vec2(axis_x, axis_y);
+        payload.run_held = input_state.run_held();
+    }
+}  // namespace
+
 std::once_flag WithDynamicLogicPrim::init_once;
 std::shared_ptr<NodeTreeDescriptor> WithDynamicLogicPrim::node_tree_descriptor =
     nullptr;
@@ -168,6 +186,7 @@ void WithDynamicLogicPrim::update_single_modifier(float delta_time) const
 
     auto& payload = node_tree_executor->get_global_payload<GeomPayload&>();
     payload.delta_time = delta_time;
+    fill_input_snapshot(payload, stage_);
 #ifdef GEOM_USD_EXTENSION
     payload.stage = prim.GetStage();
     payload.prim_path = prim.GetPath();
@@ -291,6 +310,7 @@ void WithDynamicLogicPrim::update_modifier_stack(float delta_time) const
 
         auto& payload = node_tree_executor->get_global_payload<GeomPayload&>();
         payload.delta_time = delta_time;
+        fill_input_snapshot(payload, stage_);
 #ifdef GEOM_USD_EXTENSION
         payload.stage = prim.GetStage();
         payload.prim_path = prim.GetPath();
