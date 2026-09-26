@@ -32,6 +32,19 @@ namespace {
         payload.move_axis = glm::vec2(axis_x, axis_y);
         payload.run_held = input_state.run_held();
     }
+
+    // Gameplay prims (character controllers) tick with the wall clock, not the
+    // timeline: the CharacterControllerSystem is deliberately NOT gated by
+    // should_simulate ("gameplay advances with wall clock even when the
+    // simulation timeline is paused" — Stage::tick), so the brain graph feeding
+    // it intent must be on the same clock. Without this exemption an
+    // interactive session that never presses Play (render_time stays 0) cooks
+    // the brain exactly once and the character stands still forever. Timeline
+    // graphs (accumulating simulation zones) keep the gate.
+    bool cooks_with_wall_clock(const pxr::UsdPrim& prim)
+    {
+        return character::CharacterControllerSystem::is_character_prim(prim);
+    }
 }  // namespace
 
 std::once_flag WithDynamicLogicPrim::init_once;
@@ -175,8 +188,9 @@ void WithDynamicLogicPrim::update_single_modifier(float delta_time) const
     // Get current render time from Stage, update prim's render time
     prim_render_time = stage_->get_render_time();
 
-    // Use this prim's own should_simulate to decide
-    if (!should_simulate())
+    // Use this prim's own should_simulate to decide (gameplay prims are
+    // exempt — see cooks_with_wall_clock)
+    if (!should_simulate() && !cooks_with_wall_clock(prim))
         return;
 
     assert(node_tree);
@@ -292,7 +306,9 @@ void WithDynamicLogicPrim::update_modifier_stack(float delta_time) const
 
     prim_render_time = stage_->get_render_time();
 
-    if (!should_simulate())
+    // Gameplay prims (character controllers) cook with the wall clock —
+    // see cooks_with_wall_clock above.
+    if (!should_simulate() && !cooks_with_wall_clock(prim))
         return;
 
     ensure_modifier_layer();

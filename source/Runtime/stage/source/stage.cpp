@@ -144,6 +144,17 @@ void Stage::tick(float ellapsed_time)
         physics_system_->update(registry_, ellapsed_time);
     }
 
+    // Per-prim dynamic logic (geometry node graphs / modifier stacks).
+    // Drivers are discovered once (seeding + USD notices, see
+    // attach_dynamic_logic) and live as ECS components instead of the
+    // legacy per-frame Traverse + animatable_prims map. Runs BEFORE the
+    // character system: a brain graph on a character prim authors its move
+    // intent here, and the body consumes it in the same tick.
+    for (auto&& [entity, dynamic_logic] :
+         registry_.view<ecs::DynamicLogicComponent>().each()) {
+        dynamic_logic.logic->update(ellapsed_time);
+    }
+
     // Update character controllers (gameplay layer). Runs every tick,
     // independent of the render_time gate: gameplay advances with wall
     // clock even when the simulation timeline is paused.
@@ -154,15 +165,6 @@ void Stage::tick(float ellapsed_time)
             get_modifier_layer(),
             *input_state_,
             ellapsed_time);
-    }
-
-    // Per-prim dynamic logic (geometry node graphs / modifier stacks).
-    // Drivers are discovered once (seeding + USD notices, see
-    // attach_dynamic_logic) and live as ECS components instead of the
-    // legacy per-frame Traverse + animatable_prims map.
-    for (auto&& [entity, dynamic_logic] :
-         registry_.view<ecs::DynamicLogicComponent>().each()) {
-        dynamic_logic.logic->update(ellapsed_time);
     }
 
     // Update global time code

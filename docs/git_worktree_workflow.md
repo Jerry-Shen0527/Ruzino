@@ -154,7 +154,7 @@ worktree 的分支不要长期落后 main：定期 `git merge main`，冲突在 
 
 | 路径 | 分支 | 用途 | 状态 |
 |---|---|---|---|
-| `C:/Users/Jerry/WorkSpace/Ruzino-ecs` | `feature/ecs-object-system` | 对象系统 ECS 化：第一步发现机制 notice 驱动化 + 决策层切片（输入桥 + FSM 节点族，见 `decision_layer.md`） | 已实现，测试全绿，待评审提交 |
+| `C:/Users/Jerry/WorkSpace/Ruzino-ecs` | `feature/ecs-object-system` | 对象系统 ECS 化：发现机制 notice 驱动化 + 决策层（输入桥/FSM 节点族/角色大脑接入/多角色 demo，见 `decision_layer.md`） | 已实现，测试全绿，待评审提交 |
 
 注意：改动含 `source/Editor/geometry` 子模块（geom_payload.hpp 在其中），
 提交时按深度优先先提交子模块再提交根仓库（format_and_commit_manager.py

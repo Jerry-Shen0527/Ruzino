@@ -129,6 +129,35 @@ bool CharacterControllerSystem::is_character_prim(const pxr::UsdPrim& prim)
     return read_attr<bool>(prim, "character:controller", false);
 }
 
+// Brain-graph intent override. A per-prim logic graph on this prim (same
+// prim, `Animatable` + node graph) authors `character:intent*` overs each
+// frame via the output_move_intent node. When present, they REPLACE player
+// input entirely — the brain owns the body. Intent is world-space (identity
+// view frame): camera-relative mapping is a player-input concept.
+namespace {
+    bool read_move_intent(
+        const pxr::UsdPrim& prim,
+        float& axis_x,
+        float& axis_y,
+        bool& run)
+    {
+        auto attr_x = prim.GetAttribute(pxr::TfToken("character:intentMoveX"));
+        if (!attr_x || !attr_x.HasAuthoredValue()) {
+            return false;
+        }
+
+        pxr::VtValue value;
+        if (!attr_x.Get(&value) || !value.IsHolding<float>()) {
+            return false;
+        }
+        axis_x = value.UncheckedGet<float>();
+
+        axis_y = read_attr<float>(prim, "character:intentMoveY", 0.0f);
+        run = read_attr<bool>(prim, "character:intentRun", false);
+        return true;
+    }
+}  // namespace
+
 pxr::SdfPath find_first_character_path(const pxr::UsdStageRefPtr& stage)
 {
     if (!stage)
@@ -206,20 +235,28 @@ void CharacterControllerSystem::update_character(
     if (!component.skeleton || !component.root_prim)
         return;
 
-    // ---- input -> desired velocity (camera-relative, ground plane) -------
+    // ---- input -> desired velocity (ground plane) -------------------------
+    // Priority: brain-graph intent attributes (world-space, override player
+    // input) > player move axis (camera-relative).
     float axis_x = 0.0f, axis_y = 0.0f;
-    input.move_axis(axis_x, axis_y);
-    const pxr::GfVec2f view_forward(
-        input.view_forward_x(), input.view_forward_y());
-    const pxr::GfVec2f view_right(input.view_right_x(), input.view_right_y());
+    bool run_held = input.run_held();
+    pxr::GfVec2f view_forward(input.view_forward_x(), input.view_forward_y());
+    pxr::GfVec2f view_right(input.view_right_x(), input.view_right_y());
+
+    if (read_move_intent(component.root_prim, axis_x, axis_y, run_held)) {
+        view_forward = pxr::GfVec2f(0.0f, 1.0f);
+        view_right = pxr::GfVec2f(1.0f, 0.0f);
+    }
+    else {
+        input.move_axis(axis_x, axis_y);
+    }
 
     pxr::GfVec2f desired_dir = view_forward * axis_y + view_right * axis_x;
     if (desired_dir.GetLength() > 1.0f)
         desired_dir.Normalize();
 
     const float speed_cap =
-        component.move_speed *
-        (input.run_held() ? component.run_multiplier : 1.0f);
+        component.move_speed * (run_held ? component.run_multiplier : 1.0f);
     const pxr::GfVec2f desired_velocity = desired_dir * speed_cap;
 
     // ---- integrate ---------------------------------------------------------
