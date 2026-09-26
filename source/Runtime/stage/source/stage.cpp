@@ -116,8 +116,6 @@ Stage::~Stage()
         stage->GetRootLayer()->Save();
         save_modifier_layer();
     }
-
-    animatable_prims.clear();
 }
 
 void Stage::tick(float ellapsed_time)
@@ -136,10 +134,10 @@ void Stage::tick(float ellapsed_time)
         pending_sun_syncs_.clear();
     }
 
-    // Update animation system
-    if (animation_system_) {
-        animation_system_->update(registry_, ellapsed_time);
-    }
+    // NOTE: ecs::AnimationSystem is intentionally not ticked here — its
+    // AnimationComponent was never populated in production. The live
+    // per-prim driver is DynamicLogicComponent (view loop below);
+    // AnimationSystem stays available for tests.
 
     // Update physics system
     if (physics_system_) {
@@ -158,19 +156,13 @@ void Stage::tick(float ellapsed_time)
             ellapsed_time);
     }
 
-    // Keep legacy animation logic for backward compatibility
-    // (can be migrated to ECS gradually)
-    for (auto&& prim : stage->Traverse()) {
-        if (animation::WithDynamicLogicPrim::is_animatable(prim)) {
-            if (animatable_prims.find(prim.GetPath()) ==
-                animatable_prims.end()) {
-                animatable_prims.emplace(
-                    prim.GetPath(),
-                    std::move(animation::WithDynamicLogicPrim(prim, this)));
-            }
-
-            animatable_prims.at(prim.GetPath()).update(ellapsed_time);
-        }
+    // Per-prim dynamic logic (geometry node graphs / modifier stacks).
+    // Drivers are discovered once (seeding + USD notices, see
+    // attach_dynamic_logic) and live as ECS components instead of the
+    // legacy per-frame Traverse + animatable_prims map.
+    for (auto&& [entity, dynamic_logic] :
+         registry_.view<ecs::DynamicLogicComponent>().each()) {
+        dynamic_logic.logic->update(ellapsed_time);
     }
 
     // Update global time code
@@ -359,9 +351,15 @@ pxr::UsdLuxDomeLight Stage::create_dome_light(const pxr::SdfPath& path) const
 
 void Stage::remove_prim(const pxr::SdfPath& path)
 {
-    if (animatable_prims.find(path) != animatable_prims.end()) {
-        animatable_prims.erase(path);
+    // Drop the entity (with its driver components) up front; the
+    // PrimRemoved notice would perform the same cleanup.
+    auto entity = find_entity_by_path(path);
+    if (entity != entt::null) {
+        registry_.destroy(entity);
+        entity_to_path_.erase(entity);
+        path_to_entity_.erase(path);
     }
+
     stage->RemovePrim(path);  // This operation is in fact not recommended! In
                               // Omniverse applications, they set the prim to
                               // invisible instead of removing it.
@@ -567,13 +565,19 @@ bool Stage::get_prim_time_info(
     pxr::UsdTimeCode& current_time,
     pxr::UsdTimeCode& render_time) const
 {
-    auto it = animatable_prims.find(path);
-    if (it == animatable_prims.end()) {
+    auto it = path_to_entity_.find(path);
+    if (it == path_to_entity_.end()) {
         return false;
     }
 
-    current_time = it->second.get_prim_current_time();
-    render_time = it->second.get_prim_render_time();
+    const auto* component =
+        registry_.try_get<ecs::DynamicLogicComponent>(it->second);
+    if (!component) {
+        return false;
+    }
+
+    current_time = component->logic->get_prim_current_time();
+    render_time = component->logic->get_prim_render_time();
     return true;
 }
 
@@ -581,9 +585,14 @@ void Stage::set_prim_render_time(
     const pxr::SdfPath& path,
     pxr::UsdTimeCode time)
 {
-    auto it = animatable_prims.find(path);
-    if (it != animatable_prims.end()) {
-        it->second.set_prim_render_time(time);
+    auto it = path_to_entity_.find(path);
+    if (it == path_to_entity_.end()) {
+        return;
+    }
+
+    auto* component = registry_.try_get<ecs::DynamicLogicComponent>(it->second);
+    if (component) {
+        component->logic->set_prim_render_time(time);
     }
 }
 
@@ -726,9 +735,6 @@ bool Stage::OpenStage(const std::string& path)
         return false;
     }
 
-    // Clear existing animatable prims
-    animatable_prims.clear();
-
     // Open the new stage
     auto new_stage = pxr::UsdStage::Open(abs_path.string());
     if (!new_stage) {
@@ -747,6 +753,19 @@ bool Stage::OpenStage(const std::string& path)
     // Reset time codes
     current_time_code = pxr::UsdTimeCode(0.0f);
     render_time_code = pxr::UsdTimeCode(0.0f);
+
+    // Reset ECS state: entities/components of the previous stage reference
+    // prims that no longer exist.
+    registry_.clear();
+    entity_to_path_.clear();
+    path_to_entity_.clear();
+
+    // Re-arm notices + discovery seeding. StageListener only receives
+    // notices for the stage instance it was constructed with; without
+    // re-arming, prims of the newly opened stage would never produce
+    // entities (the legacy per-frame Traverse used to mask this).
+    install_stage_listener();
+    seed_dynamic_logic_entities();
 
     spdlog::info("Opened stage: {}", m_stage_path);
     return true;
@@ -865,21 +884,11 @@ void Stage::initialize_ecs_systems()
         std::make_unique<character::CharacterControllerSystem>();
 
     // Initialize StageListener - fully depends on USD notice mechanism
-    if (stage) {
-        stage_listener_ = std::make_unique<StageListener>(stage);
-        stage_listener_->SetPrimAddedCallback(
-            [this](const pxr::UsdPrim& prim) { on_prim_added(prim); });
-        stage_listener_->SetPrimRemovedCallback(
-            [this](const pxr::SdfPath& path) { on_prim_removed(path); });
-        stage_listener_->SetPrimChangedCallback(
-            [this](const pxr::SdfPath& path) {
-                on_prim_changed(path);
-                hosek_sky_maybe_emit(path);
-            });
-        // Don't call CapturePrimSnapshot - fully depend on USD notice mechanism
-        // This way a newly created empty stage won't have any pre-existing
-        // entities
-    }
+    install_stage_listener();
+
+    // Discovery seeding: marked prims loaded from file predate the listener
+    // and would otherwise never be picked up.
+    seed_dynamic_logic_entities();
 
     // HosekWilkieSky sun-rig linkage: notice -> bus -> deferred sync. The
     // subscriber only QUEUES the sky here — mutating the stage inside its
@@ -905,6 +914,89 @@ void Stage::initialize_ecs_systems()
     }
 }
 
+void Stage::install_stage_listener()
+{
+    if (!stage) {
+        return;
+    }
+
+    stage_listener_ = std::make_unique<StageListener>(stage);
+    stage_listener_->SetPrimAddedCallback(
+        [this](const pxr::UsdPrim& prim) { on_prim_added(prim); });
+    stage_listener_->SetPrimRemovedCallback(
+        [this](const pxr::SdfPath& path) { on_prim_removed(path); });
+    stage_listener_->SetPrimChangedCallback([this](const pxr::SdfPath& path) {
+        on_prim_changed(path);
+        hosek_sky_maybe_emit(path);
+    });
+    // Don't call CapturePrimSnapshot - fully depend on USD notice mechanism.
+    // Prims that already exist are picked up by seed_dynamic_logic_entities()
+    // instead.
+}
+
+void Stage::seed_dynamic_logic_entities()
+{
+    if (!stage) {
+        return;
+    }
+
+    // One-time catch-up for prims that predate the listener (loaded from
+    // file); everything created later arrives through on_prim_added /
+    // on_prim_changed.
+    for (const auto& prim : stage->Traverse()) {
+        attach_dynamic_logic(prim);
+        attach_character(prim);
+    }
+}
+
+void Stage::attach_dynamic_logic(const pxr::UsdPrim& prim)
+{
+    if (!prim.IsValid() ||
+        !animation::WithDynamicLogicPrim::is_animatable(prim)) {
+        return;
+    }
+
+    auto entity = find_entity_by_path(prim.GetPath());
+    if (entity == entt::null) {
+        entity = create_entity_from_prim(prim);
+    }
+    if (entity == entt::null ||
+        registry_.all_of<ecs::DynamicLogicComponent>(entity)) {
+        return;
+    }
+
+    registry_.emplace<ecs::DynamicLogicComponent>(entity, prim, this);
+    spdlog::debug(
+        "[Stage] Attached dynamic logic to prim {}",
+        prim.GetPath().GetString());
+}
+
+void Stage::attach_character(const pxr::UsdPrim& prim)
+{
+    if (!character::CharacterControllerSystem::is_character_prim(prim)) {
+        return;
+    }
+
+    auto entity = find_entity_by_path(prim.GetPath());
+    if (entity == entt::null) {
+        entity = create_entity_from_prim(prim);
+    }
+    if (entity == entt::null ||
+        registry_.all_of<character::CharacterControllerComponent>(entity)) {
+        return;
+    }
+
+    auto& component =
+        registry_.emplace<character::CharacterControllerComponent>(entity);
+    component.root_prim = prim;
+    if (character_system_) {
+        character_system_->init_character(component);
+    }
+    spdlog::debug(
+        "[Stage] Attached character controller to prim {}",
+        prim.GetPath().GetString());
+}
+
 // HosekWilkieSky edits ride the same ObjectsChanged notices as everything
 // else; broadcast them on the stage bus for the sun-rig linkage (and any
 // other sky-aware UI). Only the SKY prim is broadcast — the linkage writes
@@ -923,13 +1015,13 @@ void Stage::hosek_sky_maybe_emit(const pxr::SdfPath& path)
 
 void Stage::on_prim_added(const pxr::UsdPrim& prim)
 {
-    // Prevent duplicate creation: check path_to_entity_ map directly
-    if (path_to_entity_.find(prim.GetPath()) != path_to_entity_.end()) {
-        return;
-    }
-
-    // Create entity for newly added prim
+    // Create entity for the newly added prim (idempotent: checks the
+    // path_to_entity_ map internally)
     create_entity_from_prim(prim);
+
+    // Discovery: attach driver components when the new prim is marked.
+    attach_dynamic_logic(prim);
+    attach_character(prim);
 }
 
 void Stage::on_prim_removed(const pxr::SdfPath& path)
@@ -955,6 +1047,11 @@ void Stage::on_prim_changed(const pxr::SdfPath& path)
     if (!prim) {
         return;
     }
+
+    // Discovery: this change may be the one that marks the prim (authoring
+    // `Animatable` or `character:controller`, or adding a node graph).
+    attach_dynamic_logic(prim);
+    attach_character(prim);
 
     // Find or create entity
     auto entity = find_entity_by_path(path);

@@ -2,7 +2,6 @@
 
 #include <entt/entt.hpp>
 #include <memory>
-#include <unordered_map>
 
 #include "api.h"
 #include "character/gait.h"
@@ -47,12 +46,15 @@ struct CHARACTER_API CharacterControllerComponent {
     GaitPose last_written_pose;
 };
 
-// ECS system driving every character in the stage. Called once per tick
-// from Stage::tick with the stage's modifier (session) layer as write
-// target: root/joint transforms are authored there as over specs, so the
-// scene file stays pristine while Hydra picks the new transforms up
-// through ordinary stage change processing — the same mechanism the
-// simulation zone modifiers use.
+// ECS system driving every character in the stage. Discovery is owned by
+// Stage (USD notice callbacks + seeding, see Stage::attach_character), which
+// attaches a CharacterControllerComponent to the shared per-prim entity;
+// update() then ticks every component from a registry view — no per-frame
+// stage traversal. Called once per tick from Stage::tick with the stage's
+// modifier (session) layer as write target: root/joint transforms are
+// authored there as over specs, so the scene file stays pristine while Hydra
+// picks the new transforms up through ordinary stage change processing — the
+// same mechanism the simulation zone modifiers use.
 class CHARACTER_API CharacterControllerSystem {
    public:
     void update(
@@ -67,19 +69,16 @@ class CHARACTER_API CharacterControllerSystem {
     // legacy `Animatable` marker).
     static bool is_character_prim(const pxr::UsdPrim& prim);
 
-   private:
-    entt::entity ensure_entity(
-        entt::registry& registry,
-        const pxr::UsdPrim& prim);
+    // Build rig + tunables for a freshly attached component. Called by
+    // Stage::attach_character right after emplace.
     void init_character(CharacterControllerComponent& component) const;
+
+   private:
     void update_character(
         const pxr::SdfLayerHandle& modifier_layer,
         const input::InputState& input,
         float delta_time,
         CharacterControllerComponent& component) const;
-
-    std::unordered_map<pxr::SdfPath, entt::entity, pxr::SdfPath::Hash>
-        entity_by_path_;
 };
 
 // First character root prim path on the stage (used by the viewport to

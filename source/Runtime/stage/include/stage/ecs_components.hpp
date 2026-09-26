@@ -16,6 +16,11 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 class NodeTree;
 class NodeTreeExecutor;
 class Geometry;
+class Stage;
+
+namespace animation {
+class WithDynamicLogicPrim;
+}
 
 namespace ecs {
 
@@ -67,6 +72,30 @@ struct STAGE_API AnimationComponent {
     mutable bool simulation_begun = false;
 
     AnimationComponent() = default;
+};
+
+// ============================================================================
+// Dynamic Logic Component - Per-prim node-graph driver (ECS-hosted)
+// ============================================================================
+// Owns the animation::WithDynamicLogicPrim driver (NodeTree + executor +
+// modifier stack + per-prim time state) for a prim carrying the `Animatable`
+// marker. Attached by Stage discovery — once via seeding at stage open, then
+// kept current by USD notice callbacks — and ticked by Stage::tick through a
+// registry view, replacing the legacy per-frame Traverse + animatable_prims
+// map.
+//
+// The driver is held behind a unique_ptr with out-of-line special members
+// (defined in ecs_components.cpp): animation.h drags in rznode's private
+// include dirs, which consumers of this header (usdview_widget, ...) do not
+// have.
+struct STAGE_API DynamicLogicComponent {
+    std::unique_ptr<animation::WithDynamicLogicPrim> logic;
+
+    DynamicLogicComponent(const pxr::UsdPrim& prim, Stage* stage);
+    ~DynamicLogicComponent();
+
+    DynamicLogicComponent(DynamicLogicComponent&&) noexcept;
+    DynamicLogicComponent& operator=(DynamicLogicComponent&&) noexcept;
 };
 
 // ============================================================================

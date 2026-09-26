@@ -22,9 +22,6 @@
 #include "stage/ecs_systems.hpp"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
-namespace animation {
-class WithDynamicLogicPrim;
-}
 
 class STAGE_API Stage {
    public:
@@ -212,14 +209,6 @@ class STAGE_API Stage {
     template<typename T>
     T create_prim(const pxr::SdfPath& path, const std::string& baseName) const;
 
-    // Legacy animatable_prims for backward compatibility (can be migrated
-    // gradually)
-    std::unordered_map<
-        pxr::SdfPath,
-        animation::WithDynamicLogicPrim,
-        pxr::SdfPath::Hash>
-        animatable_prims;
-
     // ========================================================================
     // ECS Members
     // ========================================================================
@@ -269,6 +258,20 @@ class STAGE_API Stage {
     void on_prim_added(const pxr::UsdPrim& prim);
     void on_prim_removed(const pxr::SdfPath& path);
     void on_prim_changed(const pxr::SdfPath& path);
+
+    // ECS discovery: attach driver components to marked prims. Seeding runs
+    // once per stage open (prims that predate the listener); notices keep it
+    // current afterwards. `Animatable` prims get DynamicLogicComponent,
+    // `character:controller` prims get CharacterControllerComponent — both on
+    // the shared entity<->path mapping.
+    void seed_dynamic_logic_entities();
+    void attach_dynamic_logic(const pxr::UsdPrim& prim);
+    void attach_character(const pxr::UsdPrim& prim);
+
+    // (Re)create the StageListener for the current UsdStage. Notices only
+    // fire for the stage instance the listener was constructed with, so
+    // OpenStage must re-arm it after swapping the stage.
+    void install_stage_listener();
 
     // Broadcast HosekWilkieSky edits on events_ (sun-rig linkage trigger)
     void hosek_sky_maybe_emit(const pxr::SdfPath& path);

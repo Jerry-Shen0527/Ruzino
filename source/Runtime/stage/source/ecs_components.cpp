@@ -3,9 +3,29 @@
 #include <pxr/usd/usdGeom/mesh.h>
 
 #include "GCore/usd_extension.h"
+#include "stage/animation.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 namespace ecs {
+
+// ============================================================================
+// DynamicLogicComponent - out-of-line special members (see header comment)
+// ============================================================================
+
+DynamicLogicComponent::DynamicLogicComponent(
+    const pxr::UsdPrim& prim,
+    Stage* stage)
+    : logic(std::make_unique<animation::WithDynamicLogicPrim>(prim, stage))
+{
+}
+
+DynamicLogicComponent::~DynamicLogicComponent() = default;
+
+DynamicLogicComponent::DynamicLogicComponent(DynamicLogicComponent&&) noexcept =
+    default;
+
+DynamicLogicComponent& DynamicLogicComponent::operator=(
+    DynamicLogicComponent&&) noexcept = default;
 
 // ============================================================================
 // UsdPrimComponent sync method implementation

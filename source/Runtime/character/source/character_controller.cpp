@@ -147,35 +147,14 @@ void CharacterControllerSystem::update(
     const input::InputState& input,
     float delta_time)
 {
-    if (!stage)
-        return;
+    // Discovery lives in Stage (notice callbacks + seeding); this system
+    // only ticks components.
+    (void)stage;
 
-    for (pxr::UsdPrim prim : stage->Traverse()) {
-        if (!is_character_prim(prim))
-            continue;
-
-        entt::entity entity = ensure_entity(registry, prim);
-        auto& component = registry.get<CharacterControllerComponent>(entity);
+    for (auto&& [entity, component] :
+         registry.view<CharacterControllerComponent>().each()) {
         update_character(modifier_layer, input, delta_time, component);
     }
-}
-
-entt::entity CharacterControllerSystem::ensure_entity(
-    entt::registry& registry,
-    const pxr::UsdPrim& prim)
-{
-    auto it = entity_by_path_.find(prim.GetPath());
-    if (it != entity_by_path_.end() && registry.valid(it->second) &&
-        registry.all_of<CharacterControllerComponent>(it->second)) {
-        return it->second;
-    }
-
-    entt::entity entity = registry.create();
-    auto& component = registry.emplace<CharacterControllerComponent>(entity);
-    component.root_prim = prim;
-    init_character(component);
-    entity_by_path_[prim.GetPath()] = entity;
-    return entity;
 }
 
 void CharacterControllerSystem::init_character(
