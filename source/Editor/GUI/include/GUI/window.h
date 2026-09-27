@@ -58,6 +58,10 @@ class GUI_API Window {
         std::function<void()> callback);
     void trigger_menu_action(const std::string& action_name);
 
+    // Rebuild the default dock layout on the next frame (Window menu →
+    // Reset Layout).
+    void request_layout_reset();
+
     void close();
 
     // Gameplay input plumbing: the window layer publishes every raw

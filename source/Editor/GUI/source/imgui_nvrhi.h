@@ -51,6 +51,7 @@ SOFTWARE.
 #include <nvrhi/nvrhi.h>
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #define RESOURCE_ALLOCATOR_STATIC_ONLY
@@ -67,7 +68,6 @@ struct ImGui_NVRHI {
     nvrhi::ShaderHandle pixelShader;
     nvrhi::InputLayoutHandle shaderAttribLayout;
 
-    nvrhi::TextureHandle fontTexture;
     nvrhi::SamplerHandle fontSampler;
 
     nvrhi::BufferHandle vertexBuffer;
@@ -96,11 +96,23 @@ struct ImGui_NVRHI {
         size_t reallocateSize,
         bool isIndexBuffer);
 
-    bool createFontTexture(nvrhi::ICommandList* commandList);
+    // Dear ImGui 1.92 dynamic-texture support (io.BackendFlags
+    // RendererHasTextures): fonts rasterize glyphs on demand and the backend
+    // honors create/update/destroy requests through these. Keyed by the
+    // ImTextureData that requested the texture.
+    void ProcessTextureRequests();
+    void UploadTexturePixels(
+        nvrhi::ICommandList* commandList,
+        const ImTextureData* tex,
+        const nvrhi::TextureHandle& texture);
+    bool createFontSampler();
 
     nvrhi::IGraphicsPipeline* getPSO(nvrhi::IFramebuffer* fb);
     nvrhi::BindingSetHandle getBindingSet(nvrhi::ITexture* texture);
     bool updateGeometry(nvrhi::ICommandList* commandList);
+
+    std::unordered_map<const ImTextureData*, nvrhi::TextureHandle> textures_;
+    std::vector<uint32_t> scratch_rgba_;
 
     ResourceAllocator resource_allocator_;
 };

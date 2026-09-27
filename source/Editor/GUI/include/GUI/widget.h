@@ -12,14 +12,28 @@ class Window;
 
 class GUI_API IWidget {
    public:
-    IWidget()
-    {
-    }
+    IWidget();
     virtual ~IWidget();
     virtual bool BuildUI() = 0;
     virtual bool borderless()
     {
         return false;
+    }
+
+    // Content-based stable window id (e.g. a file or prim path). Widgets that
+    // can have several simultaneous instances should set this so the window
+    // name stays identical across sessions — that is what makes imgui.ini
+    // restore their docking layout and what register_widget dedups on.
+    // Without it the name falls back to a per-run instance serial.
+    void set_unique_id(const std::string& id)
+    {
+        unique_id_ = id;
+    }
+
+    // Close the widget on the next frame (equivalent to clicking the X).
+    void RequestClose()
+    {
+        is_open = false;
     }
 
     virtual void SetCallBack(const std::function<void(Window*, IWidget*)>&);
@@ -69,6 +83,12 @@ class GUI_API IWidget {
     ImDrawList* draw_list;
     ImVec2 window_pos;
     bool is_focused = false;
+
+    // Stable window identity: unique_id_ when the widget has content to key
+    // on, otherwise the construction serial (deterministic within a run, so
+    // register_widget dedup keeps working; see GetWindowUniqueName).
+    std::string unique_id_;
+    unsigned instance_serial_ = 0;
 
     virtual void FirstUseEver() const;
 

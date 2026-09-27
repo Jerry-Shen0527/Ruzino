@@ -31,7 +31,8 @@ static bool is_headless()
 
 TEST(CreateRHI, window)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -70,7 +71,8 @@ class WidgetFactory : public IWidgetFactory {
 
 TEST(CreateRHI, widget_factory)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -86,7 +88,8 @@ TEST(CreateRHI, widget_factory)
 
 TEST(CreateRHI, widget)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -102,7 +105,8 @@ TEST(CreateRHI, widget)
 
 TEST(CreateRHI, multiple_widgets)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -145,7 +149,8 @@ class FileWidget : public IWidget {
 
 TEST(FileDialog, create_dialog)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -160,7 +165,8 @@ TEST(FileDialog, create_dialog)
 
 TEST(ImageWidget, red_texture)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
 #if RUZINO_WITH_CUDA
     // Initialize RHI and CUDA
     RHI::init(true);
@@ -282,7 +288,8 @@ TEST(ImageWidget, red_texture)
 
 TEST(TextEditor, basic_editor)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -297,7 +304,8 @@ TEST(TextEditor, basic_editor)
 
 TEST(TextEditor, advanced_features)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -341,7 +349,8 @@ int main() {
 
 TEST(TextEditor, xml_support)
 {
-    if (is_headless()) GTEST_SKIP() << "Skipping: headless environment";
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
     Window window;
     window.register_function_after_frame([](Window* window) {
         static int frame_count = 0;
@@ -378,4 +387,50 @@ TEST(TextEditor, xml_support)
 
     window.register_widget(std::move(xml_editor));
     window.run();
+}
+
+namespace {
+// Draws a string that needs the merged CJK fallback font (Chinese, Japanese,
+// Korean glyphs are absent from Segoe UI/SFNS).
+class CjkTextWidget : public IWidget {
+   public:
+    bool BuildUI() override
+    {
+        ImGui::TextUnformatted(
+            reinterpret_cast<const char*>(u8"中文テスト 한글"));
+        return true;
+    }
+};
+}  // namespace
+
+TEST(Fonts, dynamic_texture_backend_and_cjk_render)
+{
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
+    Window window;
+
+    ImGuiIO& io = ImGui::GetIO();
+    // The nvrhi backend must run the 1.92 dynamic-texture path (glyphs
+    // rasterized on demand); this is what lets the merged CJK fallback work
+    // without pre-building a huge atlas.
+    ASSERT_TRUE(io.BackendFlags & ImGuiBackendFlags_RendererHasTextures);
+
+    window.register_widget(std::make_unique<CjkTextWidget>());
+    window.register_function_after_frame([](Window* window) {
+        static int frame_count = 0;
+        if (++frame_count > 100) {
+            window->close();
+        }
+    });
+    window.run();
+
+    // The backend must have honored the atlas request through the platform
+    // texture list — that list stays empty on a legacy one-shot backend.
+    bool atlas_created = false;
+    for (ImTextureData* tex : ImGui::GetPlatformIO().Textures) {
+        if (tex->Status == ImTextureStatus_OK && tex->Width > 0) {
+            atlas_created = true;
+        }
+    }
+    EXPECT_TRUE(atlas_created);
 }

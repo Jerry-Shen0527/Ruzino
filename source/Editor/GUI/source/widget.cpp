@@ -2,11 +2,31 @@
 
 #include "GUI/widget.h"
 
+#include <atomic>
+
 #include "RHI/DeviceManager/DeviceManager.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
+
+namespace {
+// Construction-order serial, used as the window-id fallback for widgets
+// without content to key on. Deterministic within a run (unlike a pointer),
+// so names stay valid for register_widget dedup and don't pile up one new
+// imgui.ini entry per session.
+std::atomic<unsigned>& NextWidgetSerial()
+{
+    static std::atomic<unsigned> counter = 0;
+    return counter;
+}
+}  // namespace
+
+IWidget::IWidget()
+{
+    instance_serial_ = NextWidgetSerial()++;
+}
+
 bool IWidget::Begin()
 {
     FirstUseEver();
@@ -110,7 +130,11 @@ unsigned IWidget::Height() const
 void IWidget::FirstUseEver() const
 {
     ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(40, 40), ImGuiCond_FirstUseEver);
+    // Cascade new windows instead of stacking them all on the same spot; the
+    // serial is fixed per instance so the offset is stable from frame to
+    // frame (FirstUseEver makes the call a no-op after the first one).
+    const float offset = 40.0f + 28.0f * float(instance_serial_ % 12);
+    ImGui::SetNextWindowPos(ImVec2(offset, offset), ImGuiCond_FirstUseEver);
 }
 
 const char* IWidget::GetWindowName()
@@ -120,8 +144,11 @@ const char* IWidget::GetWindowName()
 
 std::string IWidget::GetWindowUniqueName()
 {
-    return GetWindowName() + std::string("##") +
-           std::to_string(reinterpret_cast<uint64_t>(this));
+    if (!unique_id_.empty()) {
+        return std::string(GetWindowName()) + "##" + unique_id_;
+    }
+    return std::string(GetWindowName()) + "##" +
+           std::to_string(instance_serial_);
 }
 
 ImGuiWindowFlags IWidget::GetWindowFlag()
@@ -137,12 +164,12 @@ void IWidget::SetWindow(Window* window)
 void IWidget::SetStatus()
 {
     size_changed = false;
+    is_focused = ImGui::IsWindowFocused();
     if (width != static_cast<unsigned>(ImGui::GetWindowWidth()) ||
         height != static_cast<unsigned>(ImGui::GetWindowHeight())) {
         size_changed = true;
         width = static_cast<unsigned>(ImGui::GetWindowWidth());
         height = static_cast<unsigned>(ImGui::GetWindowHeight());
-        is_focused = ImGui::IsWindowFocused();
     }
 }
 

@@ -4,9 +4,12 @@
 #define VULKAN_HPP_DISPATCH_LOADER_DYNAMIC 1
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <RHI/rhi.hpp>
 #include <any>
+#include <cstdlib>
+#include <filesystem>
 #include <format>
 
 #include "GUI/ImGuiFileDialog.h"
@@ -15,6 +18,128 @@
 #include "imgui_renderer.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
+
+namespace {
+
+// Window panel names the default layout refers to: the two stage panels
+// (StageViewerWidget / InspectorWidget) and the renderer viewport
+// (UsdviewEngine). New always-on panels should be docked here too.
+constexpr const char* kPanelStageViewer = "Stage Viewer";
+constexpr const char* kPanelInspector = "Inspector";
+constexpr const char* kPanelHydraRenderer = "Hydra Renderer";
+constexpr const char* kPanelAnimation = "Animation";
+
+// Default dock layout: left column (Stage Viewer over Inspector), renderer
+// viewport in the center, editor area along the bottom. Runs only when the
+// dockspace has no settings yet (first run / wiped ini) or after an explicit
+// Reset Layout, so a user's saved arrangement always wins.
+void BuildDefaultDockLayout(ImGuiID dockspace_id, const ImVec2& size)
+{
+    for (const char* panel : { kPanelStageViewer,
+                               kPanelInspector,
+                               kPanelHydraRenderer,
+                               kPanelAnimation }) {
+        ImGui::ClearWindowSettings(panel);
+    }
+
+    ImGui::DockBuilderRemoveNode(dockspace_id);
+    ImGui::DockBuilderAddNode(
+        dockspace_id,
+        ImGuiDockNodeFlags_DockSpace | ImGuiDockNodeFlags_PassthruCentralNode);
+    ImGui::DockBuilderSetNodeSize(dockspace_id, size);
+
+    ImGuiID main_id = dockspace_id;
+    ImGuiID left_id = ImGui::DockBuilderSplitNode(
+        main_id, ImGuiDir_Left, 0.20f, nullptr, &main_id);
+    ImGuiID bottom_id = ImGui::DockBuilderSplitNode(
+        main_id, ImGuiDir_Down, 0.32f, nullptr, &main_id);
+    ImGuiID left_top_id = ImGui::DockBuilderSplitNode(
+        left_id, ImGuiDir_Up, 0.55f, nullptr, &left_id);
+
+    ImGui::DockBuilderDockWindow(kPanelStageViewer, left_top_id);
+    ImGui::DockBuilderDockWindow(kPanelInspector, left_id);
+    ImGui::DockBuilderDockWindow(kPanelHydraRenderer, main_id);
+    ImGui::DockBuilderDockWindow(kPanelAnimation, bottom_id);
+    ImGui::DockBuilderFinish(dockspace_id);
+}
+
+// Fonts and theme. Runs before ImGui_Renderer::Init(); with the
+// RendererHasTextures backend (see imgui_nvrhi) glyphs rasterize on demand,
+// so fonts can be added freely — including a merged CJK fallback with no
+// glyph-range limits. dpi_scale sizes the font and metrics; it is 1.0 while
+// the process is DPI-unaware (RHI default) and becomes meaningful whenever
+// DeviceCreationParameters::enablePerMonitorDPI is turned on.
+void SetupImGuiFontsAndStyle(float dpi_scale)
+{
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.ChildRounding = 6.0f;
+    style.FrameRounding = 4.0f;
+    style.PopupRounding = 6.0f;
+    style.GrabRounding = 4.0f;
+    style.TabRounding = 6.0f;
+    style.ScrollbarRounding = 8.0f;
+    style.ScaleAllSizes(dpi_scale);
+
+    // Prefer a real UI font over the 13px built-in bitmap; falls back to the
+    // default wherever these files don't exist.
+    ImGuiIO& io = ImGui::GetIO();
+    const float font_size = 16.0f * dpi_scale;
+    bool have_main_font = false;
+    for (const char* candidates :
+         { "C:/Windows/Fonts/segoeui.ttf", "/System/Library/Fonts/SFNS.ttf" }) {
+        if (std::filesystem::exists(candidates) &&
+            io.Fonts->AddFontFromFileTTF(candidates, font_size)) {
+            have_main_font = true;
+            break;
+        }
+    }
+    if (!have_main_font) {
+        io.Fonts->AddFontDefault();
+    }
+
+    // Merged CJK fallback so Chinese/Japanese/Korean text (e.g. console and
+    // log output) renders instead of showing '?'.
+    ImFontConfig merge_config;
+    merge_config.MergeMode = true;
+    for (const char* candidates : { "C:/Windows/Fonts/msyh.ttc",
+                                    "/System/Library/Fonts/PingFang.ttc" }) {
+        if (std::filesystem::exists(candidates) &&
+            io.Fonts->AddFontFromFileTTF(
+                candidates, font_size, &merge_config)) {
+            break;
+        }
+    }
+}
+
+// Keep the layout file independent of the working directory (running from
+// Binaries/Release vs elsewhere used to silently lose the layout), and out of
+// the way of test executables that used to pollute a shared cwd-level ini.
+std::string MakeIniFilename()
+{
+    if (const char* override_path = std::getenv("RZ_IMGUI_INI")) {
+        return override_path;
+    }
+    namespace fs = std::filesystem;
+    std::string base;
+    if (const char* local_appdata = std::getenv("LOCALAPPDATA")) {
+        base = local_appdata;
+    }
+    else if (const char* home = std::getenv("HOME")) {
+        base = home;
+    }
+    if (base.empty()) {
+        return "imgui.ini";
+    }
+    fs::path dir =
+        fs::path(base) / (std::getenv("LOCALAPPDATA") ? "Ruzino" : ".ruzino");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return (dir / "imgui.ini").string();
+}
+
+}  // namespace
 
 class DockingImguiRenderer final : public ImGui_Renderer {
     friend class Window;
@@ -54,6 +179,7 @@ class DockingImguiRenderer final : public ImGui_Renderer {
     Window* window_;
     std::vector<std::function<void(Window*)>> callbacks_before_frame_;
     std::vector<std::function<void(Window*)>> callbacks_after_frame_;
+    bool layout_reset_requested_ = false;
 
     struct MenuNode {
         std::unordered_map<std::string, std::unique_ptr<MenuNode>> children;
@@ -254,7 +380,48 @@ void DockingImguiRenderer::drawMenuBar()
             ImGui::EndMenu();
         }
 
-        recursive_draw(menu_tree);
+        // Window menu: reset the layout, close alive panels, and open the
+        // panels registered as factories under {"Window", ...}.
+        if (ImGui::BeginMenu("Window")) {
+            if (ImGui::MenuItem("Reset Layout")) {
+                window_->request_layout_reset();
+            }
+            ImGui::Separator();
+            for (auto& widget : widgets_) {
+                if (!widget) {
+                    continue;
+                }
+                std::string label = widget->GetWindowUniqueName();
+                const auto separator = label.find("##");
+                if (separator != std::string::npos) {
+                    label.resize(separator);
+                }
+                if (label.empty()) {
+                    label = "Widget";
+                }
+                if (ImGui::MenuItem(label.c_str(), nullptr, widget->IsOpen())) {
+                    widget->RequestClose();
+                }
+            }
+            const auto window_entries = menu_tree.children.find("Window");
+            if (window_entries != menu_tree.children.end()) {
+                ImGui::Separator();
+                recursive_draw(*window_entries->second);
+            }
+            ImGui::EndMenu();
+        }
+
+        // Everything else registered by the app (e.g. "Tools"); the "Window"
+        // subtree was already folded into the Window menu above.
+        for (auto& [name, child] : menu_tree.children) {
+            if (name == "Window") {
+                continue;
+            }
+            if (ImGui::BeginMenu(name.c_str())) {
+                recursive_draw(*child);
+                ImGui::EndMenu();
+            }
+        }
 
         ImGui::PopStyleVar(2);
         ImGui::EndMenuBar();
@@ -299,6 +466,14 @@ void DockingImguiRenderer::buildUI()
 
     ImGui::PopStyleVar(2);
     ImGuiID dockspace_id = ImGui::GetID("MyDockSpace");
+
+    // Apply the default layout when there is nothing saved for this dockspace
+    // (fresh ini) or after an explicit reset; an existing ini layout wins.
+    if (layout_reset_requested_ ||
+        ImGui::DockBuilderGetNode(dockspace_id) == nullptr) {
+        layout_reset_requested_ = false;
+        BuildDefaultDockLayout(dockspace_id, viewport->WorkSize);
+    }
 
     ImGui::DockSpace(
         dockspace_id,
@@ -399,11 +574,21 @@ Window::Window()
 
     auto manager = RHI::internal::get_device_manager();
     imguiRenderPass = std::make_unique<DockingImguiRenderer>(this, manager);
-    imguiRenderPass->Init(std::make_shared<ShaderFactory>());
 
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    ImGui::StyleColorsDark();
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+
+    // The ini must be pinned before the first frame, and the font must be
+    // added before Init() runs.
+    static std::string ini_filename = MakeIniFilename();
+    io.IniFilename = ini_filename.c_str();
+
+    float dpi_scale_x = 1.0f, dpi_scale_y = 1.0f;
+    manager->GetDPIScaleInfo(dpi_scale_x, dpi_scale_y);
+    SetupImGuiFontsAndStyle(dpi_scale_x);
+
+    imguiRenderPass->Init(std::make_shared<ShaderFactory>());
 
     manager->AddRenderPassToBack(imguiRenderPass.get());
 }
@@ -536,6 +721,11 @@ void Window::trigger_menu_action(const std::string& action_name)
     if (it != menu_actions_.end()) {
         it->second();
     }
+}
+
+void Window::request_layout_reset()
+{
+    imguiRenderPass->layout_reset_requested_ = true;
 }
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

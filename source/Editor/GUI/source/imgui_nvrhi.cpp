@@ -51,6 +51,8 @@ SOFTWARE.
 #include <spdlog/spdlog.h>
 #include <stddef.h>
 
+#include <cstring>
+
 #include "RHI/ShaderFactory/shader.hpp"
 
 const char* vertex_shader_source = R"(
@@ -121,51 +123,86 @@ struct VERTEX_CONSTANT_BUFFER {
     float mvp[4][4];
 };
 
-bool ImGui_NVRHI::createFontTexture(nvrhi::ICommandList* commandList)
+bool ImGui_NVRHI::createFontSampler()
 {
-    ImGuiIO& io = ImGui::GetIO();
-    unsigned char* pixels;
-    int width, height;
+    const auto desc = nvrhi::SamplerDesc()
+                          .setAllAddressModes(nvrhi::SamplerAddressMode::Wrap)
+                          .setAllFilters(true);
 
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    fontSampler = renderer->createSampler(desc);
+    return fontSampler != nullptr;
+}
 
-    {
-        nvrhi::TextureDesc desc;
-        desc.width = width;
-        desc.height = height;
-        desc.format = nvrhi::Format::RGBA8_UNORM;
-        desc.debugName = "ImGui font texture";
-
-        fontTexture = renderer->createTexture(desc);
-
-        commandList->beginTrackingTextureState(
-            fontTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::Common);
-
-        if (fontTexture == nullptr)
-            return false;
-
-        commandList->writeTexture(fontTexture, 0, 0, pixels, width * 4);
-
-        commandList->setPermanentTextureState(
-            fontTexture, nvrhi::ResourceStates::ShaderResource);
-        commandList->commitBarriers();
-
-        io.Fonts->SetTexID(reinterpret_cast<ImTextureID>(fontTexture.Get()));
+// Expand ImGui's texture data to RGBA32 (white RGB, coverage in alpha) so the
+// pixel shader keeps sampling .rgba unchanged, whether ImGui requested an
+// Alpha8 atlas (the default with RendererHasTextures) or an RGBA32 one.
+void ImGui_NVRHI::UploadTexturePixels(
+    nvrhi::ICommandList* commandList,
+    const ImTextureData* tex,
+    const nvrhi::TextureHandle& texture)
+{
+    const size_t pixel_count = size_t(tex->Width) * size_t(tex->Height);
+    scratch_rgba_.resize(pixel_count);
+    if (tex->Format == ImTextureFormat_Alpha8) {
+        const uint8_t* src = tex->Pixels;
+        for (size_t i = 0; i < pixel_count; ++i) {
+            scratch_rgba_[i] = 0x00FFFFFFu | (uint32_t(src[i]) << 24);
+        }
     }
-
-    {
-        const auto desc =
-            nvrhi::SamplerDesc()
-                .setAllAddressModes(nvrhi::SamplerAddressMode::Wrap)
-                .setAllFilters(true);
-
-        fontSampler = renderer->createSampler(desc);
-
-        if (fontSampler == nullptr)
-            return false;
+    else {
+        memcpy(
+            scratch_rgba_.data(), tex->Pixels, pixel_count * sizeof(uint32_t));
     }
+    commandList->writeTexture(
+        texture, 0, 0, scratch_rgba_.data(), tex->Width * sizeof(uint32_t));
+}
 
-    return true;
+// Dear ImGui 1.92 dynamic-texture path: glyphs are rasterized on demand
+// (full CJK coverage etc.) and show up as create/update/destroy requests on
+// the platform texture list. Atlas updates are rare, so every change
+// recreates the GPU texture — no partial-update barrier handling needed.
+void ImGui_NVRHI::ProcessTextureRequests()
+{
+    ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
+    for (ImTextureData* tex : platform_io.Textures) {
+        if (tex->Status == ImTextureStatus_WantCreate ||
+            tex->Status == ImTextureStatus_WantUpdates) {
+            nvrhi::TextureDesc desc;
+            desc.width = tex->Width;
+            desc.height = tex->Height;
+            desc.format = nvrhi::Format::RGBA8_UNORM;
+            desc.debugName = "ImGui texture";
+            nvrhi::TextureHandle texture = renderer->createTexture(desc);
+            if (!texture) {
+                spdlog::error(
+                    "ImGui_NVRHI: failed to create {}x{} texture",
+                    tex->Width,
+                    tex->Height);
+                continue;
+            }
+
+            m_commandList->beginTrackingTextureState(
+                texture, nvrhi::AllSubresources, nvrhi::ResourceStates::Common);
+            UploadTexturePixels(m_commandList, tex, texture);
+            m_commandList->setPermanentTextureState(
+                texture, nvrhi::ResourceStates::ShaderResource);
+            m_commandList->commitBarriers();
+
+            textures_[tex] = texture;
+            tex->SetTexID(reinterpret_cast<ImTextureID>(texture.Get()));
+            tex->SetStatus(ImTextureStatus_OK);
+        }
+        else if (tex->Status == ImTextureStatus_WantDestroy) {
+            textures_.erase(tex);
+            // ImGui 1.92 contract: a backend that sets Destroyed must also
+            // clear TexID and BackendUserData, or ImFontAtlasUpdateNewFrame
+            // asserts on the next atlas rebuild (the dynamic-font path
+            // rebuilds whenever glyph sets grow).
+            tex->SetTexID(ImTextureID_Invalid);
+            tex->BackendUserData = nullptr;
+            tex->SetStatus(ImTextureStatus_Destroyed);
+        }
+    }
 }
 
 bool ImGui_NVRHI::init(
@@ -237,12 +274,18 @@ bool ImGui_NVRHI::init(
         sizeof(vertexAttribLayout) / sizeof(vertexAttribLayout[0]),
         vertexShader);
 
-    // add the default font - before creating the font texture
+    // Declare dynamic-texture support (see ProcessTextureRequests): ImGui
+    // rasterizes glyphs on demand — any script, no glyph-range limits — and
+    // no atlas needs to be built here. The host may still have added its own
+    // fonts before Init(); only fall back to the built-in bitmap font when
+    // the atlas is still empty.
     auto& io = ImGui::GetIO();
-    io.Fonts->AddFontDefault();
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    if (io.Fonts->Fonts.empty()) {
+        io.Fonts->AddFontDefault();
+    }
 
-    // create font texture
-    if (!createFontTexture(m_commandList)) {
+    if (!createFontSampler()) {
         return false;
     }
 
@@ -424,6 +467,11 @@ bool ImGui_NVRHI::render(nvrhi::IFramebuffer* framebuffer)
 
     m_commandList->open();
     m_commandList->beginMarker("ImGUI");
+
+    // Honor texture create/update/destroy requests (font atlas growth)
+    // before any draw command references them.
+    ProcessTextureRequests();
+
     m_commandList->clearTextureFloat(
         framebuffer->getDesc().colorAttachments[0].texture,
         {},
