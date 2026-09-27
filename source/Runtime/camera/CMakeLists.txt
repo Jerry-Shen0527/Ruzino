@@ -1,0 +1,11 @@
+RUZINO_ADD_LIB(
+	camera
+	SHARED
+	PUBLIC_LIBS
+		usd_ms
+	PRIVATE_LIBS
+		spdlog::spdlog
+	COMPILE_DEFS
+		NOMINMAX=1
+		RUZINO_BUILD_MODULE=1
+)

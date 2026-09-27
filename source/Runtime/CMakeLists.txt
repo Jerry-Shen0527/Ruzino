@@ -3,6 +3,7 @@ add_subdirectory(basic_nodes)
 # add back the renderer
 add_subdirectory(renderer)
 if(pxr_FOUND)
+    add_subdirectory(camera)
     add_subdirectory(input)
     add_subdirectory(character)
     add_subdirectory(stage)
