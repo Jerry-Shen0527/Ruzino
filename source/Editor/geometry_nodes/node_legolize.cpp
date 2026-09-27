@@ -692,8 +692,15 @@ void append_box(
     const glm::vec3& lo,
     const glm::vec3& hi,
     const glm::vec3& color,
-    BoxMeshArrays& out)
+    BoxMeshArrays& out,
+    float shrink = 0.0f)
 {
+    // Inset every side by `shrink` so adjacent bricks show a seam (clamped
+    // so a degenerate box still emits the quads).
+    const glm::vec3 clo =
+        glm::min(lo + glm::vec3(shrink), glm::max(lo, hi) - glm::vec3(1e-4f));
+    const glm::vec3 chi =
+        glm::max(hi - glm::vec3(shrink), glm::min(lo, hi) + glm::vec3(1e-4f));
     static const float kFaceNormals[6][3] = {
         { 0, 0, -1 }, { 0, 0, 1 },  { -1, 0, 0 },
         { 1, 0, 0 },  { 0, -1, 0 }, { 0, 1, 0 },
@@ -704,10 +711,10 @@ void append_box(
         { 1, 5, 6, 2 }, { 0, 1, 2, 3 }, { 4, 7, 6, 5 },
     };
     const glm::vec3 corners[8] = {
-        glm::vec3(lo.x, lo.y, lo.z), glm::vec3(hi.x, lo.y, lo.z),
-        glm::vec3(hi.x, lo.y, hi.z), glm::vec3(lo.x, lo.y, hi.z),
-        glm::vec3(lo.x, hi.y, lo.z), glm::vec3(hi.x, hi.y, lo.z),
-        glm::vec3(hi.x, hi.y, hi.z), glm::vec3(lo.x, hi.y, hi.z),
+        glm::vec3(clo.x, clo.y, clo.z), glm::vec3(chi.x, clo.y, clo.z),
+        glm::vec3(chi.x, clo.y, chi.z), glm::vec3(clo.x, clo.y, chi.z),
+        glm::vec3(clo.x, chi.y, clo.z), glm::vec3(chi.x, chi.y, clo.z),
+        glm::vec3(chi.x, chi.y, chi.z), glm::vec3(clo.x, chi.y, chi.z),
     };
     for (int f = 0; f < 6; ++f) {
         const int base = int(out.verts.size());
@@ -730,6 +737,119 @@ void append_box(
     }
 }
 
+// Cylindrical stud on a brick's top face: N-gon side wall (outward quads)
+// + a triangle-fan cap expressed as degenerate-corner quads. The mesh is
+// emitted as PURE QUAD SOUP — every face owns 4 fresh vertices (positions
+// may repeat), because the raster consumers walk instance-prototype
+// topology sequentially from face_vertex_counts and ignore the shared-
+// vertex indexing: ring/cap faces that reuse vertices rendered as stray
+// pyramids (2026-09-26). Y-up, centered on (cx, cz), base at base_y.
+void append_stud(
+    float cx,
+    float cz,
+    float base_y,
+    float radius,
+    float height,
+    const glm::vec3& color,
+    BoxMeshArrays& out)
+{
+    constexpr int kSides = 10;
+    const float top_y = base_y + height;
+
+    // Side wall: one quad per segment, 4 fresh vertices each.
+    for (int k = 0; k < kSides; ++k) {
+        const float phi = float(k) * glm::two_pi<float>() / float(kSides);
+        const float phi_n = float(k + 1) * glm::two_pi<float>() / float(kSides);
+        const float dx = radius * std::cos(phi);
+        const float dz = radius * std::sin(phi);
+        const float dxn = radius * std::cos(phi_n);
+        const float dzn = radius * std::sin(phi_n);
+        const int base = int(out.verts.size());
+        const glm::vec3 n(dx / radius, 0.0f, dz / radius);
+        const glm::vec3 nn(dxn / radius, 0.0f, dzn / radius);
+        // Outward winding: cross(e01, e03) points along +radial.
+        out.verts.emplace_back(cx + dx, base_y, cz + dz);
+        out.verts.emplace_back(cx + dx, top_y, cz + dz);
+        out.verts.emplace_back(cx + dxn, top_y, cz + dzn);
+        out.verts.emplace_back(cx + dxn, base_y, cz + dzn);
+        out.normals.push_back(n);
+        out.normals.push_back(n);
+        out.normals.push_back(nn);
+        out.normals.push_back(nn);
+        for (int c = 0; c < 4; ++c)
+            out.colors.push_back(color);
+        out.fvc.push_back(4);
+        out.fvi.push_back(base);
+        out.fvi.push_back(base + 1);
+        out.fvi.push_back(base + 2);
+        out.fvi.push_back(base);
+        out.fvi.push_back(base + 2);
+        out.fvi.push_back(base + 3);
+    }
+
+    // Cap: fan around the top-center vertex, wound for a +Y normal. Each
+    // fan triangle is a degenerate-corner quad (corner 0 repeated as
+    // corner 1) so it stays a 4-vertex face in the quad soup.
+    for (int k = 0; k < kSides; ++k) {
+        const float phi = float(k) * glm::two_pi<float>() / float(kSides);
+        const float phi_n = float(k + 1) * glm::two_pi<float>() / float(kSides);
+        const int base = int(out.verts.size());
+        const glm::vec3 up(0.0f, 1.0f, 0.0f);
+        out.verts.emplace_back(cx, top_y, cz);
+        out.verts.emplace_back(cx, top_y, cz);
+        out.verts.emplace_back(
+            cx + radius * std::cos(phi_n),
+            top_y,
+            cz + radius * std::sin(phi_n));
+        out.verts.emplace_back(
+            cx + radius * std::cos(phi), top_y, cz + radius * std::sin(phi));
+        for (int c = 0; c < 4; ++c) {
+            out.normals.push_back(up);
+            out.colors.push_back(color);
+        }
+        out.fvc.push_back(4);
+        out.fvi.push_back(base);
+        out.fvi.push_back(base + 1);
+        out.fvi.push_back(base + 2);
+        out.fvi.push_back(base);
+        out.fvi.push_back(base + 2);
+        out.fvi.push_back(base + 3);
+    }
+}
+
+// Stud layout constants (fractions of the unit stud pitch): LEGO's 4.8 mm
+// stud on an 8 mm pitch gives radius 0.3; height 1.8 mm gives 0.22.
+constexpr float kStudRadius = 0.3f;
+constexpr float kStudHeight = 0.22f;
+
+// Add w x d studs on the top face of a brick spanning x/z in
+// [lo.x, hi.x] x [lo.z, hi.z] (already shrunk by the seam gap).
+void append_stud_grid(
+    int w,
+    int d,
+    const glm::vec3& lo,
+    const glm::vec3& hi,
+    float base_y,
+    float pitch_x,
+    float pitch_z,
+    const glm::vec3& color,
+    BoxMeshArrays& out)
+{
+    const float radius = kStudRadius * std::min(pitch_x, pitch_z);
+    const float height = kStudHeight * std::min(pitch_x, pitch_z);
+    for (int i = 0; i < w; ++i) {
+        for (int j = 0; j < d; ++j) {
+            const float cx = lo.x + (float(i) + 0.5f) * pitch_x;
+            const float cz = lo.z + (float(j) + 0.5f) * pitch_z;
+            if (cx - radius < lo.x || cx + radius > hi.x ||
+                cz - radius < lo.z || cz + radius > hi.z) {
+                continue;  // seam gap ate the stud's footprint
+            }
+            append_stud(cx, cz, base_y, radius, height, color, out);
+        }
+    }
+}
+
 }  // namespace
 
 NODE_DECLARATION_FUNCTION(legolize)
@@ -747,6 +867,11 @@ NODE_DECLARATION_FUNCTION(legolize)
     // quantities), 1 = PointInstancer over one prototype per legal
     // brick type (prototype-colored).
     b.add_input<int>("Output Mode").min(0).max(1).default_val(0);
+    // Studs: put cylindrical studs on every brick's top face.
+    b.add_input<bool>("Studs").default_val(false);
+    // Stud Gap: shrink each brick inward by this fraction of the stud
+    // pitch per side so the seams between bricks show (0 = exact tiling).
+    b.add_input<float>("Stud Gap").min(0.0f).max(0.2f).default_val(0.0f);
 
     b.add_output<Geometry>("Geometry");
     b.add_output<int>("Brick Count");
@@ -775,6 +900,8 @@ NODE_EXECUTION_FUNCTION(legolize)
     const int max_iters = params.get_input<int>("Max Repair Iterations");
     const int color_by = params.get_input<int>("Color By");
     const int output_mode = params.get_input<int>("Output Mode");
+    const bool studs = params.get_input<bool>("Studs");
+    const float stud_gap = params.get_input<float>("Stud Gap");
 
     std::mt19937 rng{ uint32_t(seed) };
 
@@ -933,12 +1060,29 @@ NODE_EXECUTION_FUNCTION(legolize)
         for (int t = 0; t < kNumBrickTypes; ++t) {
             const float pw = float(kLegalBricks[t].first);
             const float pd = float(kLegalBricks[t].second);
+            // Seam gap in prototype space (stud pitch = 1); append_box
+            // insets each side by stud_gap*0.5, and the studs sit on the
+            // shrunk top face.
+            const glm::vec3 lo(-pw * 0.5f, 0.0f, -pd * 0.5f);
+            const glm::vec3 hi(pw * 0.5f, 1.2f, pd * 0.5f);
             BoxMeshArrays box;
-            append_box(
-                glm::vec3(-pw * 0.5f, 0.0f, -pd * 0.5f),
-                glm::vec3(pw * 0.5f, 1.2f, pd * 0.5f),
-                kPalette[t],
-                box);
+            append_box(lo, hi, kPalette[t], box, stud_gap * 0.5f);
+            if (studs) {
+                const float inset = stud_gap * 0.5f;
+                append_stud_grid(
+                    kLegalBricks[t].first,
+                    kLegalBricks[t].second,
+                    lo + glm::vec3(inset, 0.0f, inset),
+                    hi - glm::vec3(inset, 0.0f, inset),
+                    // append_box shrinks every axis, so the studs must sit
+                    // on the SHRUNK top face or they float half a stud gap
+                    // above the brick.
+                    1.2f - inset,
+                    1.0f,
+                    1.0f,
+                    kPalette[t],
+                    box);
+            }
             InstancerProtoMesh pm;
             pm.vertices = std::move(box.verts);
             pm.face_vertex_counts = std::move(box.fvc);
@@ -1014,8 +1158,26 @@ NODE_EXECUTION_FUNCTION(legolize)
                 else if (graph.component[bi] != main_comp)
                     color = glm::vec3(0.95f, 0.60f, 0.10f);
             }
-            append_box(lo, hi, color, box);
-            for (int k = 0; k < 24; ++k) {
+            const size_t vert_base = box.verts.size();
+            const float shrink_x = stud_gap * 0.5f * grid.sx;
+            const float shrink_z = stud_gap * 0.5f * grid.sz;
+            append_box(lo, hi, color, box, shrink_x);
+            if (studs) {
+                append_stud_grid(
+                    b.w,
+                    b.d,
+                    lo + glm::vec3(shrink_x, 0.0f, shrink_z),
+                    hi - glm::vec3(shrink_x, 0.0f, shrink_z),
+                    // Same as the prototype path: the box top shrank by
+                    // `shrink_x` (append_box insets every axis).
+                    hi.y - shrink_x,
+                    grid.sx,
+                    grid.sz,
+                    color,
+                    box);
+            }
+            const size_t brick_verts = box.verts.size() - vert_base;
+            for (size_t k = 0; k < brick_verts; ++k) {
                 q_brick_id.push_back(float(bi));
                 q_type.push_back(float(btype));
                 q_layer.push_back(float(b.layer));
