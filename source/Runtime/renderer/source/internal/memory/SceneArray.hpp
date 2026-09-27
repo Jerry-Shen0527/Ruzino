@@ -116,6 +116,14 @@ class SceneArray {
     /// add/remove between flush and count.
     uint32_t flush();
 
+    /// flush() plus the dense CPU rows, taken under the SAME critical
+    /// section as the upload. A separate get_dense_slots() call after
+    /// flush() re-snapshots mutable CPU state and can disagree with the
+    /// uploaded buffer when a concurrent add/remove (swap-remove) lands
+    /// between the two calls — use this when per-entry CPU data must stay
+    /// paired with the GPU rows (e.g. per-draw indirect args).
+    uint32_t flush_and_get_dense_slots(std::vector<T>& out_dense);
+
     /// Slot-layout mirror of all entries. Indexed by handle->slot().
     /// (kDenseOutput = false only.)
     nvrhi::IBuffer* get_slots_buffer() const;
@@ -137,6 +145,12 @@ class SceneArray {
     /// it (slots[indices[i]], i < count()). Lazily flushes if needed.
     /// Staging + map is a debug path; never call this per frame.
     std::vector<T> get_dense_content();
+
+    /// CPU-authoritative dense view (slots[indices[i]], i < count()) with
+    /// NO GPU readback — the same row order flush() uploads. Use on the
+    /// hot path (e.g. per-draw indirect args) where get_dense_content()'s
+    /// staging readback would be too expensive.
+    std::vector<T> get_dense_slots();
 
    private:
     static constexpr uint32_t INVALID_SLOT = 0xFFFFFFFFu;
@@ -390,6 +404,14 @@ void SceneArray<T, kDenseOutput>::upload_locked()
 template<typename T, bool kDenseOutput>
 uint32_t SceneArray<T, kDenseOutput>::flush()
 {
+    std::vector<T> ignored;
+    return flush_and_get_dense_slots(ignored);
+}
+
+template<typename T, bool kDenseOutput>
+uint32_t SceneArray<T, kDenseOutput>::flush_and_get_dense_slots(
+    std::vector<T>& out_dense)
+{
     std::lock_guard lock(state_->mutex);
     // Skip only when clean AND the mirrors exist: a never-dirty table
     // (zero entries from birth) must still materialize its GPU buffers,
@@ -399,7 +421,13 @@ uint32_t SceneArray<T, kDenseOutput>::flush()
         state_->dirty = false;
         state_->version++;
     }
-    return static_cast<uint32_t>(state_->indices.size());
+    const State& st = *state_;
+    out_dense.clear();
+    out_dense.reserve(st.indices.size());
+    for (uint32_t i = 0; i < st.indices.size(); ++i) {
+        out_dense.push_back(st.slots[st.indices[i]]);
+    }
+    return static_cast<uint32_t>(st.indices.size());
 }
 
 template<typename T, bool kDenseOutput>
@@ -520,6 +548,20 @@ std::vector<T> SceneArray<T, kDenseOutput>::get_dense_content()
             result.push_back(src[i]);
         }
         device->unmapBuffer(staging);
+    }
+    return result;
+}
+
+template<typename T, bool kDenseOutput>
+std::vector<T> SceneArray<T, kDenseOutput>::get_dense_slots()
+{
+    // Pure CPU view of the dense rows — the exact order flush() uploads.
+    std::lock_guard lock(state_->mutex);
+    State& st = *state_;
+    std::vector<T> result;
+    result.reserve(st.indices.size());
+    for (uint32_t i = 0; i < st.indices.size(); ++i) {
+        result.push_back(st.slots[st.indices[i]]);
     }
     return result;
 }

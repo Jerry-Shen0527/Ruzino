@@ -172,6 +172,37 @@ NODE_EXECUTION_FUNCTION(rasterize)
     ProgramVars program_vars(resource_allocator, vs_program, ps_program);
     program_vars["viewConstant"] = view_cb;
 
+    // Per-draw base slot for instanceDescBuffer addressing: D3D12 does NOT
+    // add StartInstanceLocation to SV_InstanceID, so with one indirect draw
+    // per instancer prototype every draw would address the shared instance
+    // pool from slot 0 and repaint the first prototype's bricks. The node
+    // bumps this 16-byte constant before each draw instead.
+    struct InstanceBaseCB {
+        uint32_t base;
+        uint32_t pad[3];
+    };
+    // Default-heap constant buffer (cpuAccess = None): nvrhi's
+    // writeBuffer for such buffers goes through a barriered
+    // CopyDest -> ConstantBuffer transition per copy, which is the only
+    // in-contract way to update a CB between draws of one command list.
+    // The obvious alternatives are both wrong here: a regular
+    // cpuAccess=Write CB takes the barrier-less CopyBufferRegion path
+    // that the state tracker skips for CPU-visible buffers (out of the
+    // D3D12 upload-heap contract), and a volatile CB cannot be expressed
+    // through ProgramVars' reflection-built binding layouts (the layout
+    // item would have to be VolatileConstantBuffer, which slang
+    // reflection doesn't know about).
+    nvrhi::BufferDesc base_cb_desc;
+    base_cb_desc.byteSize = sizeof(InstanceBaseCB);
+    base_cb_desc.isConstantBuffer = true;
+    base_cb_desc.cpuAccess = nvrhi::CpuAccessMode::None;
+    base_cb_desc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    base_cb_desc.keepInitialState = true;
+    base_cb_desc.debugName = "InstanceBaseCB";
+    auto instance_base_cb = resource_allocator.create(base_cb_desc);
+    MARK_DESTROY_NVRHI_RESOURCE(instance_base_cb);
+    program_vars["g_InstanceBase"] = instance_base_cb;
+
     program_vars["instanceDescBuffer"] =
         instance_collection->instance_pool.get_device_buffer();
     program_vars["meshDescBuffer"] =
@@ -220,10 +251,24 @@ NODE_EXECUTION_FUNCTION(rasterize)
 
     // SceneArray dense-output table: flush re-packs live draw args into a
     // contiguous buffer; ExecuteIndirect reads [0..count()) from offset 0.
-    // flush() returns the count consistent with the repacked buffer.
-    const uint32_t draw_count = instance_collection->draw_indirects.flush();
+    // flush_and_get_dense_slots returns count AND the CPU rows from the
+    // same critical section as the upload, so the per-draw base values
+    // can't be re-snapshotted against a concurrent mesh re-sync.
+    std::vector<nvrhi::DrawIndirectArguments> dense_args;
+    const uint32_t draw_count =
+        instance_collection->draw_indirects.flush_and_get_dense_slots(
+            dense_args);
 
     auto device_buffer = instance_collection->draw_indirects.get_dense_buffer();
+
+    // Per-draw indirect draws with an explicit base-slot constant: D3D12
+    // does not add StartInstanceLocation to SV_InstanceID, so a single
+    // multi-draw ExecuteIndirect would make every prototype's draw address
+    // the shared instance pool from slot 0 and repaint the first
+    // prototype's instances N times. The CPU-authoritative dense args give
+    // each draw its startInstanceLocation; bump the 16-byte base constant
+    // on the graphics command list (in-order with the draws) and issue one
+    // indirect draw per prototype.
 
     GraphicsRenderState state;
 
@@ -255,7 +300,23 @@ NODE_EXECUTION_FUNCTION(rasterize)
     context.set_resource_state(
         storage.materialTypeLUT, ResourceStates::ShaderResource);
 
-    context.draw_indirect(state, program_vars, device_buffer, draw_count);
+    // Vulkan's instance index already includes the indirect
+    // StartInstanceLocation (SV_InstanceID maps to gl_InstanceIndex), so
+    // the shader's g_InstanceBase addition would double-count there — the
+    // explicit base is only needed on D3D12.
+    const bool needs_explicit_base =
+        resource_allocator.device->getGraphicsAPI() !=
+        nvrhi::GraphicsAPI::VULKAN;
+
+    for (size_t i = 0; i < dense_args.size() && i < draw_count; ++i) {
+        const uint32_t base =
+            needs_explicit_base ? dense_args[i].startInstanceLocation : 0u;
+        InstanceBaseCB base_value{ base, 0u, 0u, 0u };
+        context.write_buffer(
+            instance_base_cb, &base_value, sizeof(InstanceBaseCB));
+        context.draw_indirect(
+            state, program_vars, device_buffer, 1, uint32_t(i) * 16u);
+    }
 
     context.finish();
 

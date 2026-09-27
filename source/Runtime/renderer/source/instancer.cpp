@@ -268,10 +268,27 @@ void Hd_RUZINO_Instancer::ComputeInstanceTransforms(
     VtArray<GfQuatf> rotationsFloat;
     const GfQuatf* rotations = nullptr;
 
+    // fill_instances uploads per-prototype buffers sized
+    // instance_indices.size() and the compute shader indexes them with the
+    // DENSE row index i — so every primvar array must be gathered
+    // (instancer-indexed) into that dense layout here. Passing the raw
+    // instancer-wide arrays made the shader read out of the batch's buffer
+    // (zeros / neighbouring batches' rows): bricks rendered with other
+    // prototypes' transforms and most instances collapsed onto the same
+    // spot (multi-prototype legolize instancer, 2026-09-26).
+    VtArray<GfVec3f> denseTranslations;
+    VtArray<GfVec3f> denseScales;
+    VtArray<GfMatrix4d> denseInstanceTransforms;
+
     // Get primvar data pointers
     if (_primvarMap.count(HdInstancerTokens->instanceTranslations) > 0) {
-        translations = static_cast<const GfVec3f*>(
+        const GfVec3f* src = static_cast<const GfVec3f*>(
             _primvarMap[HdInstancerTokens->instanceTranslations]->GetData());
+        denseTranslations.resize(instanceIndices.size());
+        for (size_t i = 0; i < instanceIndices.size(); ++i) {
+            denseTranslations[i] = src[instanceIndices[i]];
+        }
+        translations = denseTranslations.data();
     }
 
     if (_primvarMap.count(HdInstancerTokens->instanceRotations) > 0) {
@@ -293,13 +310,23 @@ void Hd_RUZINO_Instancer::ComputeInstanceTransforms(
     }
 
     if (_primvarMap.count(HdInstancerTokens->instanceScales) > 0) {
-        scales = static_cast<const GfVec3f*>(
+        const GfVec3f* src = static_cast<const GfVec3f*>(
             _primvarMap[HdInstancerTokens->instanceScales]->GetData());
+        denseScales.resize(instanceIndices.size());
+        for (size_t i = 0; i < instanceIndices.size(); ++i) {
+            denseScales[i] = src[instanceIndices[i]];
+        }
+        scales = denseScales.data();
     }
 
     if (_primvarMap.count(HdInstancerTokens->instanceTransforms) > 0) {
-        instanceTransforms = static_cast<const GfMatrix4d*>(
+        const GfMatrix4d* src = static_cast<const GfMatrix4d*>(
             _primvarMap[HdInstancerTokens->instanceTransforms]->GetData());
+        denseInstanceTransforms.resize(instanceIndices.size());
+        for (size_t i = 0; i < instanceIndices.size(); ++i) {
+            denseInstanceTransforms[i] = src[instanceIndices[i]];
+        }
+        instanceTransforms = denseInstanceTransforms.data();
     }
 
     // Call the GPU assembler to compute instance transforms on GPU
@@ -317,5 +344,4 @@ void Hd_RUZINO_Instancer::ComputeInstanceTransforms(
         material_id,
         geometry_id);
 }
-
 RUZINO_NAMESPACE_CLOSE_SCOPE

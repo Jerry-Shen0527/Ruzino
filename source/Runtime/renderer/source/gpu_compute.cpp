@@ -60,14 +60,27 @@ void GPUSceneAssember::fill_instances(
     unsigned material_id,
     unsigned geometry_id)
 {
-    std::lock_guard lock(execution_launch_mutex);
-
     if (instance_indices.empty()) {
         spdlog::warn(
             "GPUSceneAssember::fill_instances called with empty "
             "instance_indices");
         return;
     }
+
+    std::lock_guard lock(execution_launch_mutex);
+
+    // Pool descriptors are captured INSIDE the launch-locked section via
+    // get_descriptor_unchecked(): holding execution_launch_mutex excludes
+    // relocate_buffer() (the only device_buffer mutator), so the read is
+    // safe without State::mutex, and capturing here guarantees the dispatch
+    // below targets the buffer that consumers will read. The plain
+    // get_descriptor() must NOT be used here: it takes State::mutex under
+    // the launch lock, inverting the documented State -> launch order used
+    // by write_data/allocate and forming an AB-BA deadlock across the
+    // concurrent Hydra mesh syncs (legolize instancer render hang,
+    // 2026-09-25); capturing outside the lock instead goes stale when a
+    // concurrent allocate() relocates the pool between capture and
+    // dispatch, which desynchronized multi-prototype instancer renders.
 
     spdlog::info(
         "GPUSceneAssember::fill_instances: instanceCount={}, geometryID={}, "
@@ -254,15 +267,17 @@ void GPUSceneAssember::fill_instances(
     device->executeCommandList(cmd);
     device->waitForIdle();
 
-    // Set up program variables
+    // Set up program variables. The pool descriptors were captured under
+    // the launch lock (see the comment at the top of this function).
     filler_program_vars["g_Params"] = params_buffer;
     filler_program_vars["g_InstanceIndices"] = index_buffer;
     filler_program_vars["g_GeometryInstances"] =
-        geometry_instance_buffer->get_descriptor();
+        geometry_instance_buffer->get_descriptor_unchecked();
 
     // Important: Use RawBuffer_UAV for RWByteAddressBuffer in shader
     filler_program_vars["g_RTInstances"] =
-        rt_instance_buffer->get_descriptor(nvrhi::ResourceType::RawBuffer_UAV);
+        rt_instance_buffer->get_descriptor_unchecked(
+            nvrhi::ResourceType::RawBuffer_UAV);
 
     if (translations) {
         filler_program_vars["g_Translations"] = translations_buffer;

@@ -3,6 +3,7 @@
 
 #include <RHI/rhi.hpp>
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -53,6 +54,11 @@ class DeviceMemoryPool {
         std::shared_ptr<State> state;
 
         nvrhi::BindingSetItem get_descriptor(
+            nvrhi::ResourceType type =
+                nvrhi::ResourceType::StructuredBuffer_UAV) const;
+
+        // Caller must hold execution_launch_mutex (see definition).
+        nvrhi::BindingSetItem get_descriptor_unchecked(
             nvrhi::ResourceType type =
                 nvrhi::ResourceType::StructuredBuffer_UAV) const;
 
@@ -130,7 +136,10 @@ class DeviceMemoryPool {
         size_t current_count = 0;
         size_t current_max_memory_offset = 0;
         std::vector<MemoryHandleData*> handles_allocated;
-        bool pool_dead = false;  // set under mutex by destroy()
+        // Atomic so get_descriptor_unchecked() can test it WITHOUT taking
+        // State::mutex (it runs inside launch-locked sections where the
+        // State lock would invert the documented State -> launch order).
+        std::atomic<bool> pool_dead = false;
     };
 
     std::shared_ptr<State> state_ = std::make_shared<State>();
@@ -261,6 +270,38 @@ nvrhi::BindingSetItem DeviceMemoryPool<T>::MemoryHandleData::get_descriptor(
     else {
         item.resourceHandle = pool->device_buffer;
     }
+    item.range = nvrhi::BufferRange{
+        offset,
+        size,
+    };
+    item.type = type;
+    return item;
+}
+
+// Same as get_descriptor, but reads pool->device_buffer WITHOUT taking
+// State::mutex. Contract: the caller holds execution_launch_mutex, which
+// every mutator of device_buffer (relocate_buffer, compress, destroy)
+// also takes — so the pointer cannot change under us and the State lock
+// is redundant. This is the accessors to use INSIDE launch-locked
+// sections (fill_instances, BLAS builds): get_descriptor() there would
+// nest launch -> State, inverting the documented State -> launch order
+// used by write_data/allocate and forming an AB-BA deadlock across
+// concurrent Hydra mesh syncs (2026-09-25 legolize instancer hang).
+// Capturing under launch is also what keeps the descriptor from going
+// stale: allocate() may relocate the pool right after a capture taken
+// outside the lock, leaving the dispatch writing into the retired
+// buffer while consumers read the new one (multi-prototype renders
+// showed rows landing in the wrong slots / zeroed transforms).
+template<typename T>
+nvrhi::BindingSetItem
+DeviceMemoryPool<T>::MemoryHandleData::get_descriptor_unchecked(
+    nvrhi::ResourceType type) const
+{
+    nvrhi::BindingSetItem item;
+    item.resourceHandle =
+        (pool && !state->pool_dead.load(std::memory_order_acquire))
+            ? pool->device_buffer
+            : nullptr;
     item.range = nvrhi::BufferRange{
         offset,
         size,
@@ -412,7 +453,13 @@ void DeviceMemoryPool<T>::destroy()
     }
     clear();
     commandList = nullptr;
-    device_buffer = nullptr;
+    // get_descriptor_unchecked() reads device_buffer under only the launch
+    // lock — null it under the same lock or a concurrent fill_instances
+    // races this write.
+    {
+        std::lock_guard launch_lock(execution_launch_mutex);
+        device_buffer = nullptr;
+    }
 }
 
 template<typename T>
@@ -564,7 +611,13 @@ bool DeviceMemoryPool<T>::compress()
     std::swap(st.current_max_memory_offset, nst.current_max_memory_offset);
     std::swap(st.handles_allocated, nst.handles_allocated);
 
-    std::swap(device_buffer, new_pool.device_buffer);
+    // device_buffer is also read by get_descriptor_unchecked() under only
+    // the launch lock — swap it under the same lock or a concurrent
+    // fill_instances captures a descriptor racing this write.
+    {
+        std::lock_guard launch_lock(execution_launch_mutex);
+        std::swap(device_buffer, new_pool.device_buffer);
+    }
 
     // new_pool is left holding the old fragmented buffer and releases it.
     return true;

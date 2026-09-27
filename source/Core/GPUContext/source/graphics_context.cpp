@@ -114,7 +114,8 @@ void GraphicsContext::draw_indirect(
     const GraphicsRenderState& state,
     const ProgramVars& program_vars,
     nvrhi::IBuffer* indirect_buffer,
-    uint32_t draw_count)
+    uint32_t draw_count,
+    uint32_t offset_bytes)
 {
     // Same guard as draw_indexed_indirect: a zero-count draw must skip
     // setGraphicsState entirely, or a null indirect_buffer (empty args
@@ -132,7 +133,15 @@ void GraphicsContext::draw_indirect(
     graphics_state.viewport = viewport;
     graphics_state.indirectParams = indirect_buffer;
     commandList_->setGraphicsState(graphics_state);
-    commandList_->drawIndirect(0, draw_count);
+    commandList_->drawIndirect(offset_bytes, draw_count);
+}
+
+void GraphicsContext::write_buffer(
+    const nvrhi::IBuffer* buffer,
+    const void* data,
+    size_t size)
+{
+    commandList_->writeBuffer(const_cast<nvrhi::IBuffer*>(buffer), data, size);
 }
 
 void GraphicsContext::draw_indexed_indirect(

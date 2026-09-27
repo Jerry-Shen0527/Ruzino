@@ -87,29 +87,35 @@ void main(uint3 dispatchThreadID: SV_DispatchThreadID)
         return;
     }
 
-    int index = g_InstanceIndices[i];
+    // NOTE: the per-prototype primvar buffers (translations/rotations/
+    // scales/instanceTransforms) are DENSE over this prototype's instance
+    // list — ComputeInstanceTransforms gathers them by instance index
+    // before upload, so index them with the row index i. Indexing with
+    // g_InstanceIndices[i] (the original instancer-wide index) walks off
+    // the end of the batch-sized buffers and reads zeros or neighbouring
+    // batches' rows (multi-prototype instancer corruption, 2026-09-26).
 
     // Build instance transform
     float4x4 instanceTransform = params.parent_transform;
 
 #ifdef HAS_TRANSLATIONS
-    float3 translation = g_Translations[index];
+    float3 translation = g_Translations[i];
     instanceTransform =
         mul(makeTranslationMatrix(translation), instanceTransform);
 #endif
 
 #ifdef HAS_ROTATIONS
-    float4 rotation = g_Rotations[index];
+    float4 rotation = g_Rotations[i];
     instanceTransform = mul(quaternionToMatrix(rotation), instanceTransform);
 #endif
 
 #ifdef HAS_SCALES
-    float3 scale = g_Scales[index];
+    float3 scale = g_Scales[i];
     instanceTransform = mul(makeScaleMatrix(scale), instanceTransform);
 #endif
 
 #ifdef HAS_INSTANCE_TRANSFORMS
-    float4x4 customTransform = g_InstanceTransforms[index];
+    float4x4 customTransform = g_InstanceTransforms[i];
     instanceTransform = mul(customTransform, instanceTransform);
 #endif
 

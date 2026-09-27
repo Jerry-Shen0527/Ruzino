@@ -59,7 +59,14 @@ class GPUCONTEXT_API GraphicsContext : public GPUContext {
         const GraphicsRenderState& state,
         const ProgramVars& program_vars,
         nvrhi::IBuffer* indirect_buffer,
-        uint32_t draw_count);
+        uint32_t draw_count,
+        uint32_t offset_bytes = 0);
+
+    // Records a buffer upload on the graphics command list (in order with
+    // surrounding draws) — used to bump small per-draw constants between
+    // indirect draws without flushing the command list.
+    void
+    write_buffer(const nvrhi::IBuffer* buffer, const void* data, size_t size);
 
     void draw_indexed_indirect(
         const GraphicsRenderState& state,

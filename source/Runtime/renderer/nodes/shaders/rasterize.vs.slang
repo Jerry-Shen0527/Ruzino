@@ -4,6 +4,14 @@ import Scene.SceneTypes;
 // ---[ Constant Buffers ]---
 ConstantBuffer<PlanarViewConstants> viewConstant;
 
+// Base slot of this draw's instance rows in instanceDescBuffer. D3D12 does
+// NOT add StartInstanceLocation to SV_InstanceID, so a multi-draw
+// ExecuteIndirect (one draw per instancer prototype) would address every
+// draw's instances from slot 0 and render the first prototype's bricks N
+// times. The rasterize node updates this constant between the per-draw
+// indirect draws.
+ConstantBuffer<uint4> g_InstanceBase;
+
 import Scene.BindlessVertexBuffer;
 // Import MaterialEvaluation in the VS too so its material-buffer declarations
 // (materialBlobBuffer, materialHeaderBuffer) appear in BOTH stages. The merged
@@ -34,7 +42,8 @@ void main(
     uint i_instanceID: SV_InstanceID,
     out VSOutput o_output)
 {
-    var InstanceData = instanceDescBuffer[i_instanceID];
+    var InstanceData =
+        instanceDescBuffer[g_InstanceBase.x + i_instanceID];
     var MeshData = meshDescBuffer[InstanceData.geometryID];
 
     // Get the model matrix for the current instance
