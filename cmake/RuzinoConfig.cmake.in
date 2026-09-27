@@ -28,8 +28,13 @@ set(OUTPUT_DIR
     ARCHIVE_OUTPUT_DIRECTORY "${RUZINO_LIB_DIR}"
 )
 
-# Define OUT_BINARY_DIR for JSON generation
-set(OUT_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+# Define OUT_BINARY_DIR for plugin manifest generation: point it at the SDK's
+# bin/ so external add_nodes(... JSON_DIR Plugins) writes manifests exactly
+# where the host apps scan (bin/Plugins), mirroring the in-repo layout
+# (Binaries/<Build>/Plugins). Node DLLs already land in bin/ via OUTPUT_DIR.
+if(NOT OUT_BINARY_DIR)
+    set(OUT_BINARY_DIR "${RUZINO_BIN_DIR}")
+endif()
 
 # Find Python3 for nodes_json.py
 if(NOT Python3_EXECUTABLE)
@@ -303,8 +308,10 @@ if(Ruzino_FIND_REQUIRED)
     # Add any required dependency checks here
 endif()
 
-# Include AddNodes.cmake to provide add_nodes() function
+# Load the rznode build helpers (add_nodes(), RUZINO_ADD_LIB(), UCG_ADD_APP())
+# so a single find_package(Ruzino) is all an external plugin project needs.
 # Note: Use ${CMAKE_CURRENT_LIST_DIR} to resolve the path relative to this config file
-set(_RZNODES_ADDNODES_PATH "${CMAKE_CURRENT_LIST_DIR}/rznode/cmake")
-include("${_RZNODES_ADDNODES_PATH}/AddNodes.cmake")
-unset(_RZNODES_ADDNODES_PATH)
+set(_RZNODES_CMAKE_HELPERS_PATH "${CMAKE_CURRENT_LIST_DIR}/rznode/cmake")
+include("${_RZNODES_CMAKE_HELPERS_PATH}/AddLibrary.cmake")
+include("${_RZNODES_CMAKE_HELPERS_PATH}/AddNodes.cmake")
+unset(_RZNODES_CMAKE_HELPERS_PATH)
