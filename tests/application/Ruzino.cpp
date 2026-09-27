@@ -37,6 +37,7 @@
 #include "pxr/usd/usd/stage.h"
 #include "stage/stage.hpp"
 #include "usd_nodejson.hpp"
+#include "widgets/animation/animation_widget.h"
 #include "widgets/usdtree/usd_fileviewer.h"
 #include "widgets/usdview/usdview_widget.hpp"
 
@@ -383,6 +384,119 @@ class PythonConsoleWidgetFactory : public IWidgetFactory {
     }
 };
 
+// --- Main-panel widget factories -------------------------------------------
+// Shared by the initial registration, the "stage_reloaded" recreation and the
+// Window menu reopen entries. tracker keeps the app-level handle to the live
+// UsdviewEngine (used for the per-frame finish_render() call) up to date.
+std::unique_ptr<UsdviewEngine> make_render_widget(
+    Stage* stage,
+    std::shared_ptr<UsdviewEngine*> tracker)
+{
+    auto render = std::make_unique<UsdviewEngine>(stage);
+    *tracker = render.get();
+
+    render->SetCallBack([](Window* window, IWidget* render_widget) {
+        auto* engine = dynamic_cast<UsdviewEngine*>(render_widget);
+        auto node_system = static_cast<const std::shared_ptr<NodeSystem>*>(
+            engine->emit_create_renderer_ui_control());
+        if (node_system) {
+            FileBasedNodeWidgetSettings desc;
+            desc.system = *node_system;
+            desc.json_path = "../../Assets/" + engine->GetCurrentRenderer() +
+                             "/render_nodes_save.json";
+            window->register_widget(create_node_imgui_widget(desc));
+        }
+    });
+    return render;
+}
+
+class RenderViewportWidgetFactory : public IWidgetFactory {
+   public:
+    RenderViewportWidgetFactory(
+        Stage* stage,
+        std::shared_ptr<UsdviewEngine*> tracker)
+        : stage_(stage),
+          tracker_(std::move(tracker))
+    {
+    }
+
+    std::unique_ptr<IWidget> Create(
+        const std::vector<std::unique_ptr<IWidget>>&) override
+    {
+        return make_render_widget(stage_, tracker_);
+    }
+
+   private:
+    Stage* stage_;
+    std::shared_ptr<UsdviewEngine*> tracker_;
+};
+
+// The stage panels share one StagePanelsState (selection + material cache),
+// so the tree and the inspector always agree no matter which factory or
+// recreation path created them.
+class StageViewerWidgetFactory : public IWidgetFactory {
+   public:
+    StageViewerWidgetFactory(
+        Stage* stage,
+        std::shared_ptr<StagePanelsState> state)
+        : stage_(stage),
+          state_(std::move(state))
+    {
+    }
+
+    std::unique_ptr<IWidget> Create(
+        const std::vector<std::unique_ptr<IWidget>>&) override
+    {
+        return std::make_unique<StageViewerWidget>(stage_, state_);
+    }
+
+   private:
+    Stage* stage_;
+    std::shared_ptr<StagePanelsState> state_;
+};
+
+class InspectorWidgetFactory : public IWidgetFactory {
+   public:
+    InspectorWidgetFactory(
+        Stage* stage,
+        std::shared_ptr<StagePanelsState> state)
+        : stage_(stage),
+          state_(std::move(state))
+    {
+    }
+
+    std::unique_ptr<IWidget> Create(
+        const std::vector<std::unique_ptr<IWidget>>&) override
+    {
+        return std::make_unique<InspectorWidget>(stage_, state_);
+    }
+
+   private:
+    Stage* stage_;
+    std::shared_ptr<StagePanelsState> state_;
+};
+
+class AnimationWidgetFactory : public IWidgetFactory {
+   public:
+    AnimationWidgetFactory(
+        Stage* stage,
+        std::shared_ptr<StagePanelsState> state)
+        : stage_(stage),
+          state_(std::move(state))
+    {
+    }
+
+    std::unique_ptr<IWidget> Create(
+        const std::vector<std::unique_ptr<IWidget>>&) override
+    {
+        return std::make_unique<AnimationWidget>(stage_, state_);
+    }
+
+   private:
+    Stage* stage_;
+    std::shared_ptr<StagePanelsState> state_;
+};
+
 // --- Remote-script main-thread marshaling ----------------------------------
 // Stage and pxr USD objects are not thread-safe; the Python TCP server used
 // to run remote scripts inline on its asio thread, racing the main thread's
@@ -479,38 +593,32 @@ int main(int argc, char* argv[])
 #endif
     // Add a sphere
 
-    auto usd_file_viewer = std::make_unique<UsdFileViewer>(stage.get());
-    auto render = std::make_unique<UsdviewEngine>(stage.get());
+    auto render_tracker = std::make_shared<UsdviewEngine*>(nullptr);
+    auto panels_state = std::make_shared<StagePanelsState>();
 
-    // Use shared_ptr to track render widget lifecycle
-    std::shared_ptr<UsdviewEngine*> render_bare_ptr =
-        std::make_shared<UsdviewEngine*>(render.get());
+    window->register_widget(make_render_widget(stage.get(), render_tracker));
+    window->register_widget(
+        std::make_unique<StageViewerWidget>(stage.get(), panels_state));
+    window->register_widget(
+        std::make_unique<InspectorWidget>(stage.get(), panels_state));
+    window->register_widget(
+        std::make_unique<AnimationWidget>(stage.get(), panels_state));
 
-    render->SetCallBack([render_bare_ptr](
-                            Window* window, IWidget* render_widget) {
-        auto node_system = static_cast<const std::shared_ptr<NodeSystem>*>(
-            dynamic_cast<UsdviewEngine*>(render_widget)
-                ->emit_create_renderer_ui_control());
-
-        if (node_system) {
-            UsdviewEngine* engine =
-                dynamic_cast<UsdviewEngine*>(*render_bare_ptr);
-            auto current_renderer = engine->GetCurrentRenderer();
-
-            FileBasedNodeWidgetSettings desc;
-            desc.system = *node_system;
-            desc.json_path =
-                "../../Assets/" + current_renderer + "/render_nodes_save.json";
-
-            std::unique_ptr<IWidget> node_widget =
-                std::move(create_node_imgui_widget(desc));
-
-            window->register_widget(std::move(node_widget));
-        }
-    });
-
-    window->register_widget(std::move(render));
-    window->register_widget(std::move(usd_file_viewer));
+    // Panels can be closed with their X button; keep them reopenable from
+    // the Window menu.
+    window->register_openable_widget(
+        std::make_unique<RenderViewportWidgetFactory>(
+            stage.get(), render_tracker),
+        { "Window", "Hydra Renderer" });
+    window->register_openable_widget(
+        std::make_unique<StageViewerWidgetFactory>(stage.get(), panels_state),
+        { "Window", "Stage Viewer" });
+    window->register_openable_widget(
+        std::make_unique<InspectorWidgetFactory>(stage.get(), panels_state),
+        { "Window", "Inspector" });
+    window->register_openable_widget(
+        std::make_unique<AnimationWidgetFactory>(stage.get(), panels_state),
+        { "Window", "Animation" });
 
     // Register Python Console widget in menu
     auto python_console_factory =
@@ -632,45 +740,23 @@ int main(int argc, char* argv[])
     // Subscribe to stage reload event to recreate widgets
     window->events().subscribe(
         "stage_reloaded",
-        [&stage, &window, render_bare_ptr](const std::string&) {
+        [&stage, &window, render_tracker, panels_state](const std::string&) {
             spdlog::info("Stage reloaded, recreating widgets...");
 
-            // Invalidate old render pointer to prevent use-after-free
-            *render_bare_ptr = nullptr;
-
-            // Simply recreate widgets - the old ones will be replaced because
-            // they have the same unique name
-            auto usd_file_viewer = std::make_unique<UsdFileViewer>(stage.get());
-            auto render = std::make_unique<UsdviewEngine>(stage.get());
-
-            // Update the shared pointer to point to new widget
-            *render_bare_ptr = render.get();
-
-            render->SetCallBack(
-                [render_bare_ptr](Window* window, IWidget* render_widget) {
-                    auto node_system =
-                        static_cast<const std::shared_ptr<NodeSystem>*>(
-                            dynamic_cast<UsdviewEngine*>(render_widget)
-                                ->emit_create_renderer_ui_control());
-                    if (node_system) {
-                        UsdviewEngine* engine =
-                            dynamic_cast<UsdviewEngine*>(*render_bare_ptr);
-                        auto current_renderer = engine->GetCurrentRenderer();
-
-                        FileBasedNodeWidgetSettings desc;
-                        desc.system = *node_system;
-                        desc.json_path = "../../Assets/" + current_renderer +
-                                         "/render_nodes_save.json";
-
-                        std::unique_ptr<IWidget> node_widget =
-                            std::move(create_node_imgui_widget(desc));
-
-                        window->register_widget(std::move(node_widget));
-                    }
-                });
-
-            window->register_widget(std::move(render));
-            window->register_widget(std::move(usd_file_viewer));
+            // Invalidate old render pointer to prevent use-after-free, reset
+            // the shared panel state (old selection/materials are stale), then
+            // recreate the widgets - the old ones are replaced because they
+            // keep the same unique names.
+            *render_tracker = nullptr;
+            *panels_state = StagePanelsState{};
+            window->register_widget(
+                make_render_widget(stage.get(), render_tracker));
+            window->register_widget(
+                std::make_unique<StageViewerWidget>(stage.get(), panels_state));
+            window->register_widget(
+                std::make_unique<InspectorWidget>(stage.get(), panels_state));
+            window->register_widget(
+                std::make_unique<AnimationWidget>(stage.get(), panels_state));
 
             spdlog::info("Widgets recreated successfully");
         });
@@ -861,9 +947,15 @@ int main(int argc, char* argv[])
             }
         });
 
-    window->register_function_after_frame([render_bare_ptr](Window* window) {
-        if (*render_bare_ptr) {
-            (*render_bare_ptr)->finish_render();
+    window->register_function_after_frame([](Window* window) {
+        // Resolve the LIVE viewport every frame instead of trusting the
+        // cached tracker pointer: the panel can be closed with its X
+        // button (which destroys the widget) and the tracker is only
+        // reset on stage_reloaded — a cached pointer would dangle in
+        // between.
+        if (auto* engine = dynamic_cast<UsdviewEngine*>(
+                window->get_widget("Hydra Renderer"))) {
+            engine->finish_render();
         }
     });
 
