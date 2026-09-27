@@ -1,6 +1,11 @@
 
+# SHARED is deliberate: the node-editor keeps process-wide "current editor"
+# state (s_Editor) like imgui's current context. A static build gives every
+# module its own copy of that pointer, so cross-module ed:: calls resolve
+# against the wrong (often null) editor — see AGENTS.md "Editor UI".
 RUZINO_ADD_LIB(
 	blueprints
+	SHARED
 	PUBLIC_LIBS GUI nodes_core RHI
 	PRIVATE_LIBS glfw spdlog::spdlog stb_image nodes_system test_nodes
 )

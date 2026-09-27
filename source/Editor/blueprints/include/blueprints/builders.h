@@ -12,6 +12,7 @@
 #include "nodes/core/id.hpp"
 
 //------------------------------------------------------------------------------
+#include "blueprints/api.h"
 #include "imgui_node_editor.h"
 RUZINO_NAMESPACE_OPEN_SCOPE
 //------------------------------------------------------------------------------
@@ -19,7 +20,7 @@ namespace ax {
 namespace NodeEditor {
     namespace Utilities {
         //------------------------------------------------------------------------------
-        struct BlueprintNodeBuilder {
+        struct BLUEPRINTS_API BlueprintNodeBuilder {
             BlueprintNodeBuilder(
                 ImTextureID texture = 0,
                 int textureWidth = 0,

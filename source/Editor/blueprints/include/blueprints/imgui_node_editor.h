@@ -21,6 +21,7 @@
 #include <string>
 #include <utility>  // std::move
 
+#include "blueprints/api.h"
 #include "nodes/core/id.hpp"
 
 //------------------------------------------------------------------------------
@@ -28,8 +29,11 @@
 #define IMGUI_NODE_EDITOR_VERSION_NUM 000904
 
 //------------------------------------------------------------------------------
+// The library is built SHARED: its process-wide "current editor" state must
+// exist exactly once per process (same rationale as imgui's own current
+// context), so every public symbol carries the export/import macro.
 #ifndef IMGUI_NODE_EDITOR_API
-#define IMGUI_NODE_EDITOR_API
+#define IMGUI_NODE_EDITOR_API BLUEPRINTS_API
 #endif
 
 RUZINO_NAMESPACE_OPEN_SCOPE

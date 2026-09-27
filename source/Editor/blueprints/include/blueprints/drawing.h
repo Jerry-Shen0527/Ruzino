@@ -15,7 +15,7 @@ namespace Drawing {
         Diamond
     };
 
-    void DrawIcon(
+    BLUEPRINTS_API void DrawIcon(
         ImDrawList* drawList,
         const ImVec2& a,
         const ImVec2& b,

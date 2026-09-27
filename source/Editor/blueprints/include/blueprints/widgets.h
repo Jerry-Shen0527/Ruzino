@@ -1,6 +1,7 @@
 #pragma once
 #include <imgui.h>
 
+#include "blueprints/api.h"
 #include "drawing.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
@@ -8,7 +9,7 @@ namespace ax {
 namespace Widgets {
     using Drawing::IconType;
 
-    void Icon(
+    BLUEPRINTS_API void Icon(
         const ImVec2& size,
         IconType type,
         bool filled,

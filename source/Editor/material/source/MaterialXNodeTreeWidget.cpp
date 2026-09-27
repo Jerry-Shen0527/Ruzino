@@ -14,6 +14,7 @@
 
 #include "GUI/window.h"
 #include "MCore/MaterialXNodeTree.hpp"
+#include "nodes/ui/imgui.hpp"
 #include "spdlog/spdlog.h"
 namespace mx = MaterialX;
 
@@ -1179,7 +1180,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
     mx::InputPtr mtlxInput = getMaterialXPinInput(input);
     if (!mtlxInput) {
         // Fallback to default implementation
-        ImGui::TextUnformatted(input->ui_name);
+        CanvasTextUnformatted(input->ui_name);
         ImGui::Spring(0);
         return false;
     }
@@ -1227,7 +1228,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 }
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else if (type == "integer") {
@@ -1250,7 +1251,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 }
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else if (type == "color3" || type == "color4") {
@@ -1276,7 +1277,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 _colorPickerState.socket = input;
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
         else if (value && value->isA<mx::Color4>()) {
             mx::Color4 color = value->asA<mx::Color4>();
@@ -1306,7 +1307,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 _colorPickerState.socket = input;
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else if (type == "vector2") {
@@ -1329,7 +1330,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 }
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else if (type == "vector3") {
@@ -1353,7 +1354,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 }
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else if (type == "vector4") {
@@ -1381,7 +1382,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 }
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else if (type == "string" || type == "filename") {
@@ -1403,7 +1404,7 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
             }
         }
         ImGui::Spring(0);
-        ImGui::TextUnformatted(input->ui_name);
+        CanvasTextUnformatted(input->ui_name);
     }
     else if (type == "boolean") {
         if (value && value->isA<bool>()) {
@@ -1422,12 +1423,12 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
                 }
             }
             ImGui::Spring(0);
-            ImGui::TextUnformatted(input->ui_name);
+            CanvasTextUnformatted(input->ui_name);
         }
     }
     else {
         // Unknown type
-        ImGui::TextUnformatted(input->ui_name);
+        CanvasTextUnformatted(input->ui_name);
         ImGui::Spring(0);
     }
 
