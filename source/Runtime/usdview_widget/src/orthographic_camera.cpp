@@ -1,35 +1,28 @@
 #include "orthographic_camera.hpp"
 
 #include <pxr/base/gf/matrix4d.h>
+#include <pxr/usd/sdf/types.h>
 #include <pxr/usd/usdGeom/camera.h>
 
-#include "GLFW/glfw3.h"
+#include "camera/keycodes.h"
 #include "spdlog/spdlog.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
-
-OrthographicCamera::OrthographicCamera(const pxr::UsdGeomCamera& camera)
-    : BaseCamera(camera)
-{
-    // Camera looks straight down: direction = -Z, up = +Y
-    m_CameraDir = pxr::GfVec3d(0.0, 0.0, -1.0);
-    m_CameraUp = pxr::GfVec3d(0.0, 1.0, 0.0);
-    m_CameraRight = pxr::GfVec3d(1.0, 0.0, 0.0);
-    UpdateCameraPosition();
-}
 
 void OrthographicCamera::UpdateCameraPosition()
 {
     m_CameraPos = m_Center + pxr::GfVec3d(0.0, 0.0, m_Height);
     BaseLookAt(m_CameraPos, m_Center, pxr::GfVec3d(0.0, 1.0, 0.0));
-    UpdateUsdTransform();
 }
 
 void OrthographicCamera::ConfigureUsdCamera()
 {
-    if (!GetPrim().IsValid()) return;
+    // Author the projection parameters on the rig persistence prim (this
+    // camera is editor state, never a scene camera).
+    if (!GetPersistencePrim().IsValid())
+        return;
 
-    auto prim = GetPrim();
+    auto prim = GetPersistencePrim();
     auto projAttr = prim.CreateAttribute(
         pxr::TfToken("projection"), pxr::SdfValueTypeNames->Token);
     projAttr.Set(pxr::TfToken("orthographic"));
@@ -40,7 +33,8 @@ void OrthographicCamera::ConfigureUsdCamera()
 
     auto clippingRangeAttr = prim.CreateAttribute(
         pxr::TfToken("clippingRange"), pxr::SdfValueTypeNames->Float2);
-    clippingRangeAttr.Set(pxr::GfVec2f(0.1f, static_cast<float>(m_Height * 2.0f)));
+    clippingRangeAttr.Set(
+        pxr::GfVec2f(0.1f, static_cast<float>(m_Height * 2.0f)));
 }
 
 void OrthographicCamera::MousePosUpdate(double xpos, double ypos)
@@ -52,23 +46,20 @@ void OrthographicCamera::MousePosUpdate(double xpos, double ypos)
     if (mouseButtonState[Middle]) {
         pxr::GfVec2d delta = m_MousePos - m_MousePosPrev;
         double panSpeed = m_OrthoSize * 0.003;
-        m_Center += pxr::GfVec3d(
-            -delta[0] * panSpeed,
-            delta[1] * panSpeed,
-            0.0);
+        m_Center +=
+            pxr::GfVec3d(-delta[0] * panSpeed, delta[1] * panSpeed, 0.0);
         UpdateCameraPosition();
         m_HadInteractionLastFrame = true;
     }
 }
 
-void OrthographicCamera::MouseButtonUpdate(
-    int button, int action, int mods)
+void OrthographicCamera::MouseButtonUpdate(int button, int action, int mods)
 {
-    if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
-        mouseButtonState[Middle] = (action == GLFW_PRESS);
+    if (button == camera_keys::kMouseMiddle) {
+        mouseButtonState[Middle] = (action == camera_keys::kPress);
     }
-    else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
-        mouseButtonState[Right] = (action == GLFW_PRESS);
+    else if (button == camera_keys::kMouseRight) {
+        mouseButtonState[Right] = (action == camera_keys::kPress);
     }
 }
 

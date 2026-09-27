@@ -28,9 +28,12 @@ TEST(USDWIDGET, create_widget)
 
     stage->create_sphere(pxr::SdfPath("/sphere"));
 
-    auto widget = std::make_unique<UsdFileViewer>(stage.get());
+    auto panels_state = std::make_shared<StagePanelsState>();
     auto window = std::make_unique<Window>();
-    window->register_widget(std::move(widget));
+    window->register_widget(
+        std::make_unique<StageViewerWidget>(stage.get(), panels_state));
+    window->register_widget(
+        std::make_unique<InspectorWidget>(stage.get(), panels_state));
     window->register_function_after_frame([](Window* window) {
         static int frame_count = 0;
         frame_count++;

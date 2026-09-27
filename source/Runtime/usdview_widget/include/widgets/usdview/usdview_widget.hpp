@@ -1,20 +1,22 @@
 #pragma once
 
+#include <glm/glm.hpp>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <glm/glm.hpp>
-
 #include "GUI/ImGuizmo.h"
 #include "GUI/widget.h"
+#include "camera/camera_rig.hpp"
 #include "nvrhi/nvrhi.h"
+#include "pxr/base/gf/frustum.h"
 #include "pxr/base/tf/token.h"
 #include "pxr/usd/usd/stage.h"
 #include "pxr/usdImaging/usdImagingGL/engine.h"
-#include "widgets/usdview/ruzino_engine.h"
 #include "stage/stage.hpp"
 #include "widgets/api.h"
+#include "widgets/usdtree/usd_fileviewer.h"
+#include "widgets/usdview/ruzino_engine.h"
 
 struct PickEvent;
 RUZINO_NAMESPACE_OPEN_SCOPE
@@ -26,6 +28,9 @@ struct UsdviewEnginePrivateData;
 
 class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
    public:
+    // The viewport renders the Stage-owned view camera (get_camera_rig());
+    // raw input is forwarded into it between ticks, pose/lock/playback run
+    // in Stage::tick.
     explicit UsdviewEngine(Stage* stage);
     void ChooseRenderer(
         const pxr::TfTokenVector& available_renderers,
@@ -63,7 +68,7 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
 
     enum class CamType { First, Third };
     struct Status {
-        CamType cam_type = CamType::Third;  // Default to 3rd person camera
+        CamType cam_type = CamType::Third;  // mirrors the rig's mode
         unsigned renderer_id = 0;
     } engine_status;
 
@@ -71,10 +76,12 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     bool is_active = false;
     bool is_hovered = false;
 
-    bool playing = false;
     bool left_mouse_pressed = false;
 
-    std::unique_ptr<BaseCamera> free_camera_;
+    // Stage-owned view camera rig (pose, lock, lens). Not owned: survives
+    // viewport close/reopen.
+    camera::CameraRig* rig_ = nullptr;
+
     std::unique_ptr<RuzinoEngine> renderer_;
     pxr::UsdImagingGLRenderParams _renderParams;
     pxr::GfVec2i render_buffer_size_;
@@ -96,6 +103,10 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
 
     static void CreateGLContext();
 
+    // Sync engine_status.cam_type from the rig (mode switches come through
+    // the menu / Stage API).
+    void sync_cam_type_from_rig();
+
    protected:
     bool JoystickButtonUpdate(int button, bool pressed) override;
     bool JoystickAxisUpdate(int axis, float value) override;
@@ -109,24 +120,23 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     std::unique_ptr<UsdviewEnginePrivateData> data_;
 
     float timecode = 0;
-    float time_code_max = 10;
+    pxr::UsdTimeCode last_render_time_ = pxr::UsdTimeCode(0.0);
 
     // Selection highlight support
     bool selection_event_subscribed_ = false;
     void subscribe_to_selection_events();
     void on_prim_selected(const pxr::SdfPath& path);
     pxr::SdfPath current_selected_path_;  // Track current selection
+    // Lifetime marker for the event-bus subscription: the bus has no
+    // unsubscribe, so the callback captures a weak_ref to this and no-ops
+    // once the widget (the marker's only strong owner) is destroyed.
+    std::shared_ptr<bool> lifetime_marker_ = std::make_shared<bool>(false);
 
-    // Camera transform synchronization support
-    bool camera_transform_event_subscribed_ = false;
-    void subscribe_to_camera_transform_events();
-    void on_camera_transform_modified();
-
-    // Cache last camera state for delta calculation when Inspector modifies
-    // transform
-    pxr::GfVec3d cached_camera_pos_;
-    pxr::GfVec3d cached_target_pos_;
-    bool camera_state_cached_ = false;
+    // Live viewport frustum: lens from the LOCKED scene camera when locked,
+    // else the rig's own lens; the transform always comes from the rig's
+    // live navigation pose. Also fixes the aspect ratio to the render
+    // buffer.
+    pxr::GfFrustum live_camera_frustum(pxr::UsdTimeCode time);
 
     // Cached frustum for raycast during camera switching
     pxr::GfFrustum cached_frustum_;

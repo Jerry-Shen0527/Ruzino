@@ -43,9 +43,40 @@
 #include "pxr/usd/usdShade/material.h"
 #include "pxr/usd/usdShade/materialBindingAPI.h"
 #include "stage/stage.hpp"
+#include "widgets/animation/animation_keys.h"
 #include "widgets/usdtree/usd_fileviewer.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
+
+namespace {
+bool is_material_prim(const pxr::UsdPrim& prim)
+{
+    return prim.IsA<pxr::UsdShadeMaterial>();
+}
+
+bool is_geometry_prim(const pxr::UsdPrim& prim)
+{
+    return prim.IsA<pxr::UsdGeomMesh>() || prim.IsA<pxr::UsdGeomPoints>() ||
+           prim.IsA<pxr::UsdGeomSphere>() || prim.IsA<pxr::UsdGeomCube>() ||
+           prim.IsA<pxr::UsdGeomCylinder>() ||
+           prim.IsA<pxr::UsdGeomPointInstancer>();
+}
+
+// Update the shared selection and broadcast the "prim_selected" event.
+// Shared by both panels: tree clicks and Inspector relationship navigation.
+void select_prim(
+    Window* window,
+    StagePanelsState& state,
+    const pxr::SdfPath& path)
+{
+    if (state.selected != path) {
+        state.selected = path;
+        if (window) {
+            window->events().emit_any("prim_selected", state.selected);
+        }
+    }
+}
+}  // namespace
 
 // Flag to prevent infinite loops/flickering when Inspector modifies the
 // transform
@@ -280,7 +311,7 @@ static bool s_InspectorTransformModified = false;
             }                                                               \
         }                                                                   \
     }
-void UsdFileViewer::ShowFileTree()
+void StageViewerWidget::ShowFileTree()
 {
     auto root = stage->get_usd_stage()->GetPseudoRoot();
     ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit |
@@ -295,182 +326,10 @@ void UsdFileViewer::ShowFileTree()
     }
 }
 
-void UsdFileViewer::ShowPrimInfo()
+void InspectorWidget::EditValue()
 {
     using namespace pxr;
-    ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit |
-                            ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders |
-                            ImGuiTableFlags_Resizable;
-    if (ImGui::BeginTable("table", 3, flags)) {
-        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed);
-        ImGui::TableSetupColumn(
-            "Property Name", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
-
-        ImGui::TableHeadersRow();
-        UsdPrim prim = stage->get_usd_stage()->GetPrimAtPath(selected);
-        if (prim) {
-            auto attributes = prim.GetAttributes();
-            std::vector<std::future<std::string>> futures;
-
-            for (auto&& attr : attributes) {
-                futures.push_back(std::async(std::launch::async, [&attr]() {
-                    VtValue v;
-                    attr.Get(&v);
-                    if (v.IsArrayValued()) {
-                        std::string displayString;
-                        auto formatArray = [&](auto array) {
-                            size_t arraySize = array.size();
-                            size_t displayCount = 3;
-                            for (size_t i = 0;
-                                 i < std::min(displayCount, arraySize);
-                                 ++i) {
-                                displayString += TfStringify(array[i]) + ", \n";
-                            }
-                            if (arraySize > 2 * displayCount) {
-                                displayString += "... \n";
-                            }
-                            for (size_t i = std::max(
-                                     displayCount, arraySize - displayCount);
-                                 i < arraySize;
-                                 ++i) {
-                                displayString += TfStringify(array[i]) + ", \n";
-                            }
-                            if (!displayString.empty()) {
-                                displayString.pop_back();
-                                displayString.pop_back();
-                                displayString.pop_back();
-                            }
-                        };
-                        if (v.IsHolding<VtArray<double>>()) {
-                            formatArray(v.Get<VtArray<double>>());
-                        }
-                        else if (v.IsHolding<VtArray<float>>()) {
-                            formatArray(v.Get<VtArray<float>>());
-                        }
-                        else if (v.IsHolding<VtArray<int>>()) {
-                            formatArray(v.Get<VtArray<int>>());
-                        }
-                        else if (v.IsHolding<VtArray<unsigned int>>()) {
-                            formatArray(v.Get<VtArray<unsigned int>>());
-                        }
-                        else if (v.IsHolding<VtArray<int64_t>>()) {
-                            formatArray(v.Get<VtArray<int64_t>>());
-                        }
-                        else if (v.IsHolding<VtArray<uint64_t>>()) {
-                            formatArray(v.Get<VtArray<uint64_t>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfMatrix4d>>()) {
-                            formatArray(v.Get<VtArray<GfMatrix4d>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfMatrix4f>>()) {
-                            formatArray(v.Get<VtArray<GfMatrix4f>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec2d>>()) {
-                            formatArray(v.Get<VtArray<GfVec2d>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec2f>>()) {
-                            formatArray(v.Get<VtArray<GfVec2f>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec2i>>()) {
-                            formatArray(v.Get<VtArray<GfVec2i>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec3d>>()) {
-                            formatArray(v.Get<VtArray<GfVec3d>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec3f>>()) {
-                            formatArray(v.Get<VtArray<GfVec3f>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec3i>>()) {
-                            formatArray(v.Get<VtArray<GfVec3i>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec4d>>()) {
-                            formatArray(v.Get<VtArray<GfVec4d>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec4f>>()) {
-                            formatArray(v.Get<VtArray<GfVec4f>>());
-                        }
-                        else if (v.IsHolding<VtArray<GfVec4i>>()) {
-                            formatArray(v.Get<VtArray<GfVec4i>>());
-                        }
-                        else if (v.IsHolding<VtArray<bool>>()) {
-                            formatArray(v.Get<VtArray<bool>>());
-                        }
-                        else if (v.IsHolding<VtArray<std::string>>()) {
-                            formatArray(v.Get<VtArray<std::string>>());
-                        }
-                        else if (v.IsHolding<VtArray<TfToken>>()) {
-                            formatArray(v.Get<VtArray<TfToken>>());
-                        }
-                        else if (v.IsHolding<VtArray<SdfAssetPath>>()) {
-                            formatArray(v.Get<VtArray<SdfAssetPath>>());
-                        }
-                        else {
-                            // For unknown array types, show size and type info
-                            size_t arraySize = v.GetArraySize();
-                            displayString = v.GetTypeName() + " [" +
-                                            std::to_string(arraySize) +
-                                            " elements]";
-                        }
-                        return displayString;
-                    }
-                    else {
-                        return VtVisitValue(
-                            v, [](auto&& v) { return TfStringify(v); });
-                    }
-                }));
-            }
-
-            auto relations = prim.GetRelationships();
-            std::vector<std::future<std::string>> relation_futures;
-            for (auto&& relation : relations) {
-                relation_futures.push_back(
-                    std::async(std::launch::async, [&relation]() {
-                        std::string displayString;
-                        SdfPathVector relation_targets;
-                        relation.GetTargets(&relation_targets);
-                        for (auto&& target : relation_targets) {
-                            displayString += target.GetString() + ",\n";
-                        }
-                        if (!displayString.empty()) {
-                            displayString.pop_back();
-                            displayString.pop_back();
-                        }
-                        return displayString;
-                    }));
-            }
-            auto displayRow = [](const char* type,
-                                 const std::string& name,
-                                 const std::string& value) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextUnformatted(type);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(name.c_str());
-                ImGui::TableSetColumnIndex(2);
-                ImGui::TextUnformatted(value.c_str());
-            };
-
-            for (size_t i = 0; i < attributes.size(); ++i) {
-                displayRow(
-                    "A", attributes[i].GetName().GetString(), futures[i].get());
-            }
-
-            for (size_t i = 0; i < relations.size(); ++i) {
-                displayRow(
-                    "R",
-                    relations[i].GetName().GetString(),
-                    relation_futures[i].get());
-            }
-        }
-        ImGui::EndTable();
-    }
-}
-
-void UsdFileViewer::EditValue()
-{
-    using namespace pxr;
-    UsdPrim prim = stage->get_usd_stage()->GetPrimAtPath(selected);
+    UsdPrim prim = stage->get_usd_stage()->GetPrimAtPath(state->selected);
     if (!prim) {
         ImGui::TextDisabled("No prim selected");
         return;
@@ -538,38 +397,88 @@ void UsdFileViewer::EditValue()
     }
 
     // Transform controls in a collapsible section
-    auto xformable = UsdGeomXformable::Get(stage->get_usd_stage(), selected);
+    auto xformable =
+        UsdGeomXformable::Get(stage->get_usd_stage(), state->selected);
     if (xformable) {
         if (ImGui::CollapsingHeader(
                 "Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
             bool rst_stack;
             auto xform_op = xformable.GetOrderedXformOps(&rst_stack);
+            // The editor authors transforms on the decomposed stack
+            // (translate/orient/scale) via animation_keys; empty stacks and
+            // legacy single matrix ops are handled there (the matrix op is
+            // migrated on first edit).
+            bool authorable = animation_keys::IsAuthorableStack(xformable);
 
-            // Initialize transform if not exists
-            if (xform_op.size() == 0) {
-                GfMatrix4d mat = GfMatrix4d(1);
-                auto trans = xformable.AddTransformOp();
-                trans.Set(mat);
-                xformable.SetXformOpOrder({ trans });
-                xform_op = xformable.GetOrderedXformOps(&rst_stack);
+            // Keyframe controls (dope-sheet workflow): explicit keys at the
+            // playhead; the numeric fields below only author time samples
+            // while auto-key (Blender's record dot) is on.
+            {
+                pxr::UsdTimeCode playhead = stage->get_render_time();
+                double frame = playhead.GetValue() *
+                               animation_keys::GetTimeCodesPerSecond(stage);
+
+                if (!authorable)
+                    ImGui::BeginDisabled();
+                if (ImGui::Button("◆ Key")) {
+                    // Any xformable keys the same way — scene cameras
+                    // included. A camera the view rig is LOCKED to already
+                    // carries the live navigation pose (authored by the
+                    // lock each tick), so keying captures what you see.
+                    animation_keys::InsertTransformKey(
+                        stage, state->selected, playhead);
+                    if (window) {
+                        window->events().emit_any(
+                            "keyframes_changed", std::any());
+                    }
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                    ImGui::SetTooltip(
+                        "Key the transform at the playhead (frame %.0f)",
+                        frame);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("◇ Del")) {
+                    if (animation_keys::DeleteTransformKeyAt(
+                            stage, state->selected, playhead)) {
+                        if (window) {
+                            window->events().emit_any(
+                                "keyframes_changed", std::any());
+                        }
+                    }
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                    ImGui::SetTooltip(
+                        "Delete the key at the playhead (frame %.0f), if any",
+                        frame);
+                }
+                if (!authorable)
+                    ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::TextDisabled(
+                    stage->is_auto_key()
+                        ? "auto-key ON (edits record at frame %.0f)"
+                        : "auto-key off (frame %.0f)",
+                    frame);
             }
 
-            if (xform_op.size() == 1 &&
-                xform_op[0].GetOpType() == UsdGeomXformOp::TypeTransform) {
-                auto trans = xform_op[0];
-                GfMatrix4d mat;
-                // Use stage render time to match what Gizmo updates
-                trans.Get(&mat, stage->get_render_time());
+            if (authorable) {
+                GfMatrix4d mat(1.0);
+                // Composed local transform at the render time — works for
+                // the decomposed keyframe stack as well as legacy matrix
+                // ops.
+                animation_keys::GetLocalTransform(
+                    xformable, &mat, stage->get_render_time());
 
                 // Decompose matrix into translation, rotation, scale
                 GfVec3d translation = mat.ExtractTranslation();
 
                 // Check if we need to recompute transform values (new prim
-                // selected or first time)
+                // state->selected or first time)
                 GfVec3d scaleVec;
                 GfVec3d eulerXYZ;
-                if (!has_cached_transform ||
-                    cached_transform_path != selected) {
+                if (!transform_cache->valid ||
+                    transform_cache->path != state->selected) {
                     // Extract scale by getting the length of each basis vector
                     scaleVec = GfVec3d(
                         GfVec3d(mat[0][0], mat[0][1], mat[0][2]).GetLength(),
@@ -611,15 +520,15 @@ void UsdFileViewer::EditValue()
                     eulerXYZ[2] = -eulerXYZ[2];
 
                     // Cache the transform values
-                    cached_euler_angles = eulerXYZ;
-                    cached_scale = scaleVec;
-                    cached_transform_path = selected;
-                    has_cached_transform = true;
+                    transform_cache->euler_angles = eulerXYZ;
+                    transform_cache->scale = scaleVec;
+                    transform_cache->path = state->selected;
+                    transform_cache->valid = true;
                 }
                 else {
                     // Use cached values to avoid jitter and drift
-                    eulerXYZ = cached_euler_angles;
-                    scaleVec = cached_scale;
+                    eulerXYZ = transform_cache->euler_angles;
+                    scaleVec = transform_cache->scale;
                 }
 
                 bool modified = false;
@@ -700,7 +609,7 @@ void UsdFileViewer::EditValue()
                 if (rotModified) {
                     modified = true;
                     // Update cache with new values
-                    cached_euler_angles = eulerXYZ;
+                    transform_cache->euler_angles = eulerXYZ;
                 }
 
                 ImGui::Spacing();
@@ -735,7 +644,7 @@ void UsdFileViewer::EditValue()
                 if (scaleModified) {
                     modified = true;
                     // Update cache with new scale values
-                    cached_scale = scaleVec;
+                    transform_cache->scale = scaleVec;
                 }
 
                 ImGui::Unindent();
@@ -773,8 +682,17 @@ void UsdFileViewer::EditValue()
                     if (!std::isnan(newMat[0][0]) &&
                         !std::isnan(newMat[3][3])) {
                         try {
-                            // Write back to the same time code we read from
-                            trans.Set(newMat, stage->get_render_time());
+                            // Auto-key off: numeric edits write the static
+                            // default pose (no time samples); auto-key on:
+                            // author/overwrite the sample at the playhead.
+                            // Authoring goes through the decomposed stack so
+                            // keyed rotations interpolate via slerp.
+                            pxr::UsdTimeCode write_time =
+                                stage->is_auto_key()
+                                    ? stage->get_render_time()
+                                    : pxr::UsdTimeCode::Default();
+                            animation_keys::AuthorLocalTransform(
+                                xformable, newMat, write_time);
                             // Set flag so we ignore the echoed event and don't
                             // clear our cache
                             s_InspectorTransformModified = true;
@@ -1221,7 +1139,7 @@ void UsdFileViewer::EditValue()
                                 ImGuiCol_Text, ImVec4(0.4f, 0.7f, 1.0f, 1.0f));
                             if (ImGui::SmallButton(targetStr.c_str())) {
                                 // Navigate to the target prim
-                                set_selected_prim(targets[i]);
+                                select_prim(window, *state, targets[i]);
                             }
                             ImGui::PopStyleColor();
 
@@ -1240,7 +1158,7 @@ void UsdFileViewer::EditValue()
     }
 }
 
-void UsdFileViewer::select_file()
+void StageViewerWidget::select_file()
 {
     auto instance = IGFD::FileDialog::Instance();
 
@@ -1259,10 +1177,10 @@ void UsdFileViewer::select_file()
 
     if (instance->Display("SelectFile")) {
         if (instance->IsOk()) {
-            auto selected = instance->GetFilePathName();
-            spdlog::info("Selected file for import: {}", selected);
+            auto selected_file = instance->GetFilePathName();
+            spdlog::info("Selected file for import: {}", selected_file);
 
-            stage->import_usd_as_payload(selected, selecting_file_base);
+            stage->import_usd_as_payload(selected_file, selecting_file_base);
         }
 
         // Dialog closed
@@ -1272,23 +1190,21 @@ void UsdFileViewer::select_file()
     }
 }
 
-int UsdFileViewer::delete_pass_id = 0;
-
-void UsdFileViewer::remove_prim_logic()
+void StageViewerWidget::remove_prim_logic()
 {
     if (delete_pass_id == 3) {
         stage->remove_prim(to_delete);
-        materials_cache_dirty = true;
+        state->materials_cache_dirty = true;
     }
 
     if (delete_pass_id == 2) {
         stage->add_prim(to_delete);
-        materials_cache_dirty = true;
+        state->materials_cache_dirty = true;
     }
 
     if (delete_pass_id == 1) {
         stage->remove_prim(to_delete);
-        materials_cache_dirty = true;
+        state->materials_cache_dirty = true;
     }
 
     if (delete_pass_id > 0) {
@@ -1296,18 +1212,18 @@ void UsdFileViewer::remove_prim_logic()
     }
 }
 
-void UsdFileViewer::show_right_click_menu()
+void StageViewerWidget::show_right_click_menu()
 {
     if (ImGui::BeginPopupContextWindow("Prim Operation")) {
         if (ImGui::BeginMenu("Create Geometry")) {
             if (ImGui::MenuItem("Mesh")) {
-                stage->create_mesh(selected);
+                stage->create_mesh(state->selected);
             }
             if (ImGui::MenuItem("Cylinder")) {
-                stage->create_cylinder(selected);
+                stage->create_cylinder(state->selected);
             }
             if (ImGui::MenuItem("Sphere")) {
-                stage->create_sphere(selected);
+                stage->create_sphere(state->selected);
             }
 
             ImGui::EndMenu();
@@ -1315,19 +1231,19 @@ void UsdFileViewer::show_right_click_menu()
 
         if (ImGui::BeginMenu("Create Light")) {
             if (ImGui::MenuItem("Dome Light")) {
-                stage->create_dome_light(selected);
+                stage->create_dome_light(state->selected);
             }
             if (ImGui::MenuItem("Disk Light")) {
-                stage->create_disk_light(selected);
+                stage->create_disk_light(state->selected);
             }
             if (ImGui::MenuItem("Distant Light")) {
-                stage->create_distant_light(selected);
+                stage->create_distant_light(state->selected);
             }
             if (ImGui::MenuItem("Rect Light")) {
-                stage->create_rect_light(selected);
+                stage->create_rect_light(state->selected);
             }
             if (ImGui::MenuItem("Sphere Light")) {
-                stage->create_sphere_light(selected);
+                stage->create_sphere_light(state->selected);
             }
             ImGui::EndMenu();
         }
@@ -1335,33 +1251,33 @@ void UsdFileViewer::show_right_click_menu()
         // create_material
         if (ImGui::BeginMenu("Create Material")) {
             if (ImGui::MenuItem("Material")) {
-                stage->create_material(selected);
-                materials_cache_dirty = true;
+                stage->create_material(state->selected);
+                state->materials_cache_dirty = true;
             }
             if (ImGui::MenuItem("Scratch Material")) {
-                auto material = stage->create_material(selected);
-                materials_cache_dirty = true;
+                auto material = stage->create_material(state->selected);
+                state->materials_cache_dirty = true;
             }
 
             ImGui::EndMenu();
         }
 
         // Material-specific operations
-        auto prim = stage->get_usd_stage()->GetPrimAtPath(selected);
+        auto prim = stage->get_usd_stage()->GetPrimAtPath(state->selected);
         if (prim && is_material_prim(prim)) {
             ImGui::Separator();
             if (ImGui::MenuItem("Edit MaterialX Node Graph")) {
-                open_material_editor(selected);
+                open_material_editor(state->selected);
             }
             if (ImGui::MenuItem("View MaterialX Document")) {
-                open_material_document_viewer(selected);
+                open_material_document_viewer(state->selected);
             }
         }
 
-        if (selected != pxr::SdfPath("/")) {
+        if (state->selected != pxr::SdfPath("/")) {
             if (ImGui::MenuItem("Import...")) {
                 is_selecting_file = true;
-                selecting_file_base = selected;
+                selecting_file_base = state->selected;
             }
             if (ImGui::MenuItem("Edit")) {
                 // Broadcast an editor-creation request on the event bus so
@@ -1369,12 +1285,13 @@ void UsdFileViewer::show_right_click_menu()
                 // GUI/viewport_events.h).
                 if (window) {
                     window->events().emit_any(
-                        ViewportEvents::EDITOR_CREATION, std::any(selected));
+                        ViewportEvents::EDITOR_CREATION,
+                        std::any(state->selected));
                 }
             }
 
             if (ImGui::MenuItem("Delete")) {
-                to_delete = selected;
+                to_delete = state->selected;
                 delete_pass_id = 3;
             }
         }
@@ -1383,7 +1300,7 @@ void UsdFileViewer::show_right_click_menu()
     }
 }
 
-void UsdFileViewer::DrawChild(const pxr::UsdPrim& prim, bool is_root)
+void StageViewerWidget::DrawChild(const pxr::UsdPrim& prim, bool is_root)
 {
     auto flags =
         ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
@@ -1391,13 +1308,23 @@ void UsdFileViewer::DrawChild(const pxr::UsdPrim& prim, bool is_root)
         flags |= ImGuiTreeNodeFlags_DefaultOpen;
     }
 
-    bool is_leaf = prim.GetChildren().empty();
+    // Hidden prims (the rig's /metadata subtree, a migrated legacy
+    // /FreeCamera) are editor state, not scene content — keep them out of
+    // the tree. Children are filtered on the fly; the leaf test counts
+    // visible children only.
+    std::vector<pxr::UsdPrim> children;
+    for (const pxr::UsdPrim& child : prim.GetChildren()) {
+        if (!child.IsHidden())
+            children.push_back(child);
+    }
+
+    bool is_leaf = children.empty();
     if (is_leaf) {
         flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_Bullet |
                  ImGuiTreeNodeFlags_NoTreePushOnOpen;
     }
 
-    if (prim.GetPath() == selected) {
+    if (prim.GetPath() == state->selected) {
         flags |= ImGuiTreeNodeFlags_Selected;
     }
 
@@ -1407,10 +1334,10 @@ void UsdFileViewer::DrawChild(const pxr::UsdPrim& prim, bool is_root)
     bool open = ImGui::TreeNodeEx(prim.GetName().GetText(), flags);
 
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-        set_selected_prim(prim.GetPath());
+        select_prim(window, *state, prim.GetPath());
     }
     if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        set_selected_prim(prim.GetPath());
+        select_prim(window, *state, prim.GetPath());
         ImGui::OpenPopup("Prim Operation");
     }
 
@@ -1418,12 +1345,12 @@ void UsdFileViewer::DrawChild(const pxr::UsdPrim& prim, bool is_root)
     ImGui::TextUnformatted(prim.GetTypeName().GetText());
 
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-        set_selected_prim(prim.GetPath());
+        select_prim(window, *state, prim.GetPath());
     }
 
     if (!is_leaf) {
         if (open) {
-            for (const pxr::UsdPrim& child : prim.GetChildren()) {
+            for (const pxr::UsdPrim& child : children) {
                 DrawChild(child);
             }
 
@@ -1431,7 +1358,7 @@ void UsdFileViewer::DrawChild(const pxr::UsdPrim& prim, bool is_root)
         }
     }
 
-    if (prim.GetPath() == selected) {
+    if (prim.GetPath() == state->selected) {
         show_right_click_menu();
     }
     if (is_selecting_file) {
@@ -1439,28 +1366,44 @@ void UsdFileViewer::DrawChild(const pxr::UsdPrim& prim, bool is_root)
     }
 }
 
-bool UsdFileViewer::BuildUI()
+bool StageViewerWidget::BuildUI()
 {
-    // Subscribe to viewport pick events on first frame
+    // Subscribe to viewport pick events on first frame. The subscription
+    // holds the shared state (not this) so it stays safe if the widget is
+    // closed and recreated from the Window menu.
     if (!viewport_event_subscribed && window) {
         viewport_event_subscribed = true;
         window->events().subscribe_any(
-            "viewport_prim_picked", [this](const std::any& event_data) {
+            "viewport_prim_picked",
+            [state = this->state](const std::any& event_data) {
                 try {
                     const auto& path = std::any_cast<pxr::SdfPath>(event_data);
                     // Update selection without emitting event (avoid loop)
-                    if (selected != path) {
-                        selected = path;
+                    if (state->selected != path) {
+                        state->selected = path;
                     }
                 }
                 catch (const std::bad_any_cast&) {
                     // Silently ignore invalid event data
                 }
             });
+    }
 
-        // Subscribe to camera transform modified events to invalidate cache
+    ShowFileTree();
+    remove_prim_logic();
+
+    return true;
+}
+
+bool InspectorWidget::BuildUI()
+{
+    // Subscribe to camera transform modified events to invalidate the cache;
+    // holds the shared cache (not this) so it survives widget recreation.
+    if (!events_subscribed && window) {
+        events_subscribed = true;
         window->events().subscribe_any(
-            "camera_transform_modified", [this](const std::any& event_data) {
+            "camera_transform_modified",
+            [cache = transform_cache](const std::any&) {
                 // If the modification came from the Inspector itself, ignore it
                 // This prevents cache invalidation which leads to drift over
                 // repeated edits
@@ -1471,82 +1414,58 @@ bool UsdFileViewer::BuildUI()
 
                 // Clear transform cache to force Inspector to recompute Euler
                 // angles
-                has_cached_transform = false;
+                cache->valid = false;
             });
     }
 
-    ImGui::Begin("Stage Viewer", nullptr, ImGuiWindowFlags_None);
-    ShowFileTree();
-    ImGui::End();
-
-    ImGui::Begin("Inspector", nullptr, ImGuiWindowFlags_None);
     EditValue();
-    ImGui::End();
-
-    remove_prim_logic();
 
     return true;
 }
 
-UsdFileViewer::UsdFileViewer(Stage* stage) : stage(stage)
+StageViewerWidget::StageViewerWidget(
+    Stage* stage,
+    std::shared_ptr<StagePanelsState> state)
+    : stage(stage),
+      state(std::move(state))
 {
-    subscribe_to_viewport_events();
 }
 
-UsdFileViewer::~UsdFileViewer()
+StageViewerWidget::~StageViewerWidget()
 {
 }
 
-void UsdFileViewer::subscribe_to_viewport_events()
+InspectorWidget::InspectorWidget(
+    Stage* stage,
+    std::shared_ptr<StagePanelsState> state)
+    : stage(stage),
+      state(std::move(state))
 {
-    // Will be called after window is set by the framework
-    // Subscribe in BuildUI on first frame instead
 }
 
-void UsdFileViewer::set_selected_prim(const pxr::SdfPath& path)
+InspectorWidget::~InspectorWidget()
 {
-    if (selected != path) {
-        selected = path;
-        // Emit selection event for other widgets (e.g., UsdviewEngine) to
-        // listen
-        if (window) {
-            window->events().emit_any("prim_selected", selected);
-        }
-    }
 }
 
-bool UsdFileViewer::is_material_prim(const pxr::UsdPrim& prim)
+void InspectorWidget::collect_all_materials()
 {
-    return prim.IsA<pxr::UsdShadeMaterial>();
-}
-
-bool UsdFileViewer::is_geometry_prim(const pxr::UsdPrim& prim)
-{
-    return prim.IsA<pxr::UsdGeomMesh>() || prim.IsA<pxr::UsdGeomPoints>() ||
-           prim.IsA<pxr::UsdGeomSphere>() || prim.IsA<pxr::UsdGeomCube>() ||
-           prim.IsA<pxr::UsdGeomCylinder>() ||
-           prim.IsA<pxr::UsdGeomPointInstancer>();
-}
-
-void UsdFileViewer::collect_all_materials()
-{
-    if (!materials_cache_dirty) {
+    if (!state->materials_cache_dirty) {
         return;
     }
 
-    all_materials_cache.clear();
+    state->all_materials.clear();
     auto stage_ref = stage->get_usd_stage();
 
     for (auto prim : stage_ref->Traverse()) {
         if (is_material_prim(prim)) {
-            all_materials_cache.push_back(prim.GetPath());
+            state->all_materials.push_back(prim.GetPath());
         }
     }
 
-    materials_cache_dirty = false;
+    state->materials_cache_dirty = false;
 }
 
-void UsdFileViewer::open_material_editor(const pxr::SdfPath& material_path)
+void StageViewerWidget::open_material_editor(const pxr::SdfPath& material_path)
 {
     // Trigger window callback to create the actual widget
     if (window) {
@@ -1555,7 +1474,7 @@ void UsdFileViewer::open_material_editor(const pxr::SdfPath& material_path)
     }
 }
 
-void UsdFileViewer::open_material_document_viewer(
+void StageViewerWidget::open_material_document_viewer(
     const pxr::SdfPath& material_path)
 {
     // Emit event to create document viewer
@@ -1565,7 +1484,7 @@ void UsdFileViewer::open_material_document_viewer(
     }
 }
 
-void UsdFileViewer::show_material_binding_ui(pxr::UsdPrim& prim)
+void InspectorWidget::show_material_binding_ui(pxr::UsdPrim& prim)
 {
     using namespace pxr;
 
@@ -1599,10 +1518,10 @@ void UsdFileViewer::show_material_binding_ui(pxr::UsdPrim& prim)
         }
 
         // List all available materials
-        for (const auto& mat_path : all_materials_cache) {
+        for (const auto& mat_path : state->all_materials) {
             bool is_selected = (current_material == mat_path.GetString());
             if (ImGui::Selectable(mat_path.GetString().c_str(), is_selected)) {
-                // Bind the selected material
+                // Bind the state->selected material
                 auto material_prim =
                     stage->get_usd_stage()->GetPrimAtPath(mat_path);
                 if (material_prim) {

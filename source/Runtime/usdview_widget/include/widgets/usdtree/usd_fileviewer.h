@@ -3,6 +3,9 @@
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/prim.h>
 
+#include <memory>
+#include <vector>
+
 #include "GUI/widget.h"
 #include "widgets/api.h"
 
@@ -10,73 +13,92 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 class Stage;
 class NodeSystem;
 
-class USDVIEW_WIDGET_API UsdFileViewer : public IWidget {
-   public:
-    explicit UsdFileViewer(Stage* stage);
+// State shared between the stage panels: the current selection (also
+// broadcast as the "prim_selected" event) and the material cache (invalidated
+// by tree edits, consumed by the Inspector's material binding UI). Owned via
+// shared_ptr so all panels (and their Window-menu factories) always agree,
+// even across widget recreation.
+//
+// Timeline state (playing / auto-key) is NOT here anymore — it lives on
+// Stage (set_playing/set_auto_key) so headless Stage::tick loops and the
+// editors share one owner; the view camera lives in Stage's CameraRig.
+struct USDVIEW_WIDGET_API StagePanelsState {
+    pxr::SdfPath selected;
+    std::vector<pxr::SdfPath> all_materials;
+    bool materials_cache_dirty = true;
+};
 
-    ~UsdFileViewer() override;
+// Left panel: stage file tree, selection, prim creation/deletion/import via
+// the right-click menu.
+class USDVIEW_WIDGET_API StageViewerWidget : public IWidget {
+   public:
+    StageViewerWidget(Stage* stage, std::shared_ptr<StagePanelsState> state);
+    ~StageViewerWidget() override;
 
     bool BuildUI() override;
 
     std::string GetWindowUniqueName() override
     {
-        return "UsdFileViewer##Singleton";
-    }
-
-   protected:
-    bool Begin() override
-    {
-        return true;
-    }
-
-    void End() override
-    {
+        return "Stage Viewer";
     }
 
    private:
     void ShowFileTree();
-    void ShowPrimInfo();
-    void EditValue();
     void select_file();
-
     void remove_prim_logic();
     void show_right_click_menu();
     void DrawChild(const pxr::UsdPrim& prim, bool is_root = false);
-
-    // Helper to update selection and emit event
-    void set_selected_prim(const pxr::SdfPath& path);
-
-    // Subscribe to viewport picking events
-    void subscribe_to_viewport_events();
-
-    // Material editing helpers
-    bool is_material_prim(const pxr::UsdPrim& prim);
-    bool is_geometry_prim(const pxr::UsdPrim& prim);
-    void collect_all_materials();
     void open_material_editor(const pxr::SdfPath& material_path);
     void open_material_document_viewer(const pxr::SdfPath& material_path);
-    void show_material_binding_ui(pxr::UsdPrim& prim);
 
-    pxr::SdfPath selected;
+    Stage* stage;
+    std::shared_ptr<StagePanelsState> state;
 
     pxr::SdfPath to_delete;  // workaround for deleting prims. usdview has cache
                              // that cannot be safely deleted
-    static int delete_pass_id;
+    int delete_pass_id = 0;
 
-    Stage* stage;
     bool is_selecting_file = false;
     pxr::SdfPath selecting_file_base;
 
-    // Cached transform values to avoid recomputing from matrix every frame
-    pxr::SdfPath cached_transform_path;
-    pxr::GfVec3d cached_euler_angles;
-    pxr::GfVec3d cached_scale;
-    bool has_cached_transform = false;
-
-    // Material editing support
-    std::vector<pxr::SdfPath> opened_material_editors;
-    std::vector<pxr::SdfPath> all_materials_cache;
-    bool materials_cache_dirty = true;
     bool viewport_event_subscribed = false;
 };
+
+// Right panel: property editor for the selected prim (attributes, transform,
+// material binding).
+class USDVIEW_WIDGET_API InspectorWidget : public IWidget {
+   public:
+    InspectorWidget(Stage* stage, std::shared_ptr<StagePanelsState> state);
+    ~InspectorWidget() override;
+
+    bool BuildUI() override;
+
+    std::string GetWindowUniqueName() override
+    {
+        return "Inspector";
+    }
+
+   private:
+    // Cached transform values to avoid recomputing from matrix every frame.
+    // Kept behind a shared_ptr so the "camera_transform_modified"
+    // subscription can hold it without dangling after the widget is closed.
+    struct TransformCache {
+        pxr::SdfPath path;
+        pxr::GfVec3d euler_angles;
+        pxr::GfVec3d scale;
+        bool valid = false;
+    };
+
+    void EditValue();
+    void show_material_binding_ui(pxr::UsdPrim& prim);
+    void collect_all_materials();
+
+    Stage* stage;
+    std::shared_ptr<StagePanelsState> state;
+    std::shared_ptr<TransformCache> transform_cache =
+        std::make_shared<TransformCache>();
+
+    bool events_subscribed = false;
+};
+
 RUZINO_NAMESPACE_CLOSE_SCOPE

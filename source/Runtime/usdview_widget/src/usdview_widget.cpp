@@ -13,8 +13,9 @@
 #include "GUI/window.h"
 #include "RHI/Hgi/desc_conversion.hpp"
 #include "RHI/rhi.hpp"
+#include "camera/free_camera.hpp"
+#include "camera/keycodes.h"
 #include "character/character_controller.h"
-#include "free_camera.hpp"
 #include "imgui.h"
 #include "nvrhi/nvrhi.h"
 #include "pxr/base/gf/camera.h"
@@ -33,28 +34,10 @@
 #include "pxr/usd/usdGeom/camera.h"
 #include "pxr/usd/usdGeom/xformable.h"
 #include "pxr/usdImaging/usdImagingGL/engine.h"
+#include "widgets/animation/animation_keys.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 class NodeTree;
-
-// Helper function to initialize all required USD camera attributes
-static void InitializeCameraAttributes(BaseCamera* camera)
-{
-    using namespace pxr;
-    if (!camera)
-        return;
-
-    // Set all required camera attributes to avoid warnings
-    camera->CreateFocalLengthAttr().Set(50.0f);
-    camera->CreateHorizontalApertureAttr().Set(20.955f);  // Default 35mm equiv
-    camera->CreateVerticalApertureAttr().Set(15.2908f);
-    camera->CreateHorizontalApertureOffsetAttr().Set(0.0f);
-    camera->CreateVerticalApertureOffsetAttr().Set(0.0f);
-    camera->CreateClippingRangeAttr().Set(GfVec2f(1.0f, 2000.0f));
-    camera->CreateClippingPlanesAttr().Set(VtArray<GfVec4f>());
-    camera->CreateFStopAttr().Set(0.0f);
-    camera->CreateFocusDistanceAttr().Set(10.0f);
-}
 
 struct UsdviewEnginePrivateData {
     nvrhi::TextureHandle nvrhi_texture = nullptr;
@@ -80,32 +63,13 @@ UsdviewEngine::UsdviewEngine(Stage* stage) : stage_(stage)
     renderer_ = std::make_unique<RuzinoEngine>(params, stage_->get_usd_stage());
 
     renderer_->SetEnablePresentation(false);
-    free_camera_ = std::make_unique<ThirdPersonCamera>();
 
-    auto prim = pxr::UsdGeomCamera::Get(
-        stage_->get_usd_stage(), pxr::SdfPath("/FreeCamera"));
-    if (prim) {
-        // Load existing camera
-        static_cast<pxr::UsdGeomCamera&>(*free_camera_) = prim;
-        // Load third person camera state
-        auto* third_camera =
-            static_cast<ThirdPersonCamera*>(free_camera_.get());
-        third_camera->LoadState();
-    }
-    else {
-        // Create new camera with all required attributes
-        static_cast<pxr::UsdGeomCamera&>(*free_camera_) =
-            pxr::UsdGeomCamera::Define(
-                stage_->get_usd_stage(), pxr::SdfPath("/FreeCamera"));
-
-        InitializeCameraAttributes(free_camera_.get());
-
-        // Initialize third person camera to look at origin
-        auto* third_camera =
-            static_cast<ThirdPersonCamera*>(free_camera_.get());
-        third_camera->LookAt(pxr::GfVec3d{ 5, 5, 5 }, pxr::GfVec3d{ 0, 0, 0 });
-        third_camera->SaveState();
-    }
+    // The view camera is Stage-owned editor state (CameraRig, persisted on
+    // the hidden /metadata/ViewCamera prim) — no /FreeCamera prim to load
+    // or create here. This widget forwards raw input into it and renders
+    // its live pose; animation/lock logic runs in Stage::tick.
+    rig_ = &stage_->get_camera_rig();
+    sync_cam_type_from_rig();
     auto plugins = renderer_->GetRendererPlugins();
 
     // Default to the hd_RUZINO renderer when available; fall back to the
@@ -152,69 +116,42 @@ std::string UsdviewEngine::GetCurrentRenderer() const
     return plugins[engine_status.renderer_id].GetString();
 }
 
+void UsdviewEngine::sync_cam_type_from_rig()
+{
+    engine_status.cam_type =
+        rig_ && rig_->mode() == camera::CameraMode::FirstPerson
+            ? CamType::First
+            : CamType::Third;
+}
+
 void UsdviewEngine::DrawMenuBar()
 {
     ImGui::BeginMenuBar();
-    if (ImGui::BeginMenu("Free Camera")) {
+    if (ImGui::BeginMenu("Camera")) {
         if (ImGui::BeginMenu("Camera Type")) {
             if (ImGui::MenuItem(
                     "First Personal",
                     0,
                     this->engine_status.cam_type == CamType::First)) {
-                if (engine_status.cam_type != CamType::First) {
-                    // Save third person state before switching
-                    if (engine_status.cam_type == CamType::Third) {
-                        auto* third_camera =
-                            static_cast<ThirdPersonCamera*>(free_camera_.get());
-                        third_camera->SaveState();
-                    }
-
-                    // Get current camera state
-                    auto cam_prim = free_camera_->GetPrim();
-                    auto current_pos = free_camera_->GetPosition();
-                    auto current_dir = free_camera_->GetDir();
-                    auto current_up = free_camera_->GetUp();
-                    double current_speed = 1.0;
-                    cam_prim.GetAttribute(pxr::TfToken("move_speed"))
-                        .Get(&current_speed);
-
-                    // Switch to first person
-                    free_camera_ = std::make_unique<FirstPersonCamera>();
-                    static_cast<pxr::UsdGeomCamera&>(*free_camera_) =
-                        pxr::UsdGeomCamera(cam_prim);
-
-                    // Preserve position, orientation and speed
-                    auto* first_camera =
-                        static_cast<FirstPersonCamera*>(free_camera_.get());
-                    first_camera->LookTo(current_pos, current_dir, current_up);
-                    first_camera->SetMoveSpeed(current_speed);
-
-                    engine_status.cam_type = CamType::First;
+                if (engine_status.cam_type != CamType::First && rig_) {
+                    rig_->set_mode(camera::CameraMode::FirstPerson);
+                    sync_cam_type_from_rig();
                 }
             }
             if (ImGui::MenuItem(
                     "Third Personal",
                     0,
                     this->engine_status.cam_type == CamType::Third)) {
-                if (engine_status.cam_type != CamType::Third) {
-                    // Get current camera state
-                    auto cam_prim = free_camera_->GetPrim();
-                    auto current_pos = free_camera_->GetPosition();
-                    auto current_dir = free_camera_->GetDir();
-                    auto current_up = free_camera_->GetUp();
-                    double current_speed = 1.0;
-                    cam_prim.GetAttribute(pxr::TfToken("move_speed"))
-                        .Get(&current_speed);
-
-                    // Try to find a smart target position by raycasting from
-                    // screen center
+                if (engine_status.cam_type != CamType::Third && rig_) {
+                    // Find a smart orbit target by raycasting from screen
+                    // center before switching (the rig's set_mode derives
+                    // one 10 units ahead otherwise).
                     using namespace pxr;
-                    pxr::GfVec3d target;
+                    GfVec3d target;
                     double distance = 10.0;
+                    auto current_pos = rig_->camera()->GetPosition();
+                    auto current_dir = rig_->camera()->GetDir();
 
-                    spdlog::info("Attempting raycast from screen center...");
-
-                    // Raycast from screen center
                     GfVec3d hit_point;
                     GfVec3d hit_normal;
                     SdfPath hit_path;
@@ -222,7 +159,6 @@ void UsdviewEngine::DrawMenuBar()
                     int hit_instance_index;
                     HdInstancerContext instancer_context;
 
-                    // Create narrowed frustum around screen center (NDC 0,0)
                     auto narrowed = cached_frustum_.ComputeNarrowedFrustum(
                         GfVec2d(0.0, 0.0),
                         GfVec2d(
@@ -241,7 +177,6 @@ void UsdviewEngine::DrawMenuBar()
                             &instancer,
                             &hit_instance_index,
                             &instancer_context)) {
-                        // Hit something! Use the hit point as target
                         target = hit_point;
                         distance = (hit_point - current_pos).GetLength();
                     }
@@ -250,58 +185,75 @@ void UsdviewEngine::DrawMenuBar()
                         target = current_pos + current_dir * 10.0;
                     }
 
-                    // Switch to third person
-                    free_camera_ = std::make_unique<ThirdPersonCamera>();
-                    static_cast<pxr::UsdGeomCamera&>(*free_camera_) =
-                        pxr::UsdGeomCamera(cam_prim);
-
-                    auto* third_camera =
-                        static_cast<ThirdPersonCamera*>(free_camera_.get());
-
-                    // Set target and distance based on raycast result
-                    third_camera->SetTargetPosition(target);
-                    third_camera->SetDistance(distance);
-
-                    // Calculate yaw and pitch from current direction
-                    double azimuth, elevation, length;
-                    third_camera->CartesianToSpherical(
-                        -current_dir, azimuth, elevation, length);
-                    third_camera->SetRotation(azimuth, elevation);
-
-                    // Preserve move speed
-                    third_camera->SetMoveSpeed(current_speed);
-
-                    // Save this new state
-                    third_camera->SaveState();
-
-                    engine_status.cam_type = CamType::Third;
+                    rig_->set_mode(camera::CameraMode::ThirdPerson);
+                    if (auto* third = rig_->third_person()) {
+                        third->SetTargetPosition(target);
+                        third->SetDistance(distance);
+                        double azimuth, elevation, length;
+                        third->CartesianToSpherical(
+                            -current_dir, azimuth, elevation, length);
+                        third->SetRotation(azimuth, elevation);
+                        third->SavePose();
+                    }
+                    sync_cam_type_from_rig();
                 }
             }
             ImGui::EndMenu();
         }
 
-        // Scene-driven follow camera: toggle writes the same attribute demo
-        // scenes author, so the choice survives camera re-creation and is
-        // visible in the USD stage.
+        // Scene-driven follow camera: toggles the same attribute demo
+        // scenes author, so the choice survives reloads. Lives on the rig's
+        // hidden /metadata prim now.
         {
-            auto cam_prim = free_camera_->GetPrim();
-            std::string follow_path;
-            cam_prim.GetAttribute(pxr::TfToken("third_person:followTarget"))
-                .Get(&follow_path);
+            std::string follow_path =
+                rig_ ? rig_->follow_target_string() : std::string();
             bool following = !follow_path.empty();
             if (ImGui::MenuItem("Follow Character", nullptr, following, true)) {
-                auto stage = stage_->get_usd_stage();
-                pxr::UsdEditContext edit_ctx(stage, stage->GetRootLayer());
-                auto attr = cam_prim.CreateAttribute(
-                    pxr::TfToken("third_person:followTarget"),
-                    pxr::SdfValueTypeNames->String);
                 if (following) {
-                    attr.Set(std::string(""));
+                    rig_->set_follow_target_string(std::string());
                 }
                 else {
-                    auto target = character::find_first_character_path(stage);
-                    attr.Set(target.GetString());
+                    auto target = character::find_first_character_path(
+                        stage_->get_usd_stage());
+                    rig_->set_follow_target_string(target.GetString());
                 }
+            }
+        }
+
+        // Camera lock (Blender's lock-camera-to-view): locked, navigation
+        // authors the camera (auto-key gates samples vs. static default);
+        // its keyed animation drives the view. Unlocked, the free camera
+        // never touches scene cameras.
+        if (ImGui::BeginMenu("Lock To Camera")) {
+            auto cameras = stage_->get_scene_cameras();
+            if (cameras.empty()) {
+                ImGui::MenuItem("(no scene cameras)", nullptr, false, false);
+            }
+            for (auto& path : cameras) {
+                bool selected = rig_ && rig_->locked_to() == path;
+                if (ImGui::MenuItem(
+                        path.GetName().c_str(), nullptr, selected)) {
+                    rig_->lock_to(path);
+                }
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem(
+                    "Unlock", nullptr, false, rig_ && rig_->locked())) {
+                rig_->unlock();
+            }
+            ImGui::EndMenu();
+        }
+        {
+            bool locked = rig_ && rig_->locked();
+            if (ImGui::MenuItem(
+                    "Create Camera From View", nullptr, false, !locked)) {
+                stage_->create_camera_from_view();  // also locks the rig
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                ImGui::SetTooltip(
+                    "Create a scene camera at the current view, mark it "
+                    "main and lock to it.\nUnlock first to create another "
+                    "one.");
             }
         }
         ImGui::EndMenu();
@@ -475,37 +427,21 @@ void UsdviewEngine::OnFrame(float delta_time)
     // Use the current render time for camera query
     UsdTimeCode current_render_time = stage_->get_render_time();
 
-    GfFrustum frustum =
-        free_camera_->GetCamera(current_render_time).GetFrustum();
-
-    double fov, aspect_ratio, near_distance, far_distance;
-
-    frustum.GetPerspective(&fov, &aspect_ratio, &near_distance, &far_distance);
-
-    frustum.SetPerspective(
-        fov,
-        float(render_buffer_size_[0]) / float(render_buffer_size_[1]),
-        near_distance,
-        far_distance);
+    GfFrustum frustum = live_camera_frustum(current_render_time);
 
     GfMatrix4d projectionMatrix = frustum.ComputeProjectionMatrix();
     GfMatrix4d viewMatrix = frustum.ComputeViewMatrix();
 
+    renderer_->SetCameraState(viewMatrix, projectionMatrix);
+
     // Cache frustum for raycast during camera switching
     cached_frustum_ = frustum;
 
-    renderer_->SetCameraState(viewMatrix, projectionMatrix);
-
     // Update third person camera's view information (for proper panning)
-    if (engine_status.cam_type == CamType::Third) {
-        auto* third_camera =
-            static_cast<ThirdPersonCamera*>(free_camera_.get());
-        third_camera->SetView(frustum);
-
-        // Update cache for Inspector delta calculation
-        cached_camera_pos_ = third_camera->GetPosition();
-        cached_target_pos_ = third_camera->GetTargetPosition();
-        camera_state_cached_ = true;
+    if (engine_status.cam_type == CamType::Third && rig_) {
+        if (auto* third_camera = rig_->third_person()) {
+            third_camera->SetView(frustum);
+        }
     }
 
     _renderParams.enableLighting = true;
@@ -528,12 +464,14 @@ void UsdviewEngine::OnFrame(float delta_time)
     _renderParams.clearColor = GfVec4f(1.f, 1.f, 1.f, 1.f);
     // _renderParams.clearColor = GfVec4f(0.2f, 0.2f, 0.2f, 1.f);
 
-    for (int i = 0; i < free_camera_->GetCamera(current_render_time)
-                            .GetClippingPlanes()
-                            .size();
-         ++i) {
-        _renderParams.clipPlanes[i] =
-            free_camera_->GetCamera(current_render_time).GetClippingPlanes()[i];
+    // Clipping planes come from the rig's lens (or the locked camera's
+    // lens through live_camera_frustum's override) — not from a USD camera
+    // prim anymore.
+    if (rig_) {
+        const auto& planes = rig_->camera()->lens().GetClippingPlanes();
+        for (size_t i = 0; i < planes.size() && i < 6; ++i) {
+            _renderParams.clipPlanes[i] = planes[i];
+        }
     }
 
     GlfSimpleLightVector lights;
@@ -679,7 +617,7 @@ void UsdviewEngine::OnFrame(float delta_time)
                 point[1],
                 point[2]);
 
-            // Emit viewport pick event to notify UsdFileViewer
+            // Emit viewport pick event to notify the Stage Viewer panel
             if (window) {
                 window->events().emit_any("viewport_prim_picked", path);
             }
@@ -740,46 +678,81 @@ void UsdviewEngine::OnFrame(float delta_time)
     time_controller();
 }
 
+pxr::GfFrustum UsdviewEngine::live_camera_frustum(pxr::UsdTimeCode time)
+{
+    // Lens resolves from the LOCKED scene camera when locked (you are
+    // looking through it), else from the rig's own lens; the transform
+    // always comes from the rig's live navigation pose — the viewport
+    // keeps steering freely, scene cameras keep their keyed animation, and
+    // the two only meet through the camera lock.
+    const pxr::GfCamera* lens_override = nullptr;
+    pxr::GfCamera locked_lens;
+    if (rig_ && rig_->locked()) {
+        auto prim =
+            pxr::UsdGeomCamera::Get(stage_->get_usd_stage(), rig_->locked_to());
+        if (prim) {
+            locked_lens = prim.GetCamera(time);
+            lens_override = &locked_lens;
+        }
+    }
+
+    double aspect =
+        double(render_buffer_size_[0]) / double(render_buffer_size_[1]);
+    if (!(aspect > 0.0) || !std::isfinite(aspect)) {
+        aspect = 1.0;
+    }
+    return rig_->view_frustum(lens_override, aspect);
+}
+
 void UsdviewEngine::time_controller()
 {
+    // The slider displays TIME CODES directly (labeled seconds — the
+    // editor's tc-as-seconds convention; frames = tc * tps exist only as
+    // the dope sheet's display layer) over the SAME range Stage::tick
+    // advances through. Playback advance lives in Stage::tick (one time
+    // code per wall-clock second, real elapsed dt, headless parity); this
+    // UI only scrubs and toggles.
+    auto range_tc = stage_->playback_time_code_range();
+    float range_min = static_cast<float>(range_tc.first);
+    float range_max = static_cast<float>(range_tc.second);
+
     timecode = stage_->get_render_time().GetValue();
 
     if (is_active && ImGui::IsKeyReleased(ImGuiKey_Space)) {
-        playing = !playing;
+        stage_->set_playing(!stage_->is_playing());
     }
-    if (playing) {
-        timecode += 1.0f / 60.f;
-
-        if (timecode > time_code_max) {
-            timecode = 0;
+    if (stage_->is_playing()) {
+        // Show the tick-driven playhead while playing (slider is read-only
+        // then; scrubbing pauses first).
+        ImGui::ProgressBar(
+            (timecode - range_min) / std::max(1e-6f, (range_max - range_min)),
+            ImVec2(ImGui::GetContentRegionAvail().x, 0.0f));
+    }
+    else {
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        if (ImGui::SliderFloat(
+                "##timecode", &timecode, range_min, range_max, "%.2f s")) {
+            stage_->set_render_time(timecode);
         }
-        stage_->set_render_time(timecode);
     }
-
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-    if (ImGui::SliderFloat("##timecode", &timecode, 0, time_code_max)) {
-        stage_->set_render_time(timecode);
-    }
-
-    // TODO:  1.加个显示当前仿真进度的进度条 (current_time)
 }
 
 bool UsdviewEngine::JoystickButtonUpdate(int button, bool pressed)
 {
-    free_camera_->JoystickButtonUpdate(button, pressed);
+    rig_->camera()->JoystickButtonUpdate(button, pressed);
     return false;
 }
 
 bool UsdviewEngine::JoystickAxisUpdate(int axis, float value)
 {
-    free_camera_->JoystickUpdate(axis, value);
+    rig_->camera()->JoystickUpdate(axis, value);
     return false;
 }
 
 bool UsdviewEngine::KeyboardUpdate(int key, int scancode, int action, int mods)
 {
     // 'B' key toggles brush mode
-    if (key == GLFW_KEY_B && action == GLFW_PRESS) {
+    if (key == camera_keys::B && action == camera_keys::kPress) {
         brush_mode_ = !brush_mode_;
         is_drawing_ = false;
         brush_new_point_ = false;
@@ -788,14 +761,14 @@ bool UsdviewEngine::KeyboardUpdate(int key, int scancode, int action, int mods)
     }
 
     if (is_active) {
-        free_camera_->KeyboardUpdate(key, scancode, action, mods);
+        rig_->camera()->KeyboardUpdate(key, scancode, action, mods);
     }
     return false;
 }
 
 bool UsdviewEngine::MousePosUpdate(double xpos, double ypos)
 {
-    free_camera_->MousePosUpdate(xpos, ypos);
+    rig_->camera()->MousePosUpdate(xpos, ypos);
 
     // Brush mode: sample the brush position during a drag (pen down). We do
     // NOT gate on is_hovered here — ImGui::IsItemHovered() returns false
@@ -827,7 +800,7 @@ bool UsdviewEngine::MousePosUpdate(double xpos, double ypos)
 bool UsdviewEngine::MouseScrollUpdate(double xoffset, double yoffset)
 {
     if (is_hovered) {
-        free_camera_->MouseScrollUpdate(xoffset, yoffset);
+        rig_->camera()->MouseScrollUpdate(xoffset, yoffset);
     }
     return false;
 }
@@ -836,12 +809,12 @@ bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
 {
     // Middle button: camera control (orbit or pan based on Shift)
     // PRESS only inside widget, RELEASE anywhere to prevent stuck state
-    if (button == GLFW_MOUSE_BUTTON_MIDDLE) {
-        if (action == GLFW_PRESS && is_hovered) {
-            free_camera_->MouseButtonUpdate(button, action, mods);
+    if (button == camera_keys::kMouseMiddle) {
+        if (action == camera_keys::kPress && is_hovered) {
+            rig_->camera()->MouseButtonUpdate(button, action, mods);
         }
-        else if (action == GLFW_RELEASE) {
-            free_camera_->MouseButtonUpdate(button, action, mods);
+        else if (action == camera_keys::kRelease) {
+            rig_->camera()->MouseButtonUpdate(button, action, mods);
         }
         return false;
     }
@@ -856,8 +829,8 @@ bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
 
     // Brush mode: left click starts/stops stroke
     if (brush_mode_) {
-        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS &&
-            is_hovered) {
+        if (button == camera_keys::kMouseLeft &&
+            action == camera_keys::kPress && is_hovered) {
             is_drawing_ = true;
             stroke_start_time_ = ImGui::GetTime();
 
@@ -870,7 +843,8 @@ bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
             emit_brush_state();
             return false;
         }
-        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE) {
+        if (button == camera_keys::kMouseLeft &&
+            action == camera_keys::kRelease) {
             if (is_drawing_) {
                 spdlog::info("Brush pen up at time={:.3f}", brush_time_);
                 brush_active_ = false;
@@ -884,19 +858,19 @@ bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
     }
 
     // Normal mode: left button picking/selection only
-    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS &&
+    if (button == camera_keys::kMouseLeft && action == camera_keys::kPress &&
         is_hovered) {
         // Trigger picking
         left_mouse_pressed = true;
         return false;
     }
-    if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_RELEASE) {
+    if (button == camera_keys::kMouseLeft && action == camera_keys::kRelease) {
         left_mouse_pressed = false;
         return false;
     }
 
     // Right button: clear selection
-    if (button == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS &&
+    if (button == camera_keys::kMouseRight && action == camera_keys::kPress &&
         is_hovered) {
         // Clear selection
         on_prim_selected(pxr::SdfPath());  // Empty path clears selection
@@ -911,59 +885,17 @@ bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
 
 void UsdviewEngine::Animate(float elapsed_time_seconds)
 {
-    // Ensure camera uses the correct time code for any transform updates
-    if (free_camera_) {
-        free_camera_->SetCurrentTime(stage_->get_render_time());
-    }
+    // Camera rig animation (input integration + scene-driven follow), the
+    // camera lock sync, view-frame publishing and playback advance all run
+    // in Stage::tick — the widget only forwards raw input (between ticks,
+    // through the rig camera's Keyboard*/Mouse* methods) and renders the
+    // live pose. A FREE camera therefore never follows animation here:
+    // only the lock makes the view follow a (keyed) scene camera.
 
-    // Publish the ground-projected camera frame so gameplay movement
-    // (character controllers) is camera-relative, like a standard
-    // third-person game. Falls back to the identity frame (+Y forward).
-    if (free_camera_) {
-        pxr::GfVec3d dir = free_camera_->GetDir();
-        dir[2] = 0.0;
-        if (dir.GetLength() < 1e-6) {
-            dir = pxr::GfVec3d(0, 1, 0);
-        }
-        dir.Normalize();
-        pxr::GfVec3d right =
-            pxr::GfCross(dir, pxr::GfVec3d(0, 0, 1)).GetNormalized();
-        auto& input_state = stage_->get_input_state();
-        input_state.set_view_frame(
-            static_cast<float>(dir[0]),
-            static_cast<float>(dir[1]),
-            static_cast<float>(right[0]),
-            static_cast<float>(right[1]));
-    }
-
-    // Scene-driven camera follow: the /FreeCamera prim may carry
-    // `third_person:followTarget = "/Character"` (authored by demo scenes or
-    // toggled from the menu). Read it each frame and hand it to the camera.
-    if (engine_status.cam_type == CamType::Third && free_camera_) {
-        auto* third_camera =
-            static_cast<ThirdPersonCamera*>(free_camera_.get());
-        auto prim = free_camera_->GetPrim();
-        std::string follow_path;
-        double follow_height = 1.0;
-        if (prim.GetAttribute(pxr::TfToken("third_person:followTarget"))
-                .Get(&follow_path) &&
-            !follow_path.empty()) {
-            prim.GetAttribute(pxr::TfToken("third_person:followHeightOffset"))
-                .Get(&follow_height);
-            third_camera->SetFollowTarget(
-                pxr::SdfPath(follow_path), follow_height);
-        }
-        else {
-            third_camera->ClearFollowTarget();
-        }
-    }
-
-    free_camera_->Animate(elapsed_time_seconds);
-
-    // Notify Inspector only if there was actual user interaction
-    // This clears the cached Euler angles so rotation values update in UI
-    if (engine_status.cam_type == CamType::Third) {
-        if (free_camera_->HadInteractionLastFrame() && window) {
+    // Notify the Inspector after user navigation so it clears its cached
+    // Euler angles and rotation values update in the UI.
+    if (rig_ && engine_status.cam_type == CamType::Third) {
+        if (rig_->camera()->HadInteractionLastFrame() && window) {
             window->events().emit_any("camera_transform_modified", std::any());
         }
     }
@@ -988,13 +920,8 @@ void UsdviewEngine::CreateGLContext()
 
 UsdviewEngine::~UsdviewEngine()
 {
-    // Save camera state before destruction
-    if (engine_status.cam_type == CamType::Third && free_camera_) {
-        auto* third_camera =
-            static_cast<ThirdPersonCamera*>(free_camera_.get());
-        third_camera->SaveState();
-    }
-
+    // Rig state (Stage-owned) persists through SavePose on interaction
+    // ticks; nothing to flush here — the rig outlives the viewport.
     command_list_ = nullptr;
     data_.reset();
     assert(RHI::get_device());
@@ -1009,9 +936,6 @@ bool UsdviewEngine::BuildUI()
 
     // Subscribe to selection events on first frame
     subscribe_to_selection_events();
-
-    // Subscribe to camera transform modification events
-    subscribe_to_camera_transform_events();
 
     auto delta_time = ImGui::GetIO().DeltaTime;
 
@@ -1249,8 +1173,14 @@ void UsdviewEngine::subscribe_to_selection_events()
 {
     if (!selection_event_subscribed_ && window) {
         selection_event_subscribed_ = true;
+        // The bus never unsubscribes and this panel can be closed and
+        // recreated — guard the callback with a weak marker so it no-ops
+        // after destruction instead of calling into freed memory.
+        std::weak_ptr<bool> alive = lifetime_marker_;
         window->events().subscribe_any(
-            "prim_selected", [this](const std::any& event_data) {
+            "prim_selected", [this, alive](const std::any& event_data) {
+                if (alive.expired())
+                    return;
                 try {
                     const auto& path = std::any_cast<pxr::SdfPath>(event_data);
                     on_prim_selected(path);
@@ -1259,86 +1189,6 @@ void UsdviewEngine::subscribe_to_selection_events()
                     // Silently ignore invalid event data
                 }
             });
-    }
-}
-
-void UsdviewEngine::subscribe_to_camera_transform_events()
-{
-    if (!camera_transform_event_subscribed_ && window) {
-        camera_transform_event_subscribed_ = true;
-        window->events().subscribe_any(
-            "camera_transform_modified", [this](const std::any& event_data) {
-                on_camera_transform_modified();
-            });
-    }
-}
-
-void UsdviewEngine::on_camera_transform_modified()
-{
-    if (free_camera_) {
-        bool isThirdPerson = (engine_status.cam_type == CamType::Third);
-
-        // Ensure we are reading from the correct time
-        free_camera_->SetCurrentTime(stage_->get_render_time());
-
-        // Reload camera state from USD prim (this reads Inspector's
-        // modifications) Inspector only modifies translation, rotation stays
-        // the same
-        free_camera_->ReloadFromUsd();
-
-        // For third person camera, synchronize spherical coords to match the
-        // new Matrix
-        if (isThirdPerson) {
-            auto* third_camera =
-                static_cast<ThirdPersonCamera*>(free_camera_.get());
-
-            // 1. Get the new Cartesian state from BaseCamera (populated by
-            // ReloadFromUsd)
-            pxr::GfVec3d newPos = third_camera->GetPosition();
-            pxr::GfVec3d newDir = third_camera->GetDir();  // View direction
-
-            // 2. Read stored Distance from USD (Matrix loses distance info)
-            double savedDistance = 10.0;
-            auto prim = third_camera->GetPrim();
-            if (prim) {
-                auto distAttr =
-                    prim.GetAttribute(pxr::TfToken("third_person:distance"));
-                if (distAttr) {
-                    double d;
-                    distAttr.Get(&d);
-                    if (d > 0.1)
-                        savedDistance = d;
-                }
-            }
-
-            // 3. Recalculate Target and Rotation from Pos/Dir/Dist
-            // Target = Pos + Dir * Dist
-            pxr::GfVec3d newTargetPos = newPos + newDir * savedDistance;
-
-            // Offset Direction (Target -> Camera) = -Dir
-            pxr::GfVec3d offsetDir = -newDir;
-
-            // Pitch = asin(z)
-            double newPitch =
-                std::asin(std::max(-1.0, std::min(1.0, offsetDir[2])));
-
-            // Yaw = atan2(y, x)
-            double newYaw = std::atan2(offsetDir[1], offsetDir[0]);
-
-            // 4. Update Internal State & Write back to USD attributes
-            third_camera->SetTargetPosition(newTargetPos);
-            third_camera->SetDistance(savedDistance);
-            third_camera->SetRotation(newYaw, newPitch);
-
-            // Write the derived spherical coords back to USD so they match the
-            // Matrix
-            third_camera->SaveState();
-
-            // Update cache for next time
-            cached_camera_pos_ = third_camera->GetPosition();
-            cached_target_pos_ = third_camera->GetTargetPosition();
-            camera_state_cached_ = true;
-        }
     }
 }
 
@@ -1407,17 +1257,8 @@ void UsdviewEngine::DrawGizmo(
     GfMatrix4d object_matrix =
         xformable.ComputeLocalToWorldTransform(current_time);
 
-    // Get camera matrices
-    GfFrustum frustum = free_camera_->GetCamera(current_time).GetFrustum();
-
-    // Maintain correct aspect ratio for Gizmo projection
-    double fov, aspect_ratio, near_distance, far_distance;
-    frustum.GetPerspective(&fov, &aspect_ratio, &near_distance, &far_distance);
-    frustum.SetPerspective(
-        fov,
-        float(render_buffer_size_[0]) / float(render_buffer_size_[1]),
-        near_distance,
-        far_distance);
+    // Get camera matrices (live navigation pose, matching the render path)
+    GfFrustum frustum = live_camera_frustum(current_time);
 
     GfMatrix4d viewMatrix = frustum.ComputeViewMatrix();
     GfMatrix4d projectionMatrix = frustum.ComputeProjectionMatrix();
@@ -1470,24 +1311,26 @@ void UsdviewEngine::DrawGizmo(
         GfMatrix4d local_matrix =
             new_world_matrix * parent_world_matrix.GetInverse();
 
-        // Optimize: Check if we can update an existing TransformOp instead of
-        // clearing/recreating This prevents massive schema churn and helps with
-        // "drifting" (update lag)
-        bool op_set = false;
-        bool resets = false;
-        std::vector<UsdGeomXformOp> ops = xformable.GetOrderedXformOps(&resets);
+        // Auto-key off: gizmo edits write the static default pose (they do
+        // not record onto the timeline). Auto-key on: author/overwrite the
+        // sample at the playhead, like Blender's automatic keyframing.
+        UsdTimeCode write_time =
+            stage_->is_auto_key() ? current_time : UsdTimeCode::Default();
 
-        if (ops.size() == 1 &&
-            ops[0].GetOpType() == UsdGeomXformOp::TypeTransform) {
-            ops[0].Set(local_matrix, current_time);
-            op_set = true;
+        bool op_set = true;
+        if (animation_keys::IsAuthorableStack(xformable)) {
+            // Author on the decomposed channels so keyed transforms
+            // interpolate via quaternion slerp instead of matrix
+            // element-lerp; legacy matrix ops are migrated inside.
+            op_set = animation_keys::AuthorLocalTransform(
+                xformable, local_matrix, write_time);
         }
         else {
-            // If complex stack, fallback to collapse strategy
+            // Genuinely exotic stack the editor cannot decompose: fall back
+            // to the collapse strategy.
             xformable.ClearXformOpOrder();
             UsdGeomXformOp transformOp = xformable.MakeMatrixXform();
-            transformOp.Set(local_matrix, current_time);
-            op_set = true;
+            transformOp.Set(local_matrix, write_time);
         }
 
         // Notify that transform was modified via Gizmo
@@ -1503,9 +1346,14 @@ void UsdviewEngine::DrawViewManipulate(
 {
     using namespace pxr;
 
-    // Get camera matrices using current render time
+    // The corner axis gizmo mirrors what the viewport renders: the LIVE
+    // rig pose (never the USD-side camera value — once a camera carries
+    // keys, Default-time queries are shadowed and the gizmo would freeze
+    // at the last keyed sample while the view keeps moving). Locked to a
+    // scene camera the rig pose IS the camera pose, so the gizmo follows
+    // the camera's animation naturally.
     UsdTimeCode current_time = stage_->get_render_time();
-    GfFrustum frustum = free_camera_->GetCamera(current_time).GetFrustum();
+    GfFrustum frustum = live_camera_frustum(current_time);
     GfMatrix4d viewMatrix = frustum.ComputeViewMatrix();
 
     // Convert to float array for ImGuizmo
@@ -1521,16 +1369,14 @@ void UsdviewEngine::DrawViewManipulate(
     float view_manipulate_top = viewport_pos.y;
 
     // Calculate camera distance for ViewManipulate
-    GfVec3d cam_pos = free_camera_->GetPosition();
+    GfVec3d cam_pos = rig_->camera()->GetPosition();
     GfVec3d target_pos(0, 0, 0);
-    if (engine_status.cam_type == CamType::Third) {
-        auto* third_camera =
-            static_cast<ThirdPersonCamera*>(free_camera_.get());
+    if (auto* third_camera = rig_->third_person()) {
         target_pos = third_camera->GetTargetPosition();
     }
     else {
         // For first person, use a point in front of the camera
-        target_pos = cam_pos + free_camera_->GetDir() * 10.0;
+        target_pos = cam_pos + rig_->camera()->GetDir() * 10.0;
     }
     float distance = static_cast<float>((target_pos - cam_pos).GetLength());
 
@@ -1577,45 +1423,16 @@ void UsdviewEngine::DrawViewManipulate(
         new_cam_dir.Normalize();
         new_cam_up.Normalize();
 
-        // Update camera based on type
-        if (engine_status.cam_type == CamType::Third) {
-            auto* third_camera =
-                static_cast<ThirdPersonCamera*>(free_camera_.get());
-            GfVec3d original_target = third_camera->GetTargetPosition();
-
-            // Use the new SetCameraStateFromMatrix method to directly update
-            // camera state This preserves the full camera orientation including
-            // any roll component
+        // Update the rig (SetCameraStateFromMatrix/LookTo also persist the
+        // pose and mark it user-driven for the camera-lock arbitration).
+        if (auto* third_camera = rig_->third_person()) {
             third_camera->SetCameraStateFromMatrix(
                 new_cam_pos, new_cam_dir, new_cam_up);
-
-            // Now back-calculate Yaw/Pitch and Distance relative to the
-            // original target for state saving The camera's actual pose is
-            // already set by BaseLookAt above
-            double new_distance = (new_cam_pos - original_target).GetLength();
-            third_camera->SetDistance(new_distance);
-
-            GfVec3d offset = new_cam_pos - original_target;
-            double azimuth, elevation, length;
-            third_camera->CartesianToSpherical(
-                offset, azimuth, elevation, length);
-
-            // No clamping here - let the angles be what they are for state
-            // saving
-            third_camera->SetRotation(azimuth, elevation);
-
-            // Save state to USD attributes (SaveState writes
-            // Yaw/Pitch/Distance/Target to USD) Don't call Animate() as it
-            // would rebuild the camera from Yaw/Pitch, overwriting the exact
-            // pose we got from ViewManipulate
-            third_camera->SaveState();
         }
-        else {
-            // For first person camera
-            auto* first_camera =
-                static_cast<FirstPersonCamera*>(free_camera_.get());
+        else if (auto* first_camera = rig_->first_person()) {
             first_camera->LookTo(new_cam_pos, new_cam_dir, new_cam_up);
-            first_camera->UpdateUsdTransform();  // Ensure we write back to USD
+            first_camera->SavePose();
+            first_camera->MarkInteraction();
         }
 
         // Notify changes

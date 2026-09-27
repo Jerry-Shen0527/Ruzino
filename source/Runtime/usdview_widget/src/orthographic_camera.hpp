@@ -3,15 +3,13 @@
 #include <pxr/base/gf/vec2d.h>
 #include <pxr/base/gf/vec3d.h>
 
-#include "free_camera.hpp"
+#include "camera/free_camera.hpp"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 
-class OrthographicCamera : public BaseCamera {
+class OrthographicCamera : public camera::BaseCamera {
    public:
     OrthographicCamera() = default;
-
-    explicit OrthographicCamera(const pxr::UsdGeomCamera& camera);
 
     void MousePosUpdate(double xpos, double ypos) override;
     void MouseButtonUpdate(int button, int action, int mods) override;
