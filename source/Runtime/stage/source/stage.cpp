@@ -492,6 +492,11 @@ void Stage::save_open_editors(const std::vector<std::string>& entries)
 {
     auto meta_path = pxr::SdfPath("/__RuzinoMetadata__");
     auto prim = stage->DefinePrim(meta_path);
+    // Editor state, not scene content — keep it out of the stage tree and
+    // out of prim discovery (same convention as the camera rig's hidden
+    // /metadata prim).
+    if (!prim.IsHidden())
+        prim.SetMetadata(pxr::TfToken("hidden"), true);
 
     auto attr = prim.CreateAttribute(
         pxr::TfToken("open_editors"), pxr::SdfValueTypeNames->StringArray);
@@ -506,6 +511,10 @@ std::vector<std::string> Stage::load_open_editors()
     if (!prim) {
         return {};
     }
+    // Files saved before this prim was marked hidden: hide it in-session
+    // so it doesn't show up in the tree either.
+    if (!prim.IsHidden())
+        prim.SetMetadata(pxr::TfToken("hidden"), true);
 
     auto attr = prim.GetAttribute(pxr::TfToken("open_editors"));
     if (!attr) {
