@@ -2,9 +2,8 @@
 
 > 复现 Wetbrush (Chen et al., SIGGRAPH Asia 2015) 的 GPU bristle-level 3D 绘画
 > 仿真与渲染。本文档记录架构演进、已完成工作、关键经验教训、遗留目标。
-> 论文原文（带图转录）见 `docs/paper_wetbrush_chen2015/`；
-> `docs/Wetbrush_GPU_based_3D_painting_simulation_at_the.md` 为纯文本旧版
-> （图片链接已失效、公式上标有 OCR 损伤，优先用前者）。
+> 论文原文（带图转录）见 `docs/paper_wetbrush_chen2015/`（早前的纯文本
+> OCR 转录已删除：图片链接失效且公式上标有损伤）。
 
 ## 目标
 
@@ -544,8 +543,8 @@ pen-up 帧 fluid 节点清空这些光栅缓冲（避免幽灵粒子群）。
 ### 18. 回归论文本意：双模式渲染 + 粒子密度 + 活动窗口内存模型（2026-08-23）
 
 用户对 §17 的结果指出两处残留（活动窗口内颜色更深的圆盘、窗口外颗粒感
-+ 偏窄），并要求对照 paper 原文审查 §17 的操作哪些是 hack。通读
-`docs/Wetbrush_GPU_based_3D_painting_simulation_at_the.md` 后的结论与重构：
++ 偏窄），并要求对照 paper 原文审查 §17 的操作哪些是 hack。通读论文
+（`docs/paper_wetbrush_chen2015/`）后的结论与重构：
 
 #### Hack 审查结论（对照 paper 原文）
 

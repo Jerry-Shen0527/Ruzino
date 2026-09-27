@@ -25,7 +25,7 @@ cd Binaries/Debug
 USTC_CG_2025
 The 3D assignments for the computer graphics course for 2025，Spring.
 
-# 常见问题 [点击跳转->](./doc/FAQ.md)
+# 常见问题 [点击跳转->](./docs/FAQ.md)
 
 # Build
 首先确保submodules都已就位

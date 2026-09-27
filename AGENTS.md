@@ -145,6 +145,173 @@ python scripts/format_and_commit_manager.py
 
 Per-frame accumulation across ticks is driven by the **simulation-zone feedback loop**, not by per-node logic; Python-built zones must use `RuzinoGraph.createSimulationZone()` (bare `createNode` leaves `paired_node` null and silently stops accumulating). Full mechanism, `Node::storage` channels, and the three gates a headless `Stage.tick()` loop must open: `docs/simulation_mechanism.md`.
 
+## Editor UI (ImGui)
+
+- Layout persistence: `imgui.ini` lives in `%LOCALAPPDATA%/Ruzino/imgui.ini`
+  (override with `RZ_IMGUI_INI`), never in the working directory — test exes
+  and the main app used to pollute a shared cwd-level ini with hundreds of
+  pointer-keyed window entries.
+- Window identity must be stable across runs: pointer-based `##id` suffixes
+  break ini restore AND `register_widget` dedup. Widgets with content to key
+  on should call `set_unique_id()` (or override `GetWindowUniqueName()` as
+  `Display Name##stable_id`); unnamed widgets fall back to a per-run
+  construction serial.
+- First run (or Window → Reset Layout) builds the default dock layout via
+  `BuildDefaultDockLayout()` in `source/Editor/GUI/source/window.cpp`; the
+  panel names it docks are the `kPanel*` constants at the top of that file.
+  New always-on panels should be added there.
+- The stage panels are two top-level widgets sharing a
+  `StagePanelsState` (selection + material cache):
+  `StageViewerWidget` ("Stage Viewer") and `InspectorWidget` ("Inspector") in
+  `usdview_widget/include/widgets/usdtree/usd_fileviewer.h`. Don't draw raw
+  `ImGui::Begin` windows from inside a widget — register an IWidget instead.
+- Text drawn inside a node-editor canvas must go through
+  `CanvasTextUnformatted` / `CanvasText` (nodes/ui/imgui.hpp): the canvas
+  scales all vertices by its zoom, so plain `ImGui::Text` blurs once zoomed
+  in. The helpers rasterize glyphs at size*zoom (1.92 dynamic fonts) via a
+  RAW `AddText` (no item is registered — a zoomed `ImGui::Text` would leak
+  its size into the horizontal layout and deform node boxes) and then
+  submit exactly one base-size `Dummy` for layout/hover. Side
+  panes/popups outside `ed::Begin()/End()` keep plain ImGui calls.
+  Interactive widgets inside the canvas (InputText, sliders…) cannot be
+  zoom-compensated — keep them base-size on purpose. `node_ui_test`'s zoom
+  probe (zoom out then in) pins node-width stability — it lives INSIDE
+  nodes_ui_imgui (`create_canvas_zoom_probe_widget`), which is required for
+  it to actually exercise the zoom>1 re-rasterization branch (see the
+  static-blueprints pitfall below). `NodeEditorWidgetBase::nodes_drawn_hook`
+  is the seam for measuring node geometry inside the editor scope.
+- **blueprints is a SHARED library (deliberate).** The node-editor keeps a
+  process-wide "current editor" pointer (`s_Editor` in
+  imgui_node_editor_api.cpp), exactly like imgui's current context. This
+  does NOT limit editor COUNT — `ed::CreateEditor()` contexts are
+  per-widget and unlimited (render graph, geometry graph, MaterialX
+  editor coexist; each widget calls `SetCurrentEditor(its own)` in its
+  Begin); what must be unique per process is the pointer itself. It used
+  to be a STATIC library, giving every module its own copy — an
+  `ed::GetNodeSize` call from a test exe crashed at address 0x2E0 reading
+  its null copy (this masqueraded as an add_node crash for a while), and
+  after widget destruction the DLL-side pointer dangled and
+  `GetCurrentZoom` read freed memory. `node_ui_test`'s phase 1 asserts
+  `ed::GetCurrentEditor() != nullptr` from the exe while a DLL-side widget
+  is alive — that fails if anyone flips blueprints back to STATIC.
+  Export macros: `IMGUI_NODE_EDITOR_API`/`BLUEPRINTS_API` (api.h, gated by
+  BUILD_BLUEPRINTS_MODULE which AddLibrary.cmake defines). DLL-side seams
+  that remain useful regardless: `NodeEditorWidgetBase::nodes_drawn_hook`,
+  `create_canvas_zoom_probe_widget`.
+- `NodeTree::add_node` with an unregistered id used to install a node
+  with null typeinfo and crash in `Node::refresh_node` — it now logs and
+  returns nullptr (regression-tested in node_ui_test). Runtime `add_node`
+  on a live tree is otherwise safe — the tree executor is synchronous.
+- `NodeEditorWidgetBase`'s destructor resets the current editor after
+  `DestroyEditor` (which itself does not reset it; the dangling pointer
+  made `GetCurrentZoom` read freed memory).
+- The nvrhi backend runs ImGui 1.92's dynamic-texture path
+  (`RendererHasTextures`, see `ProcessTextureRequests` in
+  `imgui_nvrhi.cpp`): glyphs rasterize on demand, so fonts (incl. the merged
+  CJK fallback, msyh/PingFang) need no glyph ranges and no pre-built atlas.
+  `Fonts.dynamic_texture_backend_and_cjk_render` in
+  `source/Editor/GUI/tests/GUI.cpp` pins this.
+- DPI: fonts and style scale by `DeviceManager::GetDPIScaleInfo()` in
+  `Window`'s constructor. The process is DPI-unaware by default
+  (`enablePerMonitorDPI = false` in the RHI), so the factor is 1.0 today;
+  flipping that flag on is an RHI-wide coordinate audit (mouse coords are
+  divided by the DPI factor in DeviceManager), not just a UI change.
+
+## Animation dope sheet, timeline & camera rig
+
+- The bottom "Animation" panel (`AnimationWidget` in `usdview_widget`) is a
+  Blender-style dope sheet over USD time samples: a channel list (prim
+  summary rows + one row per keyed attribute) beside a frame ruler with
+  keyframe diamonds, connector lines and a scrub playhead. Keys can be
+  selected, dragged to retime, deleted; right-click a row inserts a key at
+  the playhead. Docked at the `bottom_id` node of `BuildDefaultDockLayout`.
+  Its Camera group lists the SCENE cameras (Stage discovery, main first) —
+  the view camera itself is never a row.
+- **Timeline ownership is Stage, not the GUI.** `Stage::tick` advances the
+  render time while `Stage::is_playing()` — one time code per wall-clock
+  second (the editor's tc-as-seconds convention: frames = tc × tps are the
+  dope sheet's display layer; `Stage::playback_time_code_range()` is the
+  single range source, authored start/end else 0..10); widgets only scrub
+  (`set_render_time`) and toggle. `Stage::set_auto_key` is the
+  record-dot gate; `StagePanelsState` keeps only selection + material
+  cache. `Stage::animation_revision()` is a monotonic counter bumped by
+  every keyframe write (animation_keys helpers + the camera lock); the
+  dope sheet polls it to rebuild rows without window-event plumbing.
+- **View camera = editor state, never scene content.** The free camera is
+  `camera::CameraRig` (`source/Runtime/camera`), owned by Stage
+  (`get_camera_rig()`), persisted as attributes on the HIDDEN
+  `/metadata/ViewCamera` prim (root layer) — closing/reopening the
+  viewport or saving the stage restores the exact view. `BaseCamera` no
+  longer subclasses `UsdGeomCamera` (lens params are a `GfCamera` on the
+  rig). Legacy `/FreeCamera` prims migrate on stage open: KEYED ones are
+  adopted as scene cameras (`camera:main` marker), static ones move onto
+  the metadata prim and the old prim is hidden (never deleted — usdview
+  caches make deletion unsafe). Demo scripts that author
+  `third_person:followTarget` on `/FreeCamera` keep working through that
+  migration; new code authors it on the rig prim.
+- **Scene cameras** are ordinary VISIBLE `UsdGeomCamera` prims discovered
+  into `ecs::CameraComponent` (notice-driven like `character:controller`;
+  hidden prims excluded). `Stage::get_scene_cameras()` (main first),
+  `get/set_main_camera` (`camera:main` marker attr), and
+  `create_camera_from_view()` (viewport Camera menu — creates a camera at
+  the current view, marks it main, LOCKS the rig to it). Creating a camera
+  is optional: without one the rig is simply free.
+- **Camera lock** (Blender's lock-camera-to-view; viewport Camera → Lock
+  To Camera): `camera::CameraLockSystem` runs inside `Stage::tick`, one
+  direction per evaluation with user-input-wins arbitration
+  (`CameraRig::consume_user_interaction`). Locked + navigation → the rig
+  pose is authored onto the locked camera (auto-key ON = time sample at
+  the playhead, which IS the camera-animation authoring workflow; OFF =
+  static default for an UNKEYED camera, but once the camera carries keys
+  navigation writes the playhead sample regardless — a Default write on a
+  keyed camera is shadowed and the follow would snap the view back, the
+  "locked keyed camera won't rotate" freeze). Locked + no interaction →
+  the camera's
+  keyed/edited pose is sampled into the rig — the ONLY path by which the
+  view follows animation (a free camera never follows). Unlocked → scene
+  cameras untouched by navigation.
+- The viewport renders the rig's live pose (`live_camera_frustum`: lens
+  from the LOCKED scene camera when locked, else the rig lens). The corner
+  axis gizmo (`DrawViewManipulate`) uses the same live frustum — it used
+  to read the USD-side camera and froze once the camera had keys.
+- Keyframing semantics: with auto-key OFF (default), gizmo and Inspector
+  transform edits write at `UsdTimeCode::Default()` — never time samples;
+  a key is authored only by the explicit ◆ Key buttons (Inspector
+  Transform header, dope-sheet toolbar, row context menu). Cameras key
+  like any other prim (a locked camera already carries the live pose
+  authored by the lock). The old `camera_key_requested` event is gone.
+- USD gotcha: once an attribute has time samples, a Default-time write is
+  shadowed at time queries — editing a keyed prim's transform with auto-key
+  off appears to do nothing (that's expected; key it explicitly or turn
+  auto-key on). The rig is immune by construction: it never carries xform
+  samples.
+- Key helpers: `widgets/animation/animation_keys.{h,cpp}`
+  (InsertTransformKey / DeleteKeyAt / MoveKey; delete/move go through
+  `SdfAttributeSpec` because this USD build has no
+  `UsdAttribute::ClearTimeSample`). The pure-USD decomposed-authoring half
+  lives in `camera/xform_keyframing.{h,cpp}` (shared with the lock) and is
+  re-exported inline by animation_keys. Tests:
+  `usdview_widget/tests/animation_widget.cpp`,
+  `camera/tests/camera_lock.cpp`, `stage/tests/test_camera_rig.py`.
+- Interpolation: editor-authored keys live on the DECOMPOSED stack
+  (`xformOp:translate` / `xformOp:orient` / `xformOp:scale`, see
+  `camera::xform::AuthorLocalTransform`) because USD interpolates that
+  stack correctly — translate/scale linearly, orient via quaternion slerp.
+  A single `xformOp:transform` matrix op element-lerps instead, which
+  DEGENERATES for rotations (midway through a 180-degree yaw the
+  interpolated matrix is singular). All write paths author decomposed; a
+  legacy matrix op — default value and every time sample — is migrated
+  automatically on the first editor write (`EnsureDecomposedStack`). Reads
+  go through `GetLocalTransformation` (any stack). Dope-sheet channels are
+  therefore per-op (Translate/Orient/Scale rows). Truly exotic stacks
+  (hand-built rotate stacks, pivots) stay untouched; the gizmo falls back
+  to its old collapse strategy for them.
+- Python (stage_py): `set/is_playing`, `set/is_auto_key`,
+  `get_scene_cameras`, `get/set_main_camera`, `lock_camera`,
+  `unlock_camera`, `get_locked_camera`, `create_camera_from_view`,
+  `camera_rig_position`, `animation_revision`.
+- Full mechanism doc: `docs/camera_rig.md`.
+
 ## Node profiling (per-node timing)
 
 `RZ_NODE_PROFILE=1` enables per-node timing on BOTH executors, emitted as

@@ -260,27 +260,100 @@ This ensures:
 
 ## Plugin Development
 
-For developing Ruzino plugins, additional CMake modules are available:
+A single `find_package(Ruzino REQUIRED)` is all an external plugin project
+needs: the package config automatically loads the rznode build helpers
+(`add_nodes()`, `RUZINO_ADD_LIB()`, `UCG_ADD_APP()`) and points the output
+locations at the SDK, so host applications discover your artifacts without
+any manual copy step.
+
+### Node plugin (external folder + CMakeLists.txt)
 
 ```cmake
 cmake_minimum_required(VERSION 3.28)
-project(MyPlugin LANGUAGES CXX)
+project(MyNodes LANGUAGES CXX)
 
-set(CMAKE_PREFIX_PATH "/path/to/RuzinoInstall")
+# Point at the SDK install (or pass -DCMAKE_PREFIX_PATH=... on the command line)
+set(CMAKE_PREFIX_PATH "C:/path/to/RuzinoInstall")
 find_package(Ruzino REQUIRED)
 
-# Include Ruzino's build utilities
-include("${RUZINO_CMAKE_DIR}/rznode/cmake/AddLibrary.cmake")
-include("${RUZINO_CMAKE_DIR}/rznode/cmake/AddNodes.cmake")
-
-# Use RUZINO_ADD_LIB to create a plugin library
-RUZINO_ADD_LIB(
-    my_plugin
-    SHARED
-    PUBLIC_LIBS Ruzino::stage Ruzino::geometry
-    PRIVATE_LIBS spdlog::spdlog
+# One MODULE DLL per node .cpp, plus a JSON manifest.
+# JSON_DIR Plugins puts the manifest where the host apps scan for it.
+add_nodes(
+    TARGET_NAME MyNodes_geometry_nodes
+    JSON_DIR Plugins
+    DEP_LIBS Ruzino::geometry   # nodes using the Geometry socket type
 )
 ```
+
+Node sources follow the exact same macro pattern as in-repo nodes (see
+`source/Plugins/TerrainGen/geometry_nodes/` for full examples):
+
+```cpp
+#include "nodes/core/def/node_def.hpp"
+#include "GCore/GOP.h"  // Geometry (needs DEP_LIBS Ruzino::geometry)
+
+NODE_DEF_OPEN_SCOPE
+
+NODE_DECLARATION_FUNCTION(my_tool)
+{
+    b.add_input<Geometry>("Geometry");
+    b.add_input<float>("Scale").min(0.0f).default_val(1.0f);
+    b.add_output<Geometry>("Scaled");
+}
+
+NODE_EXECUTION_FUNCTION(my_tool)
+{
+    auto geo = params.get_input<Geometry>("Geometry");
+    // ... operate on geo ...
+    params.set_output("Scaled", std::move(geo));
+    return true;
+}
+
+NODE_DECLARATION_UI(my_tool);
+
+NODE_DEF_CLOSE_SCOPE
+```
+
+Artifacts land straight in the SDK as you build — no install step needed:
+
+| Artifact | Location | Why |
+|---|---|---|
+| `node_*.dll` (one per node .cpp) | `<sdk>/bin/` | `OUTPUT_DIR` from `find_package` |
+| `<TARGET_NAME>.json` manifest | `<sdk>/bin/Plugins/` | `OUT_BINARY_DIR` + `JSON_DIR Plugins` |
+
+Host apps (`Ruzino.exe`, `node_editor.exe`) scan `./Plugins/*.json` next to
+the executable **once at startup** — build the plugin, then (re)start the
+app. There is no hot reloading; the Python host (`ruzino_graph.py`) can load
+a manifest after init via `loadConfiguration`.
+
+### Support library alongside nodes
+
+If the plugin needs a regular shared library (algorithms shared between
+nodes), `RUZINO_ADD_LIB` is available too — its output also lands in
+`<sdk>/bin/`:
+
+```cmake
+RUZINO_ADD_LIB(
+    my_plugin_utils
+    SHARED
+    PUBLIC_LIBS Ruzino::geometry
+)
+
+add_nodes(
+    TARGET_NAME MyNodes_geometry_nodes
+    JSON_DIR Plugins
+    DEP_LIBS my_plugin_utils Ruzino::geometry
+)
+```
+
+### ABI caveat
+
+Node DLLs exchange C++ objects (`entt::meta_any`, `std::function`, Geometry)
+with the host, so an external plugin must be compiled with the same
+toolchain, C++ standard, and build type (Debug/Release) as the SDK. There is
+currently **no ABI version check** at load time — mismatched DLLs fail
+silently or crash. Until that changes, rebuild plugins whenever the SDK is
+rebuilt.
 
 ## Dependency Management
 
