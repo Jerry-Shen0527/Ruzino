@@ -23,6 +23,8 @@
 // to avoid macro conflicts (especially std::numeric_limits<>::max())
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -405,7 +407,77 @@ NB_MODULE(stage_py, m)
         .def(
             "clear_move_input",
             [](Stage& stage) { stage.get_input_state().clear_axis_override(); },
-            "Release the movement axis override (control returns to WASD).");
+            "Release the movement axis override (control returns to WASD).")
+
+        // ---- Camera rig / timeline (headless / scripting) ----
+        .def(
+            "is_playing",
+            [](Stage& stage) { return stage.is_playing(); },
+            "True while the timeline plays (advanced by tick with the real "
+            "elapsed dt).")
+        .def(
+            "set_playing",
+            [](Stage& stage, bool playing) { stage.set_playing(playing); },
+            nb::arg("playing"))
+        .def("is_auto_key", [](Stage& stage) { return stage.is_auto_key(); })
+        .def(
+            "set_auto_key",
+            [](Stage& stage, bool enabled) { stage.set_auto_key(enabled); },
+            nb::arg("enabled"))
+        .def(
+            "get_scene_cameras",
+            [](Stage& stage) {
+                std::vector<std::string> out;
+                for (auto& p : stage.get_scene_cameras())
+                    out.push_back(p.GetString());
+                return out;
+            },
+            "Visible UsdGeomCamera prims, main camera first.")
+        .def(
+            "get_main_camera",
+            [](Stage& stage) { return stage.get_main_camera().GetString(); })
+        .def(
+            "set_main_camera",
+            [](Stage& stage, const std::string& path) {
+                stage.set_main_camera(pxr::SdfPath(path));
+            },
+            nb::arg("path"))
+        .def(
+            "lock_camera",
+            [](Stage& stage, const std::string& path) {
+                stage.get_camera_rig().lock_to(pxr::SdfPath(path));
+            },
+            nb::arg("path"),
+            "Lock the view camera to a scene camera (Blender's "
+            "camera-to-view): navigation drives it, its keyed animation "
+            "drives the view.")
+        .def(
+            "unlock_camera",
+            [](Stage& stage) { stage.get_camera_rig().unlock(); })
+        .def(
+            "get_locked_camera",
+            [](Stage& stage) {
+                return stage.get_camera_rig().locked_to().GetString();
+            })
+        .def(
+            "create_camera_from_view",
+            [](Stage& stage) {
+                return stage.create_camera_from_view().GetString();
+            },
+            "Create a scene camera at the current view pose, mark it main "
+            "and lock the rig to it.")
+        .def(
+            "camera_rig_position",
+            [](Stage& stage) {
+                auto p = stage.get_camera_rig().camera()->GetPosition();
+                return std::make_tuple(p[0], p[1], p[2]);
+            },
+            "The view camera's live position (x, y, z) — the lock target "
+            "drives it while playing and locked.")
+        .def(
+            "animation_revision",
+            [](Stage& stage) { return stage.animation_revision(); },
+            "Monotonic counter bumped on every keyframe write.");
 
     // USD Stage interoperability functions
 

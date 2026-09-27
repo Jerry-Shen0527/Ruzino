@@ -91,11 +91,31 @@ def _thigh_rotation(layer, side="L"):
     return (euler[0], euler[1], euler[2])
 
 
+
+def _camera_ground_forward(scene_path):
+    """Ground-projected view forward of the scene's authored camera.
+
+    Movement is camera-relative now (the rig's frame is published from
+    Stage::tick even headlessly), so expectations derive from the camera
+    the scene generator authored (third_person spherical state on
+    /FreeCamera, migrated onto the rig at open).
+    """
+    import math
+    from pxr import Usd, Gf
+    usd = Usd.Stage.Open(str(scene_path))
+    prim = usd.GetPrimAtPath("/FreeCamera")
+    yaw = prim.GetAttribute("third_person:yaw").Get()
+    pitch = prim.GetAttribute("third_person:pitch").Get()
+    fwd = Gf.Vec2d(-math.cos(pitch) * math.cos(yaw),
+                   -math.cos(pitch) * math.sin(yaw))
+    return fwd.GetNormalized()
+
 def test_character_walks_forward_and_animates(scene_path):
     import stage_py
 
     stage = stage_py.Stage(str(scene_path))
-    stage.set_move_input(0.0, 1.0)  # forward (+Y, identity view frame)
+    fwd = _camera_ground_forward(scene_path)
+    stage.set_move_input(0.0, 1.0)  # forward (camera-relative)
 
     max_thigh_swing = 0.0
     for _ in range(90):
@@ -107,9 +127,14 @@ def test_character_walks_forward_and_animates(scene_path):
     translate = _root_translate(_modifier_layer(stage))
     assert translate is not None, "controller never authored the root pose"
     x, y, z = translate
-    # 90 ticks = 1.5 s with speed ramping to 3 m/s -> ~3.3 m forward.
-    assert y > 2.5, f"character barely moved: translate={(x, y, z)}"
-    assert abs(x) < 0.1, f"stray lateral drift: translate={(x, y, z)}"
+    # 90 ticks = 1.5 s with speed ramping to 3 m/s -> ~3.3 m along the
+    # camera's ground forward; ~zero lateral drift.
+    import math as _math
+    along = x * fwd[0] + y * fwd[1]
+    lateral = abs(-x * fwd[1] + y * fwd[0])
+    assert along > 2.5, (
+        f"character barely moved: translate={(x, y, z)}, camera fwd={fwd}")
+    assert lateral < 0.1, f"stray lateral drift: translate={(x, y, z)}"
     assert 0.0 <= z < 0.2, f"character left the ground: z={z}"
     # Procedural gait must actually swing the legs (>5 degrees at peak).
     assert max_thigh_swing > 5.0, f"legs never swung: {max_thigh_swing}"
@@ -122,8 +147,10 @@ def test_character_turns_and_stops(scene_path):
 
     stage = stage_py.Stage(str(scene_path))
 
-    # Walk sideways (+X in view space): heading converges to atan2(-1, 0)
-    # = -pi/2 -> rotateZ = -90 degrees; position advances along +X.
+    # Walk sideways (view +X): heading converges to atan2 of the view
+    # right axis; position advances along the camera's ground right.
+    fwd = _camera_ground_forward(scene_path)
+    right = (fwd[1], -fwd[0])  # cross(forward, +Z), matches set_view_frame
     stage.set_move_input(1.0, 0.0)
     for _ in range(60):
         stage.tick(DT)
@@ -131,15 +158,19 @@ def test_character_turns_and_stops(scene_path):
     translate = _root_translate(layer)
     assert translate is not None, "controller never authored the root pose"
     x, y, _ = translate
-    assert x > 1.0, f"expected +X travel, translate={(x, y)}"
+    along_right = x * right[0] + y * right[1]
+    assert along_right > 1.0, (
+        f"expected travel along camera right {right}, translate={(x, y)}")
     from pxr import Gf
     rot = _attr_default(layer, "/Character", "xformOp:transform")
     heading_z = (
         rot.ExtractRotation().Decompose(
             Gf.Vec3d(1, 0, 0), Gf.Vec3d(0, 1, 0), Gf.Vec3d(0, 0, 1))[2]
         if rot is not None else None)
-    assert heading_z is not None and abs(heading_z - (-90.0)) < 5.0, (
-        f"heading did not converge: {heading_z}")
+    import math as _math
+    expected_heading = _math.degrees(_math.atan2(-right[0], right[1]))
+    assert heading_z is not None and abs(heading_z - expected_heading) < 5.0, (
+        f"heading did not converge to {expected_heading}: {heading_z}")
 
     # Release input: velocity decays, then the character stands still.
     stage.clear_move_input()

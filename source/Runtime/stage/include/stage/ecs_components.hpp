@@ -2,6 +2,7 @@
 
 #include <pxr/usd/usd/prim.h>
 #include <pxr/usd/usd/timeCode.h>
+#include <pxr/usd/usdGeom/camera.h>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -96,6 +97,19 @@ struct STAGE_API DynamicLogicComponent {
 
     DynamicLogicComponent(DynamicLogicComponent&&) noexcept;
     DynamicLogicComponent& operator=(DynamicLogicComponent&&) noexcept;
+};
+
+// ============================================================================
+// Camera Component - Scene camera (UsdGeomCamera prim)
+// ============================================================================
+// Attached by Stage discovery to every VISIBLE UsdGeomCamera prim (hidden
+// camera prims are editor state — e.g. a migrated legacy /FreeCamera — and
+// are skipped). is_main mirrors the `camera:main` marker attribute: the
+// render/lock target. The view (free-navigation) camera is NOT one of
+// these — it lives in camera::CameraRig on the Stage.
+struct STAGE_API CameraComponent {
+    pxr::UsdGeomCamera camera;
+    bool is_main = false;
 };
 
 // ============================================================================

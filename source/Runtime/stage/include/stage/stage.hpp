@@ -5,6 +5,8 @@
 
 #include <vector>
 
+#include "camera/camera_lock.hpp"
+#include "camera/camera_rig.hpp"
 #include "character/character_controller.h"
 #include "events/event_bus.h"
 #include "input/input_state.h"
@@ -190,6 +192,73 @@ class STAGE_API Stage {
         return character_system_.get();
     }
 
+    // ========================================================================
+    // Camera rig / scene cameras / timeline
+    // ========================================================================
+
+    // The view (free-navigation) camera rig. Stage-owned so the pose
+    // survives viewport close/reopen; persists on the hidden
+    // /metadata/ViewCamera prim. Locked to a scene camera it becomes
+    // Blender's camera-to-view binding (bidirectional sync in tick, see
+    // camera/camera_lock.hpp).
+    camera::CameraRig& get_camera_rig() const
+    {
+        return *camera_rig_;
+    }
+
+    // Scene cameras = visible UsdGeomCamera prims (ecs::CameraComponent,
+    // notice-driven discovery). Main camera first (`camera:main` marker
+    // attr), then stable path order.
+    std::vector<pxr::SdfPath> get_scene_cameras() const;
+    pxr::SdfPath get_main_camera() const;
+    void set_main_camera(const pxr::SdfPath& path);
+
+    // Create a UsdGeomCamera at the current view pose (root layer, static
+    // default), mark it main and LOCK the rig to it — the entry point for
+    // camera animation. Creating a camera is optional: without one the rig
+    // simply stays free and nothing in the scene is touched.
+    pxr::SdfPath create_camera_from_view();
+
+    // Timeline: playback advance runs in tick() with the real elapsed dt
+    // (the GUI only toggles/scrubs — the old per-UI-frame advance was
+    // frame-rate coupled). auto-key gates whether edits author time
+    // samples at the playhead (Blender's record dot).
+    bool is_playing() const
+    {
+        return playing_;
+    }
+    void set_playing(bool playing)
+    {
+        playing_ = playing;
+    }
+    bool is_auto_key() const
+    {
+        return auto_key_;
+    }
+    void set_auto_key(bool auto_key)
+    {
+        auto_key_ = auto_key;
+    }
+
+    // The playback range in TIME CODES: the stage's authored
+    // startTimeCode/endTimeCode, else the 0..10 default. Single source of
+    // truth for the tick advance AND the UI slider (which displays time
+    // codes directly, labeled seconds — the editor's tc-as-seconds
+    // convention).
+    std::pair<double, double> playback_time_code_range() const;
+
+    // Monotonic counter bumped on every keyframe write (the animation_keys
+    // helpers and the camera lock call notify_...). Editors poll it to
+    // rebuild rows, so lock-driven auto-keying shows up in the dope sheet.
+    uint64_t animation_revision() const
+    {
+        return animation_revision_;
+    }
+    void notify_animation_keys_changed()
+    {
+        ++animation_revision_;
+    }
+
     bool save_on_destruct = true;
 
    private:
@@ -233,6 +302,13 @@ class STAGE_API Stage {
     std::unique_ptr<character::CharacterControllerSystem> character_system_;
     std::shared_ptr<input::InputState> input_state_;
 
+    // Camera rig (view camera) + timeline state. The lock sync itself is a
+    // static call (camera::CameraLockSystem::update) in tick().
+    std::unique_ptr<camera::CameraRig> camera_rig_;
+    bool playing_ = false;
+    bool auto_key_ = false;
+    uint64_t animation_revision_ = 0;
+
     // Stage listener
     std::unique_ptr<class StageListener> stage_listener_;
 
@@ -267,6 +343,19 @@ class STAGE_API Stage {
     void seed_dynamic_logic_entities();
     void attach_dynamic_logic(const pxr::UsdPrim& prim);
     void attach_character(const pxr::UsdPrim& prim);
+
+    // Scene-camera discovery: attach/refresh ecs::CameraComponent on
+    // visible UsdGeomCamera prims (remove it when a prim goes hidden).
+    void attach_camera(const pxr::UsdPrim& prim);
+
+    // Publish the rig's ground-projected view frame into the input state
+    // so character movement is camera-relative.
+    void publish_view_frame();
+
+    // Timeline playback advance (tick): render time moves by dt inside the
+    // authored (or default 0..10) range — one time code per wall-clock
+    // second, the editor's tc-as-seconds convention.
+    void advance_playback(float dt);
 
     // (Re)create the StageListener for the current UsdStage. Notices only
     // fire for the stage instance the listener was constructed with, so

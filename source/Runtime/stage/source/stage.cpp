@@ -24,6 +24,7 @@
 #include "GCore/GOP.h"
 #include "MaterialXFormat/File.h"
 #include "MaterialXFormat/Util.h"
+#include "camera/xform_keyframing.h"
 #include "stage/animation.h"
 #include "stage/hosek_sky.h"
 #include "stage_listener/stage_listener.h"
@@ -112,6 +113,9 @@ Stage::Stage(const std::string& stage_path)
 Stage::~Stage()
 {
     remove_prim(pxr::SdfPath("/scratch_buffer"));
+    if (camera_rig_ && stage) {
+        camera_rig_->SaveToStage();
+    }
     if (stage && !m_stage_path.empty() && save_on_destruct) {
         stage->GetRootLayer()->Save();
         save_modifier_layer();
@@ -139,6 +143,14 @@ void Stage::tick(float ellapsed_time)
     // per-prim driver is DynamicLogicComponent (view loop below);
     // AnimationSystem stays available for tests.
 
+    // Timeline playback: advance the render time with the REAL elapsed dt
+    // (the old GUI-side advance added 1/60 per UI frame, coupling playback
+    // speed to the UI frame rate). Scrubbing and play/pause still come
+    // from the widgets through set_render_time / set_playing.
+    if (playing_) {
+        advance_playback(ellapsed_time);
+    }
+
     // Update physics system
     if (physics_system_) {
         physics_system_->update(registry_, ellapsed_time);
@@ -153,6 +165,25 @@ void Stage::tick(float ellapsed_time)
     for (auto&& [entity, dynamic_logic] :
          registry_.view<ecs::DynamicLogicComponent>().each()) {
         dynamic_logic.logic->update(ellapsed_time);
+    }
+
+    // Camera rig: scene-driven follow + input integration (raw events were
+    // forwarded by the viewport between ticks), then the camera lock —
+    // bidirectional sync between the rig and the locked scene camera with
+    // user-interaction-wins arbitration. Runs BEFORE the character system
+    // so gameplay consumes the same-tick view frame.
+    if (camera_rig_) {
+        camera_rig_->Animate(ellapsed_time);
+
+        auto lock_result = camera::CameraLockSystem::update(
+            *camera_rig_, stage, render_time_code, auto_key_);
+        if (lock_result.keyed) {
+            ++animation_revision_;
+        }
+
+        if (input_state_) {
+            publish_view_frame();
+        }
     }
 
     // Update character controllers (gameplay layer). Runs every tick,
@@ -769,6 +800,15 @@ bool Stage::OpenStage(const std::string& path)
     install_stage_listener();
     seed_dynamic_logic_entities();
 
+    // View rig: rebind to the new stage's /metadata prim (the previous
+    // stage's rig state does not carry over) and stop playback.
+    if (camera_rig_) {
+        camera_rig_->unlock();
+        camera_rig_->EnsureMetadataPrim(stage);
+    }
+    playing_ = false;
+    ++animation_revision_;
+
     spdlog::info("Opened stage: {}", m_stage_path);
     return true;
 }
@@ -885,6 +925,13 @@ void Stage::initialize_ecs_systems()
     character_system_ =
         std::make_unique<character::CharacterControllerSystem>();
 
+    // Camera rig (view camera): binds to the hidden /metadata/ViewCamera
+    // prim — created on first contact, or migrated from a legacy
+    // /FreeCamera (keyed ones get adopted as scene cameras, static ones
+    // move onto the metadata prim).
+    camera_rig_ = std::make_unique<camera::CameraRig>();
+    camera_rig_->EnsureMetadataPrim(stage);
+
     // Initialize StageListener - fully depends on USD notice mechanism
     install_stage_listener();
 
@@ -948,6 +995,7 @@ void Stage::seed_dynamic_logic_entities()
     for (const auto& prim : stage->Traverse()) {
         attach_dynamic_logic(prim);
         attach_character(prim);
+        attach_camera(prim);
     }
 }
 
@@ -999,6 +1047,178 @@ void Stage::attach_character(const pxr::UsdPrim& prim)
         prim.GetPath().GetString());
 }
 
+void Stage::attach_camera(const pxr::UsdPrim& prim)
+{
+    if (!prim || !prim.IsA<pxr::UsdGeomCamera>())
+        return;
+
+    auto entity = find_entity_by_path(prim.GetPath());
+
+    if (prim.IsHidden()) {
+        // Hidden camera prims are editor state (a migrated legacy
+        // /FreeCamera, the rig's own storage) — never a scene camera.
+        if (entity != entt::null) {
+            registry_.remove<ecs::CameraComponent>(entity);
+        }
+        return;
+    }
+
+    if (entity == entt::null) {
+        entity = create_entity_from_prim(prim);
+    }
+    if (entity == entt::null)
+        return;
+
+    bool is_main = false;
+    prim.GetAttribute(pxr::TfToken("camera:main")).Get(&is_main);
+    if (auto* existing = registry_.try_get<ecs::CameraComponent>(entity)) {
+        existing->camera = pxr::UsdGeomCamera(prim);
+        existing->is_main = is_main;
+    }
+    else {
+        auto& comp = registry_.emplace<ecs::CameraComponent>(entity);
+        comp.camera = pxr::UsdGeomCamera(prim);
+        comp.is_main = is_main;
+        spdlog::debug(
+            "[Stage] Attached scene camera {}", prim.GetPath().GetString());
+    }
+}
+
+std::pair<double, double> Stage::playback_time_code_range() const
+{
+    if (!stage)
+        return { 0.0, 0.0 };
+    if (stage->HasAuthoredTimeCodeRange()) {
+        return { stage->GetStartTimeCode(), stage->GetEndTimeCode() };
+    }
+    // Historical default: 0..10. The editor treats time codes as SECONDS
+    // (frames = tc * tps exist only as the dope sheet's display layer;
+    // SetFrameRange writes tc = frame / tps), so the default range is 10
+    // CODES = 10 seconds — NOT 10*tps, which made playback sweep 24x too
+    // fast.
+    return { 0.0, 10.0 };
+}
+
+void Stage::advance_playback(float dt)
+{
+    if (!stage)
+        return;
+    auto [start, end] = playback_time_code_range();
+    if (end <= start) {
+        render_time_code = pxr::UsdTimeCode(start);
+        return;
+    }
+    // Real time under the editor's tc-as-seconds convention: one time code
+    // per wall-clock second (the old UI-frame-coupled 1/60-per-frame
+    // advance was the same rate, just frame-rate dependent).
+    double t = render_time_code.GetValue() + double(dt);
+    if (t >= end)
+        t = start + std::fmod(t - start, end - start);
+    render_time_code = pxr::UsdTimeCode(t);
+}
+
+void Stage::publish_view_frame()
+{
+    if (!camera_rig_ || !camera_rig_->camera())
+        return;
+    // Ground-projected forward direction (+Y fallback when looking
+    // straight down/up), so gameplay movement is camera-relative.
+    pxr::GfVec3d dir = camera_rig_->camera()->GetDir();
+    dir[2] = 0.0;
+    if (dir.GetLength() < 1e-6) {
+        dir = pxr::GfVec3d(0, 1, 0);
+    }
+    dir.Normalize();
+    pxr::GfVec3d right =
+        pxr::GfCross(dir, pxr::GfVec3d(0, 0, 1)).GetNormalized();
+    input_state_->set_view_frame(
+        static_cast<float>(dir[0]),
+        static_cast<float>(dir[1]),
+        static_cast<float>(right[0]),
+        static_cast<float>(right[1]));
+}
+
+std::vector<pxr::SdfPath> Stage::get_scene_cameras() const
+{
+    std::vector<pxr::SdfPath> out;
+    for (auto&& [entity, comp] :
+         registry_.view<ecs::CameraComponent>().each()) {
+        out.push_back(comp.camera.GetPath());
+    }
+    std::sort(out.begin(), out.end());
+    auto main = get_main_camera();
+    if (!main.IsEmpty()) {
+        auto it = std::find(out.begin(), out.end(), main);
+        if (it != out.end())
+            std::rotate(out.begin(), it, it + 1);
+    }
+    return out;
+}
+
+pxr::SdfPath Stage::get_main_camera() const
+{
+    pxr::SdfPath fallback;
+    for (auto&& [entity, comp] :
+         registry_.view<ecs::CameraComponent>().each()) {
+        if (comp.is_main)
+            return comp.camera.GetPath();
+        if (fallback.IsEmpty())
+            fallback = comp.camera.GetPath();
+    }
+    return fallback;
+}
+
+void Stage::set_main_camera(const pxr::SdfPath& path)
+{
+    if (!stage)
+        return;
+    pxr::UsdEditContext edit_ctx(stage, stage->GetRootLayer());
+    for (auto&& [entity, comp] :
+         registry_.view<ecs::CameraComponent>().each()) {
+        bool is_main = comp.camera.GetPath() == path;
+        comp.is_main = is_main;
+        comp.camera.GetPrim()
+            .CreateAttribute(
+                pxr::TfToken("camera:main"),
+                pxr::SdfValueTypeNames->Bool,
+                /*custom=*/false)
+            .Set(is_main);
+    }
+}
+
+pxr::SdfPath Stage::create_camera_from_view()
+{
+    if (!stage || !camera_rig_ || !camera_rig_->camera())
+        return pxr::SdfPath();
+
+    int id = 0;
+    pxr::SdfPath path;
+    do {
+        path = pxr::SdfPath("/Cameras/camera_" + std::to_string(id));
+        ++id;
+    } while (stage->GetPrimAtPath(path));
+
+    auto cam = pxr::UsdGeomCamera::Define(stage, path);
+    {
+        pxr::UsdEditContext edit_ctx(stage, stage->GetRootLayer());
+        camera::xform::AuthorLocalTransform(
+            cam,
+            camera_rig_->camera()->GetCameraToWorldMatrix(),
+            pxr::UsdTimeCode::Default());
+    }
+
+    if (find_entity_by_path(path) == entt::null) {
+        on_prim_added(cam.GetPrim());
+    }
+    attach_camera(cam.GetPrim());
+    set_main_camera(path);
+    camera_rig_->lock_to(path);
+    spdlog::info(
+        "[Stage] Created scene camera {} from the current view (locked)",
+        path.GetString());
+    return path;
+}
+
 // HosekWilkieSky edits ride the same ObjectsChanged notices as everything
 // else; broadcast them on the stage bus for the sun-rig linkage (and any
 // other sky-aware UI). Only the SKY prim is broadcast — the linkage writes
@@ -1017,6 +1237,11 @@ void Stage::hosek_sky_maybe_emit(const pxr::SdfPath& path)
 
 void Stage::on_prim_added(const pxr::UsdPrim& prim)
 {
+    // Hidden prims (the camera rig's /metadata subtree, a migrated legacy
+    // /FreeCamera) are editor state, not scene content — no entities.
+    if (prim.IsHidden())
+        return;
+
     // Create entity for the newly added prim (idempotent: checks the
     // path_to_entity_ map internally)
     create_entity_from_prim(prim);
@@ -1024,6 +1249,7 @@ void Stage::on_prim_added(const pxr::UsdPrim& prim)
     // Discovery: attach driver components when the new prim is marked.
     attach_dynamic_logic(prim);
     attach_character(prim);
+    attach_camera(prim);
 }
 
 void Stage::on_prim_removed(const pxr::SdfPath& path)
@@ -1034,6 +1260,14 @@ void Stage::on_prim_removed(const pxr::SdfPath& path)
         registry_.destroy(entity);
         entity_to_path_.erase(entity);
         path_to_entity_.erase(path);
+    }
+
+    // Deleting the locked camera (or an ancestor of it) must drop the lock:
+    // CameraLockSystem would silently no-op on the missing prim while the
+    // Camera menu keeps showing it locked.
+    if (camera_rig_ && camera_rig_->locked() &&
+        camera_rig_->locked_to().HasPrefix(path)) {
+        camera_rig_->unlock();
     }
 }
 
@@ -1054,6 +1288,10 @@ void Stage::on_prim_changed(const pxr::SdfPath& path)
     // `Animatable` or `character:controller`, or adding a node graph).
     attach_dynamic_logic(prim);
     attach_character(prim);
+
+    // Camera refresh: `camera:main` marker edits and hidden toggles (the
+    // legacy /FreeCamera is hidden by the rig migration).
+    attach_camera(prim);
 
     // Find or create entity
     auto entity = find_entity_by_path(path);

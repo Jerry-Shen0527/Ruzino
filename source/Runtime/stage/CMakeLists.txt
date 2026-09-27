@@ -6,6 +6,7 @@ RUZINO_ADD_LIB(
 		EnTT::EnTT
 		glm::glm
 		geometry
+		camera
 		character
 		ruzino_events
 	PYTHON_WRAP_DIR python
