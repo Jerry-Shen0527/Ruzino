@@ -312,9 +312,6 @@ bool AnimationWidget::BuildUI()
         events_subscribed = true;
         auto dirty = rows_dirty;
         window->events().subscribe_any(
-            "camera_transform_modified",
-            [dirty](const std::any&) { *dirty = true; });
-        window->events().subscribe_any(
             "prim_selected", [dirty](const std::any&) { *dirty = true; });
         window->events().subscribe_any(
             "keyframes_changed", [dirty](const std::any&) { *dirty = true; });

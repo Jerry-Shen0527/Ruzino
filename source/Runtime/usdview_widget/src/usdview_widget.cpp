@@ -34,6 +34,7 @@
 #include "pxr/usd/usdGeom/camera.h"
 #include "pxr/usd/usdGeom/xformable.h"
 #include "pxr/usdImaging/usdImagingGL/engine.h"
+#include "view_manipulator.h"
 #include "widgets/animation/animation_keys.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
@@ -641,6 +642,9 @@ void UsdviewEngine::OnFrame(float delta_time)
     // Draw Gizmo for selected object
     DrawGizmo(viewport_pos, viewport_size);
 
+    // Camera-lock padlock overlay (top-left, drawn last = on top)
+    DrawCameraLockOverlay(viewport_pos, viewport_size);
+
     //// Update bounding box for selected prim to match current animation
     //// time/transform
     // if (!current_selected_path_.IsEmpty()) {
@@ -891,14 +895,6 @@ void UsdviewEngine::Animate(float elapsed_time_seconds)
     // through the rig camera's Keyboard*/Mouse* methods) and renders the
     // live pose. A FREE camera therefore never follows animation here:
     // only the lock makes the view follow a (keyed) scene camera.
-
-    // Notify the Inspector after user navigation so it clears its cached
-    // Euler angles and rotation values update in the UI.
-    if (rig_ && engine_status.cam_type == CamType::Third) {
-        if (rig_->camera()->HadInteractionLastFrame() && window) {
-            window->events().emit_any("camera_transform_modified", std::any());
-        }
-    }
 
     IWidget::Animate(elapsed_time_seconds);
 }
@@ -1333,11 +1329,139 @@ void UsdviewEngine::DrawGizmo(
             transformOp.Set(local_matrix, write_time);
         }
 
-        // Notify that transform was modified via Gizmo
-        if (op_set && window) {
-            window->events().emit_any("camera_transform_modified", std::any());
+        if (op_set) {
+            // Editors (dope sheet) poll the animation revision instead of
+            // window events.
+            stage_->notify_animation_keys_changed();
         }
     }
+}
+
+void UsdviewEngine::DrawCameraLockOverlay(
+    const ImVec2& viewport_pos,
+    const ImVec2& viewport_size)
+{
+    // Blender-style padlock on the render frame: one click toggles the
+    // camera lock. Locked = navigation authors the scene camera (auto-key
+    // records at the playhead) and its keyed animation drives the view;
+    // unlocked = free camera that never touches scene cameras. Top-LEFT
+    // corner — the top-right hosts the axis gizmo.
+    if (!rig_ || !stage_)
+        return;
+
+    pxr::SdfPath lock_target = stage_->get_main_camera();
+    if (lock_target.IsEmpty()) {
+        auto cameras = stage_->get_scene_cameras();
+        if (!cameras.empty())
+            lock_target = cameras.front();
+    }
+
+    const bool locked = rig_->locked();
+    const bool can_lock = locked || !lock_target.IsEmpty();
+
+    const float pad = 10.0f;
+    const float size = 26.0f;
+    ImGui::SetCursorScreenPos(
+        ImVec2(viewport_pos.x + pad, viewport_pos.y + pad));
+    ImGui::PushID("camera_lock");
+    if (!can_lock)
+        ImGui::BeginDisabled();
+    if (ImGui::InvisibleButton("padlock", ImVec2(size, size))) {
+        if (locked)
+            rig_->unlock();
+        else
+            rig_->lock_to(lock_target);
+    }
+    if (!can_lock)
+        ImGui::EndDisabled();
+
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        if (locked) {
+            ImGui::SetTooltip(
+                "Camera locked to %s:\n"
+                "navigation drives the camera,\n"
+                "its keyed animation drives the view.\n"
+                "Click to unlock.",
+                rig_->locked_to().GetName().c_str());
+        }
+        else if (can_lock) {
+            ImGui::SetTooltip(
+                "Lock camera to view (%s):\n"
+                "navigation drives the camera instead of the free view.\n"
+                "Click to lock.",
+                lock_target.GetName().c_str());
+        }
+        else {
+            ImGui::SetTooltip(
+                "No scene camera to lock to.\n"
+                "Camera menu -> Create Camera From View adds one.");
+        }
+    }
+
+    // Hand-drawn padlock (the build carries no icon font): a backing chip
+    // carries the state color; the glyph is body + shackle + keyhole drawn
+    // with the window drawlist.
+    const bool hovered = can_lock && ImGui::IsItemHovered();
+    const ImVec2 rmin = ImGui::GetItemRectMin();
+    const ImVec2 rmax = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    ImU32 chip =
+        locked ? IM_COL32(71, 114, 179, 230) : IM_COL32(28, 28, 30, 150);
+    if (hovered)
+        chip = locked ? IM_COL32(96, 146, 214, 255)
+                      : IM_COL32(58, 58, 62, 220);
+    dl->AddRectFilled(rmin, rmax, chip, 6.0f);
+    dl->AddRect(
+        rmin, rmax, IM_COL32(255, 255, 255, locked ? 100 : 45), 6.0f);
+
+    const ImVec2 c((rmin.x + rmax.x) * 0.5f, (rmin.y + rmax.y) * 0.5f);
+    const float body_w = size * 0.42f;
+    const float body_h = size * 0.32f;
+    const float shackle_r = body_w * 0.52f;
+    const float stroke = size * 0.10f;
+    constexpr float kPi = 3.14159265f;
+    const ImU32 glyph = can_lock ? IM_COL32(238, 240, 244, 255)
+                                 : IM_COL32(160, 160, 160, 150);
+
+    // Body sits slightly below center, leaving headroom for the shackle.
+    const ImVec2 body_min(c.x - body_w * 0.5f, c.y + size * 0.02f);
+    const ImVec2 body_max(c.x + body_w * 0.5f, body_min.y + body_h);
+    dl->AddRectFilled(body_min, body_max, glyph, 2.5f);
+    if (locked) {
+        dl->AddCircleFilled(
+            ImVec2((body_min.x + body_max.x) * 0.5f,
+                   (body_min.y + body_max.y) * 0.56f),
+            body_w * 0.08f,
+            chip,
+            10);
+    }
+
+    // Shackle: closed = half-ring seated on the body; open = the same
+    // half-ring lifted and slid right, detached from the body.
+    const float lift = locked ? 0.0f : shackle_r * 0.55f;
+    const float slide = locked ? 0.0f : shackle_r * 0.60f;
+    dl->PathArcTo(
+        ImVec2(c.x + slide, body_min.y - lift),
+        shackle_r,
+        kPi,
+        2.0f * kPi,
+        20);
+    dl->PathStroke(glyph, 0, stroke);
+
+    // Locked camera name beside the padlock (with a 1px shadow for
+    // readability over bright renders).
+    if (locked) {
+        const char* name = rig_->locked_to().GetName().c_str();
+        const ImVec2 text_pos(rmax.x + 8.0f, rmin.y);
+        dl->AddText(
+            ImVec2(text_pos.x + 1.0f, text_pos.y + 1.0f),
+            IM_COL32(0, 0, 0, 160),
+            name);
+        dl->AddText(text_pos, IM_COL32(230, 235, 245, 220), name);
+    }
+
+    ImGui::PopID();
 }
 
 void UsdviewEngine::DrawViewManipulate(
@@ -1355,14 +1479,6 @@ void UsdviewEngine::DrawViewManipulate(
     UsdTimeCode current_time = stage_->get_render_time();
     GfFrustum frustum = live_camera_frustum(current_time);
     GfMatrix4d viewMatrix = frustum.ComputeViewMatrix();
-
-    // Convert to float array for ImGuizmo
-    float view[16];
-    for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) {
-            view[i * 4 + j] = static_cast<float>(viewMatrix[i][j]);
-        }
-    }
 
     // Place the view manipulator in top-right corner of viewport
     float view_manipulate_right = viewport_pos.x + viewport_size.x;
@@ -1385,32 +1501,16 @@ void UsdviewEngine::DrawViewManipulate(
         viewport_pos.x, viewport_pos.y, viewport_size.x, viewport_size.y);
     ImGuizmo::SetDrawlist();
 
-    // Draw the view manipulator in the top-right corner (using 0x00000000 for
-    // transparent background) 0x10101010 was very faint. 0x00000000 is fully
-    // transparent background.
-    ImGuizmo::ViewManipulate(
-        view,
-        distance,
-        ImVec2(
-            view_manipulate_right - view_manipulate_size_ - 10,
-            view_manipulate_top + 10),
-        ImVec2(view_manipulate_size_, view_manipulate_size_),
-        0x00000000);
-
-    // If the view was manipulated, update the camera
-    if (ImGuizmo::IsUsingViewManipulate()) {
-        // Convert back to GfMatrix4d
-        GfMatrix4d new_view_matrix;
-        for (int i = 0; i < 4; ++i) {
-            for (int j = 0; j < 4; ++j) {
-                new_view_matrix[i][j] = view[i * 4 + j];
-            }
-        }
-
+    if (draw_z_up_view_cube(
+            viewMatrix,
+            distance,
+            ImVec2(
+                view_manipulate_right - view_manipulate_size_ - 10,
+                view_manipulate_top + 10),
+            ImVec2(view_manipulate_size_, view_manipulate_size_))) {
         // Extract camera orientation from view matrix
         // View matrix transforms from world to camera space
-        // We need to invert it to get camera-to-world transform
-        GfMatrix4d camera_matrix = new_view_matrix.GetInverse();
+        GfMatrix4d camera_matrix = viewMatrix.GetInverse();
 
         // Extract position and direction from camera matrix
         GfVec3d new_cam_pos(
@@ -1433,11 +1533,6 @@ void UsdviewEngine::DrawViewManipulate(
             first_camera->LookTo(new_cam_pos, new_cam_dir, new_cam_up);
             first_camera->SavePose();
             first_camera->MarkInteraction();
-        }
-
-        // Notify changes
-        if (window) {
-            window->events().emit_any("camera_transform_modified", std::any());
         }
     }
 }

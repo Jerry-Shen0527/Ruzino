@@ -1,5 +1,6 @@
 #pragma once
 
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/prim.h>
 
@@ -12,6 +13,22 @@
 RUZINO_NAMESPACE_OPEN_SCOPE
 class Stage;
 class NodeSystem;
+
+namespace sun_ui {
+
+// Elevation/azimuth <-> dome-local sun direction (+Y up), the convention of
+// the HosekWilkieSky rig's inputs:sunDirection. Pure math, no UI — the
+// Inspector's polar sliders and the tests share it. Elevation is clamped to
+// [0, 90] degrees (the Hosek model is undefined below the horizon).
+USDVIEW_WIDGET_API pxr::GfVec3f direction_from_elevation_azimuth(
+    float elevation_deg,
+    float azimuth_deg);
+USDVIEW_WIDGET_API void elevation_azimuth_from_direction(
+    const pxr::GfVec3f& dir,
+    float& elevation_deg,
+    float& azimuth_deg);
+
+}  // namespace sun_ui
 
 // State shared between the stage panels: the current selection (also
 // broadcast as the "prim_selected" event) and the material cache (invalidated
@@ -79,14 +96,19 @@ class USDVIEW_WIDGET_API InspectorWidget : public IWidget {
     }
 
    private:
-    // Cached transform values to avoid recomputing from matrix every frame.
-    // Kept behind a shared_ptr so the "camera_transform_modified"
-    // subscription can hold it without dangling after the widget is closed.
-    struct TransformCache {
+    // Editing base for the Transform panel's drag widgets. Idle frames
+    // re-decompose the live pose at the render time — the numeric fields are
+    // views of the CURRENT time, so playback and scrubbing update them. While
+    // any transform drag is active the captured values stay frozen for the
+    // whole gesture: ImGui drags fight continuously-changing backing values,
+    // and the decompose->compose round trip drifts through the quatf orient
+    // channel.
+    struct TransformEditState {
         pxr::SdfPath path;
+        pxr::GfVec3d translation;
         pxr::GfVec3d euler_angles;
         pxr::GfVec3d scale;
-        bool valid = false;
+        bool drag_active = false;
     };
 
     void EditValue();
@@ -95,10 +117,7 @@ class USDVIEW_WIDGET_API InspectorWidget : public IWidget {
 
     Stage* stage;
     std::shared_ptr<StagePanelsState> state;
-    std::shared_ptr<TransformCache> transform_cache =
-        std::make_shared<TransformCache>();
-
-    bool events_subscribed = false;
+    TransformEditState transform_edit;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

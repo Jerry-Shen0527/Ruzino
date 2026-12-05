@@ -138,6 +138,13 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     // buffer.
     pxr::GfFrustum live_camera_frustum(pxr::UsdTimeCode time);
 
+    // Blender-style padlock overlay on the render frame: toggles the camera
+    // lock (lock to the main scene camera / unlock). Drawn by hand on the
+    // window drawlist — the build has no icon font.
+    void DrawCameraLockOverlay(
+        const ImVec2& viewport_pos,
+        const ImVec2& viewport_size);
+
     // Cached frustum for raycast during camera switching
     pxr::GfFrustum cached_frustum_;
 

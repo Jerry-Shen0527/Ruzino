@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <future>
@@ -32,6 +33,7 @@
 #include "GUI/viewport_events.h"
 #include "GUI/window.h"
 #include "imgui.h"
+#include "pxr/base/gf/math.h"
 #include "pxr/base/gf/matrix4f.h"
 #include "pxr/base/gf/rotation.h"
 #include "pxr/base/vt/typeHeaders.h"
@@ -40,6 +42,7 @@
 #include "pxr/usd/usd/prim.h"
 #include "pxr/usd/usd/primRange.h"
 #include "pxr/usd/usdGeom/xformOp.h"
+#include "pxr/usd/usdLux/domeLight.h"
 #include "pxr/usd/usdShade/material.h"
 #include "pxr/usd/usdShade/materialBindingAPI.h"
 #include "stage/stage.hpp"
@@ -76,21 +79,209 @@ void select_prim(
         }
     }
 }
+
 }  // namespace
 
-// Flag to prevent infinite loops/flickering when Inspector modifies the
-// transform
-static bool s_InspectorTransformModified = false;
+namespace sun_ui {
 
-// Macro for creating drag float component controls (X/Y/Z)
+pxr::GfVec3f direction_from_elevation_azimuth(
+    float elevation_deg,
+    float azimuth_deg)
+{
+    const float elev = pxr::GfDegreesToRadians(elevation_deg);
+    const float az = pxr::GfDegreesToRadians(azimuth_deg);
+    return pxr::GfVec3f(
+        std::cos(elev) * std::cos(az),
+        std::sin(elev),
+        std::cos(elev) * std::sin(az));
+}
+
+void elevation_azimuth_from_direction(
+    const pxr::GfVec3f& dir,
+    float& elevation_deg,
+    float& azimuth_deg)
+{
+    float len = dir.GetLength();
+    if (len < 1e-6f) {
+        // Degenerate direction: report zenith (matches the slider clamps).
+        elevation_deg = 90.0f;
+        azimuth_deg = 0.0f;
+        return;
+    }
+    const float y = pxr::GfClamp(dir[1] / len, -1.0f, 1.0f);
+    elevation_deg = std::asin(y) * (180.0f / M_PI);
+    azimuth_deg = std::atan2(dir[2] / len, dir[0] / len) * (180.0f / M_PI);
+}
+
+}  // namespace sun_ui
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Inspector extensibility: custom per-attribute controls.
+//
+// The generic attribute grid covers common types; attributes whose editing
+// deserves a domain-specific control (the sky rig's sunDirection becomes
+// elevation/azimuth sliders) register here instead of growing more inline
+// special cases. Keyed on the attribute's namespace-stripped name; a hook
+// returns false to fall through to the generic control.
+// ---------------------------------------------------------------------------
+
+using AttrControlFn = bool (*)(
+    const pxr::UsdPrim& prim,
+    pxr::UsdAttribute& attr,
+    const pxr::VtValue& v,
+    const pxr::UsdTimeCode& write_time);
+
+bool draw_sun_direction_control(
+    const pxr::UsdPrim& prim,
+    pxr::UsdAttribute& attr,
+    const pxr::VtValue& v,
+    const pxr::UsdTimeCode& write_time)
+{
+    // Polar controls only make sense on the dome-light family — i.e. the
+    // HosekWilkieSky rig (a DomeLight-derived schema). The attribute name
+    // match already got us here; the IsA check keeps false positives
+    // (unrelated sunDirection attrs) on the generic control.
+    if (!prim.IsA<pxr::UsdLuxDomeLight>()) {
+        return false;
+    }
+
+    pxr::GfVec3f dir(0.5f, 0.7f, 0.5f);
+    if (v.IsHolding<pxr::GfVec3f>()) {
+        dir = v.Get<pxr::GfVec3f>();
+    }
+    else if (v.IsHolding<pxr::GfVec3d>()) {
+        const pxr::GfVec3d d = v.Get<pxr::GfVec3d>();
+        dir = pxr::GfVec3f(
+            static_cast<float>(d[0]),
+            static_cast<float>(d[1]),
+            static_cast<float>(d[2]));
+    }
+
+    float elevation_deg, azimuth_deg;
+    sun_ui::elevation_azimuth_from_direction(dir, elevation_deg, azimuth_deg);
+
+    // SliderAngle works in radians internally; degrees live at the
+    // sun_ui boundary only.
+    constexpr float kRadToDeg = 180.0f / static_cast<float>(M_PI);
+    float elev_rad = pxr::GfDegreesToRadians(elevation_deg);
+    float az_rad = pxr::GfDegreesToRadians(azimuth_deg);
+
+    // Two half-width sliders (the caller's SetNextItemWidth(-1) is
+    // consumed by the first one).
+    const float half =
+        std::max(ImGui::CalcItemWidth() * 0.5f - 4.0f, 60.0f);
+    ImGui::PushItemWidth(half);
+    bool changed = false;
+    if (ImGui::SliderAngle(
+            "##sun_elevation", &elev_rad, 0.0f, 90.0f, "elev %.1f deg")) {
+        changed = true;
+    }
+    ImGui::SameLine(0.0f, 8.0f);
+    if (ImGui::SliderAngle(
+            "##sun_azimuth", &az_rad, -180.0f, 180.0f, "azim %.1f deg")) {
+        changed = true;
+    }
+    ImGui::PopItemWidth();
+
+    // Raw XYZ stays available below the polar sliders for exact input;
+    // when the polar sliders moved it starts from their direction so one
+    // write path serves both controls.
+    pxr::GfVec3f edited = changed
+        ? sun_ui::direction_from_elevation_azimuth(
+              elev_rad * kRadToDeg, az_rad * kRadToDeg)
+        : dir;
+    float xyz[3] = { edited[0], edited[1], edited[2] };
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::DragFloat3(
+            "##sun_raw", xyz, 0.005f, -1.0f, 1.0f, "%.3f", 0)) {
+        changed = true;
+    }
+
+    if (changed) {
+        float len =
+            std::sqrt(xyz[0] * xyz[0] + xyz[1] * xyz[1] + xyz[2] * xyz[2]);
+        if (len >= 1e-6f) {
+            attr.Set(
+                pxr::GfVec3f(xyz[0] / len, xyz[1] / len, xyz[2] / len),
+                write_time);
+        }
+        // A zero-length direction is not authorable; consumed regardless.
+    }
+    return true;
+}
+
+const std::map<std::string, AttrControlFn>& custom_attribute_controls()
+{
+    static const std::map<std::string, AttrControlFn> controls = {
+        { "sunDirection", &draw_sun_direction_control },
+    };
+    return controls;
+}
+
+// Cached callables-directory listing for the shader_path combo. Scanning
+// the filesystem every frame while the row is visible was the old cost;
+// now the listing refreshes only when the directory's mtime moves (file
+// added/removed — content edits keep the same name).
+std::vector<std::string> cached_callable_filenames()
+{
+    namespace fs = std::filesystem;
+    static std::vector<std::string> cached;
+    static fs::file_time_type cached_mtime{};
+    static bool cache_valid = false;
+
+    const fs::path shader_dir =
+        SlangShaderCompiler::get_shader_dir(ShaderDirType::Renderer) /
+        "callables";
+
+    std::error_code ec;
+    if (!fs::is_directory(shader_dir, ec)) {
+        return {};
+    }
+    const auto mtime = fs::last_write_time(shader_dir, ec);
+    if (ec) {
+        return {};
+    }
+    if (cache_valid && mtime == cached_mtime) {
+        return cached;
+    }
+
+    std::vector<std::string> names;
+    try {
+        for (const auto& entry : fs::directory_iterator(shader_dir)) {
+            if (entry.is_regular_file() &&
+                entry.path().extension() == ".slang") {
+                names.push_back(entry.path().filename().string());
+            }
+        }
+    }
+    catch (...) {
+        // Filesystem errors leave the previous cache in place.
+        return cache_valid ? cached : std::vector<std::string>{};
+    }
+    std::sort(names.begin(), names.end());
+
+    cached = std::move(names);
+    cached_mtime = mtime;
+    cache_valid = true;
+    return cached;
+}
+
+}  // namespace
+
+// Macro for creating drag float component controls (X/Y/Z). While the drag
+// is held, active_flag is set — the Transform panel freezes its editing base
+// for the duration of the gesture (see TransformEditState).
 #define DRAG_FLOAT_COMPONENT(                                                \
-    label, var, index, modified_flag, deactivated_flag)                      \
+    label, var, index, modified_flag, deactivated_flag, active_flag)         \
     ImGui::Text(label ":");                                                  \
     ImGui::SameLine();                                                       \
     if (ImGui::DragFloat("##" label, &var, 0.1f, -1000.f, 1000.f, "%.2f")) { \
         modified_flag = true;                                                \
     }                                                                        \
     deactivated_flag |= ImGui::IsItemDeactivatedAfterEdit();                 \
+    active_flag |= ImGui::IsItemActive();                                    \
     ImGui::SameLine();
 
 // Macro for creating rotation component controls with custom range
@@ -101,6 +292,7 @@ static bool s_InspectorTransformModified = false;
     eulerVec,                                                         \
     modified_flag,                                                    \
     deactivated_flag,                                                 \
+    active_flag,                                                      \
     min_val,                                                          \
     max_val)                                                          \
     ImGui::Text(label ":");                                           \
@@ -111,11 +303,13 @@ static bool s_InspectorTransformModified = false;
         modified_flag = true;                                         \
     }                                                                 \
     deactivated_flag |= ImGui::IsItemDeactivatedAfterEdit();          \
+    active_flag |= ImGui::IsItemActive();                             \
     ImGui::SameLine();
 
 // Macro for creating scale component controls
 #define DRAG_SCALE_COMPONENT(                                        \
-    label, var, scaleVec, index, modified_flag, deactivated_flag)    \
+    label, var, scaleVec, index, modified_flag, deactivated_flag,   \
+    active_flag)                                                     \
     ImGui::Text(label ":");                                          \
     ImGui::SameLine();                                               \
     if (ImGui::DragFloat(                                            \
@@ -124,6 +318,7 @@ static bool s_InspectorTransformModified = false;
         modified_flag = true;                                        \
     }                                                                \
     deactivated_flag |= ImGui::IsItemDeactivatedAfterEdit();         \
+    active_flag |= ImGui::IsItemActive();                            \
     ImGui::SameLine();
 
 // Macro for simple scalar attribute handling
@@ -132,7 +327,7 @@ static bool s_InspectorTransformModified = false;
     {                                                    \
         Type value = v.Get<Type>();                      \
         if (ImGuiFunc("##value", &value, __VA_ARGS__)) { \
-            attr.Set(value);                             \
+            attr.Set(value, write_time);                             \
         }                                                \
     }
 
@@ -142,7 +337,7 @@ static bool s_InspectorTransformModified = false;
     {                                                               \
         Type value = v.Get<Type>();                                 \
         if (ImGui::DragScalar("##value", DataType, &value, 1.0f)) { \
-            attr.Set(value);                                        \
+            attr.Set(value, write_time);                                        \
         }                                                           \
     }
 
@@ -152,7 +347,7 @@ static bool s_InspectorTransformModified = false;
     {                                                                \
         Type value = v.Get<Type>();                                  \
         if (ImGui::DragFloat##dim("##value", value.data(), 0.01f)) { \
-            attr.Set(value);                                         \
+            attr.Set(value, write_time);                                         \
         }                                                            \
     }
 
@@ -164,12 +359,12 @@ static bool s_InspectorTransformModified = false;
         if (attrName.find("color") != std::string::npos ||               \
             attrName.find("Color") != std::string::npos) {               \
             if (ImGui::ColorEdit##dim("##value", value.data())) {        \
-                attr.Set(value);                                         \
+                attr.Set(value, write_time);                                         \
             }                                                            \
         }                                                                \
         else {                                                           \
             if (ImGui::DragFloat##dim("##value", value.data(), 0.01f)) { \
-                attr.Set(value);                                         \
+                attr.Set(value, write_time);                                         \
             }                                                            \
         }                                                                \
     }
@@ -185,7 +380,7 @@ static bool s_InspectorTransformModified = false;
         if (ImGui::DragFloat##dim("##value", tmp, 0.01f)) { \
             for (int i = 0; i < dim; ++i)                   \
                 value[i] = static_cast<double>(tmp[i]);     \
-            attr.Set(value);                                \
+            attr.Set(value, write_time);                                \
         }                                                   \
     }
 
@@ -208,7 +403,7 @@ static bool s_InspectorTransformModified = false;
         if (changed) {                                              \
             for (int i = 0; i < dim; ++i)                           \
                 value[i] = static_cast<double>(tmp[i]);             \
-            attr.Set(value);                                        \
+            attr.Set(value, write_time);                                        \
         }                                                           \
     }
 
@@ -218,7 +413,7 @@ static bool s_InspectorTransformModified = false;
     {                                                       \
         Type value = v.Get<Type>();                         \
         if (ImGui::DragInt##dim("##value", value.data())) { \
-            attr.Set(value);                                \
+            attr.Set(value, write_time);                                \
         }                                                   \
     }
 
@@ -466,19 +661,29 @@ void InspectorWidget::EditValue()
                 GfMatrix4d mat(1.0);
                 // Composed local transform at the render time — works for
                 // the decomposed keyframe stack as well as legacy matrix
-                // ops.
+                // ops. Re-read EVERY frame: the fields below are views of
+                // the current time, so playback and scrubbing animate them.
                 animation_keys::GetLocalTransform(
                     xformable, &mat, stage->get_render_time());
 
-                // Decompose matrix into translation, rotation, scale
                 GfVec3d translation = mat.ExtractTranslation();
-
-                // Check if we need to recompute transform values (new prim
-                // state->selected or first time)
                 GfVec3d scaleVec;
                 GfVec3d eulerXYZ;
-                if (!transform_cache->valid ||
-                    transform_cache->path != state->selected) {
+
+                // While a transform drag is in flight (edit_active tracked
+                // below the widgets), the whole trio is served from the
+                // frozen editing base; idle frames re-decompose the live
+                // matrix. This keeps the drag widgets' backing values stable
+                // (ImGui drags fight continuously-changing values) and stops
+                // the decompose->compose round trip from drifting through
+                // the quatf orient channel mid-gesture.
+                if (transform_edit.drag_active &&
+                    transform_edit.path == state->selected) {
+                    translation = transform_edit.translation;
+                    eulerXYZ = transform_edit.euler_angles;
+                    scaleVec = transform_edit.scale;
+                }
+                else {
                     // Extract scale by getting the length of each basis vector
                     scaleVec = GfVec3d(
                         GfVec3d(mat[0][0], mat[0][1], mat[0][2]).GetLength(),
@@ -518,21 +723,11 @@ void InspectorWidget::EditValue()
                     eulerXYZ[0] = -eulerXYZ[0];
                     eulerXYZ[1] = -eulerXYZ[1];
                     eulerXYZ[2] = -eulerXYZ[2];
-
-                    // Cache the transform values
-                    transform_cache->euler_angles = eulerXYZ;
-                    transform_cache->scale = scaleVec;
-                    transform_cache->path = state->selected;
-                    transform_cache->valid = true;
-                }
-                else {
-                    // Use cached values to avoid jitter and drift
-                    eulerXYZ = transform_cache->euler_angles;
-                    scaleVec = transform_cache->scale;
                 }
 
                 bool modified = false;
                 bool editFinished = false;
+                bool edit_active = false;
 
                 // Translation
                 ImGui::Text("Translation");
@@ -548,11 +743,11 @@ void InspectorWidget::EditValue()
                 ImGui::PushItemWidth(itemWidth);
                 bool transModified = false;
                 DRAG_FLOAT_COMPONENT(
-                    "X", trans_tmp[0], 0, transModified, editFinished)
+                    "X", trans_tmp[0], 0, transModified, editFinished, edit_active)
                 DRAG_FLOAT_COMPONENT(
-                    "Y", trans_tmp[1], 1, transModified, editFinished)
+                    "Y", trans_tmp[1], 1, transModified, editFinished, edit_active)
                 DRAG_FLOAT_COMPONENT(
-                    "Z", trans_tmp[2], 2, transModified, editFinished)
+                    "Z", trans_tmp[2], 2, transModified, editFinished, edit_active)
                 ImGui::PopItemWidth();
 
                 if (transModified) {
@@ -583,6 +778,7 @@ void InspectorWidget::EditValue()
                     eulerXYZ,
                     rotModified,
                     editFinished,
+                    edit_active,
                     -180.f,
                     180.f)
                 DRAG_ROT_COMPONENT(
@@ -592,6 +788,7 @@ void InspectorWidget::EditValue()
                     eulerXYZ,
                     rotModified,
                     editFinished,
+                    edit_active,
                     -89.9f,
                     89.9f)
                 DRAG_ROT_COMPONENT(
@@ -601,6 +798,7 @@ void InspectorWidget::EditValue()
                     eulerXYZ,
                     rotModified,
                     editFinished,
+                    edit_active,
                     -180.f,
                     180.f)
                 ImGui::PopItemWidth();
@@ -608,8 +806,6 @@ void InspectorWidget::EditValue()
 
                 if (rotModified) {
                     modified = true;
-                    // Update cache with new values
-                    transform_cache->euler_angles = eulerXYZ;
                 }
 
                 ImGui::Spacing();
@@ -627,11 +823,11 @@ void InspectorWidget::EditValue()
 
                 ImGui::PushItemWidth(itemWidth);
                 DRAG_SCALE_COMPONENT(
-                    "X", scale_x, scaleVec, 0, scaleModified, editFinished)
+                    "X", scale_x, scaleVec, 0, scaleModified, editFinished, edit_active)
                 DRAG_SCALE_COMPONENT(
-                    "Y", scale_y, scaleVec, 1, scaleModified, editFinished)
+                    "Y", scale_y, scaleVec, 1, scaleModified, editFinished, edit_active)
                 DRAG_SCALE_COMPONENT(
-                    "Z", scale_z, scaleVec, 2, scaleModified, editFinished)
+                    "Z", scale_z, scaleVec, 2, scaleModified, editFinished, edit_active)
                 ImGui::PopItemWidth();
 
                 // Uniform scale button
@@ -643,11 +839,20 @@ void InspectorWidget::EditValue()
 
                 if (scaleModified) {
                     modified = true;
-                    // Update cache with new scale values
-                    transform_cache->scale = scaleVec;
                 }
 
                 ImGui::Unindent();
+
+                // Persist this frame's values as the editing base. The
+                // click frame captures the live pose (drag_active was false
+                // when it was fed above); the frames after keep the dragged
+                // values; the frame after release re-decomposes from the
+                // just-authored pose.
+                transform_edit.translation = translation;
+                transform_edit.euler_angles = eulerXYZ;
+                transform_edit.scale = scaleVec;
+                transform_edit.path = state->selected;
+                transform_edit.drag_active = edit_active;
 
                 if (modified) {
                     // Reconstruct matrix from components
@@ -693,17 +898,9 @@ void InspectorWidget::EditValue()
                                     : pxr::UsdTimeCode::Default();
                             animation_keys::AuthorLocalTransform(
                                 xformable, newMat, write_time);
-                            // Set flag so we ignore the echoed event and don't
-                            // clear our cache
-                            s_InspectorTransformModified = true;
-
-                            // Emit event so the Viewport Camera updates its
-                            // internal state (The flag above prevents this
-                            // Inspector from clearing its cache)
-                            if (window) {
-                                window->events().emit_any(
-                                    "camera_transform_modified", std::any());
-                            }
+                            // Editors (dope sheet) poll the animation
+                            // revision instead of window events.
+                            stage->notify_animation_keys_changed();
                         }
                         catch (...) {
                             spdlog::warn("Failed to set transform matrix");
@@ -764,12 +961,24 @@ void InspectorWidget::EditValue()
 
                 if (ImGui::TreeNodeEx(
                         category.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                    // Attribute edits follow the Transform section's
+                    // keyframing semantics: auto-key on authors the sample
+                    // at the playhead, off writes the static default.
+                    // Reads show the value at the current render time —
+                    // an unkeyed attribute falls back to its default, a
+                    // keyed one shows (and edits follow) the playhead.
+                    const pxr::UsdTimeCode write_time =
+                        stage->is_auto_key()
+                            ? stage->get_render_time()
+                            : pxr::UsdTimeCode::Default();
+                    const double read_time =
+                        stage->get_render_time().GetValue();
+
                     for (auto&& attr : attrs) {
                         VtValue v;
-                        // Get value at time 0 or default time
-                        // Try getting at time 0 first, then fall back to
-                        // default
-                        if (!attr.Get(&v, 0.0)) {
+                        // Get value at the render time first, then fall
+                        // back to default (unkeyed attributes).
+                        if (!attr.Get(&v, read_time)) {
                             attr.Get(&v, pxr::UsdTimeCode::Default());
                         }
                         std::string attrName = attr.GetName().GetString();
@@ -781,7 +990,20 @@ void InspectorWidget::EditValue()
                         ImGui::SameLine(200);
                         ImGui::SetNextItemWidth(-1);
 
-                        if (v.IsHolding<double>()) {
+                        // Namespace-stripped name: the custom-control key
+                        // and the shader_path special case both match on
+                        // "sunDirection"/"shader_path" whatever the
+                        // declared namespace (inputs:, config:, bare).
+                        std::string baseName =
+                            attrName.substr(attrName.find_last_of(':') + 1);
+
+                        const auto& controls = custom_attribute_controls();
+                        const auto custom = controls.find(baseName);
+                        if (custom != controls.end() &&
+                            custom->second(prim, attr, v, write_time)) {
+                            // Consumed by the domain-specific control.
+                        }
+                        else if (v.IsHolding<double>()) {
                             double value = v.Get<double>();
                             if (ImGui::DragScalar(
                                     "##value",
@@ -791,7 +1013,7 @@ void InspectorWidget::EditValue()
                                     nullptr,
                                     nullptr,
                                     "%.3f")) {
-                                attr.Set(value);
+                                attr.Set(value, write_time);
                             }
                         }
                         HANDLE_SCALAR_ATTR(
@@ -812,82 +1034,45 @@ void InspectorWidget::EditValue()
                         {
                             std::string value = v.Get<std::string>();
 
-                            // Special handling for shader_path attribute - show
-                            // as dropdown Works for both dome lights and
-                            // materials (config:shader_path for USD 26.x
-                            // material forwarding)
-                            if (attrName == "shader_path" ||
-                                attrName == "config:shader_path") {
-                                // Scan for available shaders based on prim type
+                            // Special handling for shader_path attributes -
+                            // show as a dropdown. Works for dome lights and
+                            // materials alike (inputs:shader_path on the
+                            // HosekWilkieSky schema, bare shader_path on
+                            // editor-created domes, config:shader_path for
+                            // USD 26.x material forwarding).
+                            if (baseName == "shader_path") {
                                 std::vector<std::string> shaderFiles;
                                 shaderFiles.push_back("");  // Empty option
 
-                                std::filesystem::path shaderDir =
-                                    SlangShaderCompiler::get_shader_dir(
-                                        ShaderDirType::Renderer) /
-                                    "callables";
+                                // Cached directory listing; filtered per
+                                // prim type here (dome lights see dome
+                                // callables, materials see eval callables).
+                                bool isPrimDomeLight =
+                                    prim.IsA<pxr::UsdLuxDomeLight>();
+                                for (const std::string& filename :
+                                     cached_callable_filenames()) {
+                                    bool isDomeLightShader =
+                                        filename.find("eval_dome_light") !=
+                                        std::string::npos;
+                                    bool isMaterialShader =
+                                        (filename.find("eval_") !=
+                                             std::string::npos ||
+                                         filename.find("custom_") !=
+                                             std::string::npos) &&
+                                        filename.find("dome_light") ==
+                                            std::string::npos &&
+                                        filename != "eval_fallback.slang" &&
+                                        filename !=
+                                            "eval_standard_surface.slang" &&
+                                        filename !=
+                                            "eval_preview_surface.slang";
 
-                                if (std::filesystem::exists(shaderDir)) {
-                                    try {
-                                        for (const auto& entry : std::
-                                                 filesystem::directory_iterator(
-                                                     shaderDir)) {
-                                            if (entry.is_regular_file()) {
-                                                std::string filename =
-                                                    entry.path()
-                                                        .filename()
-                                                        .string();
-
-                                                // For dome lights, filter for
-                                                // dome light shaders For
-                                                // materials, filter for
-                                                // material eval shaders
-                                                // (including custom ones)
-                                                bool isDomeLightShader =
-                                                    filename.find(
-                                                        "eval_dome_light") !=
-                                                    std::string::npos;
-                                                bool isMaterialShader =
-                                                    (filename.find("eval_") !=
-                                                         std::string::npos ||
-                                                     filename.find("custom_") !=
-                                                         std::string::npos) &&
-                                                    filename.find(
-                                                        "dome_light") ==
-                                                        std::string::npos &&
-                                                    filename !=
-                                                        "eval_fallback.slang" &&
-                                                    filename !=
-                                                        "eval_standard_surface."
-                                                        "slang" &&
-                                                    filename !=
-                                                        "eval_preview_surface."
-                                                        "slang";
-
-                                                // Check if this prim is a dome
-                                                // light
-                                                bool isPrimDomeLight =
-                                                    prim.GetTypeName() ==
-                                                    "DomeLight";
-
-                                                // Show appropriate shaders
-                                                // based on prim type
-                                                if (entry.path().extension() ==
-                                                        ".slang" &&
-                                                    ((isPrimDomeLight &&
-                                                      isDomeLightShader) ||
-                                                     (!isPrimDomeLight &&
-                                                      isMaterialShader))) {
-                                                    // Store relative path
-                                                    shaderFiles.push_back(
-                                                        "callables/" +
-                                                        filename);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    catch (...) {
-                                        // Ignore filesystem errors
+                                    if ((isPrimDomeLight &&
+                                         isDomeLightShader) ||
+                                        (!isPrimDomeLight &&
+                                         isMaterialShader)) {
+                                        shaderFiles.push_back("callables/" +
+                                                              filename);
                                     }
                                 }
 
@@ -935,7 +1120,7 @@ void InspectorWidget::EditValue()
                                                     selectedPath.substr(
                                                         0, customPos);
                                             }
-                                            attr.Set(selectedPath);
+                                            attr.Set(selectedPath, write_time);
                                         }
                                         if (isSelected) {
                                             ImGui::SetItemDefaultFocus();
@@ -951,7 +1136,7 @@ void InspectorWidget::EditValue()
                                     buffer, value.c_str(), sizeof(buffer));
                                 if (ImGui::InputText(
                                         "##value", buffer, sizeof(buffer))) {
-                                    attr.Set(std::string(buffer));
+                                    attr.Set(std::string(buffer), write_time);
                                 }
                             }
                         }
@@ -964,7 +1149,7 @@ void InspectorWidget::EditValue()
                                 buffer, pathStr.c_str(), sizeof(buffer));
                             if (ImGui::InputText(
                                     "##value", buffer, sizeof(buffer))) {
-                                attr.Set(SdfAssetPath(std::string(buffer)));
+                                attr.Set(SdfAssetPath(std::string(buffer)), write_time);
                             }
                         }
                         else if (v.IsHolding<TfToken>())
@@ -976,7 +1161,7 @@ void InspectorWidget::EditValue()
                                 buffer, tokenStr.c_str(), sizeof(buffer));
                             if (ImGui::InputText(
                                     "##value", buffer, sizeof(buffer))) {
-                                attr.Set(TfToken(std::string(buffer)));
+                                attr.Set(TfToken(std::string(buffer)), write_time);
                             }
                         }
                         else
@@ -1089,6 +1274,16 @@ void InspectorWidget::EditValue()
                                     typeName = "void";
                                 }
                                 ImGui::TextDisabled("[%s]", typeName.c_str());
+                            }
+                        }
+
+                        // Schema-documented attributes (the RuzinoSky
+                        // schema carries doc strings) explain themselves
+                        // on hover.
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                            std::string doc = attr.GetDocumentation();
+                            if (!doc.empty()) {
+                                ImGui::SetTooltip("%s", doc.c_str());
                             }
                         }
 
@@ -1230,6 +1425,15 @@ void StageViewerWidget::show_right_click_menu()
         }
 
         if (ImGui::BeginMenu("Create Light")) {
+            if (ImGui::MenuItem("Sky Rig (Hosek)")) {
+                // Atmosphere entry: HosekWilkieSky + synced child sun.
+                // Select it so the Inspector's polar sun control is
+                // immediately on screen.
+                auto sky = stage->create_sky_rig(state->selected);
+                if (sky) {
+                    select_prim(window, *state, sky.GetPath());
+                }
+            }
             if (ImGui::MenuItem("Dome Light")) {
                 stage->create_dome_light(state->selected);
             }
@@ -1397,27 +1601,6 @@ bool StageViewerWidget::BuildUI()
 
 bool InspectorWidget::BuildUI()
 {
-    // Subscribe to camera transform modified events to invalidate the cache;
-    // holds the shared cache (not this) so it survives widget recreation.
-    if (!events_subscribed && window) {
-        events_subscribed = true;
-        window->events().subscribe_any(
-            "camera_transform_modified",
-            [cache = transform_cache](const std::any&) {
-                // If the modification came from the Inspector itself, ignore it
-                // This prevents cache invalidation which leads to drift over
-                // repeated edits
-                if (s_InspectorTransformModified) {
-                    s_InspectorTransformModified = false;
-                    return;
-                }
-
-                // Clear transform cache to force Inspector to recompute Euler
-                // angles
-                cache->valid = false;
-            });
-    }
-
     EditValue();
 
     return true;
