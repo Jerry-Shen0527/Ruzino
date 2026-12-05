@@ -36,7 +36,6 @@
 #include <unistd.h>
 #endif
 
-#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "GCore/Components/MeshComponent.h"
 #include "GCore/GOP.h"
 #include "TerrainGen/Heightfield.h"

@@ -148,31 +148,19 @@ StaticVertexData load_vertex_simple(MeshDesc mesh_data, uint vertex_id, ByteAddr
         texCrd = asfloat(
             vertex_buffer.Load2(2 * vertex_id * 4 + mesh_data.texCrdOffset));
 
-    uint subset_material_id = -1;
-    if (mesh_data.subsetMatIdOffset != 0) {
-        subset_material_id =
-            vertex_buffer.Load(mesh_data.subsetMatIdOffset + id * 4);
-    }
-
     StaticVertexData data =
-        StaticVertexData(pos, normal, tangent, texCrd, 0, subset_material_id);
+        StaticVertexData(pos, normal, tangent, texCrd, 0, uint(-1));
     return data;
 }
 
 VertexInfo get_interpolated_vertex_simple(
-    uint instance_id,
+    GeometryInstanceData instance,
+    MeshDesc mesh,
+    ByteAddressBuffer vertex_buffer,
     uint primitive_id,
-    float2 baricentric2)
+    float2 baricentric2,
+    uint subset_material_id)
 {
-    GeometryInstanceData instance = instanceDescBuffer[instance_id];
-    MeshDesc mesh = meshDescBuffer[instance.geometryID];
-
-    // Single barrier before accessing non-uniform buffer resource
-    DeviceMemoryBarrier();
-
-    ByteAddressBuffer vertex_buffer =
-        t_BindlessBuffers[NonUniformResourceIndex(mesh.bindlessIndex)];
-
     uint i0 = primitive_id * 3;
     uint i1 = primitive_id * 3 + 1;
     uint i2 = primitive_id * 3 + 2;
@@ -194,6 +182,6 @@ VertexInfo get_interpolated_vertex_simple(
 
     data.posW = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
 
-    data.subsetMaterialID = v[0].subset_material_id;
+    data.subsetMaterialID = subset_material_id;
     return data;
 }

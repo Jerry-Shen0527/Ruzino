@@ -7,6 +7,7 @@ struct FetchCallableData {
     uint shader_type_id;
     VertexInfo vertexInfo;
     float3 opacityColor; // Color3 opacity for tinted presence pass-through (set by opacity fetch callable)
+    float shadowOpacity;
 };
 
 struct EvalCallableData {
@@ -32,6 +33,7 @@ struct EvalCallableData {
     // values are already resolved by the fetch callable). The main loop reads
     // it to accumulate emissive-mesh Le when a BSDF-sampled ray hits one.
     Spectrum emissionLe;
+    bool sampledDelta; // Discrete scattering events use unit BSDF-hit MIS weight.
 };
 
 struct DomeLightCallableData {

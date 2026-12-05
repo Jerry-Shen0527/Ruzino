@@ -122,7 +122,8 @@ void RayGen()
         payload.lightPdf = -1.0;
         // No previous shading normal for the camera ray — emissive hits on the
         // primary ray take full weight (no BSDF estimator launched them). A
-        // zero normal makes evalEmissivePdf return 0 -> misWeight=1 (correct).
+        // zero BSDF PDF marks this unsampled ray, giving its emission unit MIS
+        // weight even when a leaf-only light BVH has a nonzero reverse PDF.
         payload.prevShadingNormal = float3(0.0);
 
         // Iterative path tracing loop
@@ -335,6 +336,7 @@ void RayGen()
                 evalData.V = -current_ray.Direction;
                 evalData.sampledDir = float3(0, 0, 0);
                 evalData.pdf = 0.0;
+                evalData.sampledDelta = false;
                 evalData.seed = payload.seed;
                 evalData.eta_flipped = eta_flipped;
                 evalData.material_params_index = id;
@@ -437,31 +439,32 @@ void RayGen()
             // otherwise the ray ignores it. The BSDF layer still clamps
             // opacity<0.25 to fully transparent (UsdPreviewSurface/standard),
             // so this branch mainly handles the 0.25..1 range.
-            FetchCallableData opacityFetchData;
-            opacityFetchData.vertexInfo = vertex;
-            opacityFetchData.materialBlobID = material_header.material_blob_id;
-            opacityFetchData.material_params_index = 0;
-            opacityFetchData.shader_type_id = 0;
-            opacityFetchData.opacityColor = float3(1.0, 1.0, 1.0);
-            CallShader(
-                ptConstants.materialFetchCallableBaseIndex +
-                    material_header.material_type_id +
-                    ptConstants.materialOpacityCallableOffset,
-                opacityFetchData);
-            float surfaceOpacity = asfloat(opacityFetchData.material_params_index);
-            if (random_float(payload.seed) > surfaceOpacity) {
-                // Ray passes through: continue along the same direction, tinted
-                // by the opacity color. The survival probability is
-                // (1 - surfaceOpacity); divide by it to keep the estimate
-                // unbiased (per-channel survival differs from the scalar draw,
-                // so without the division colored opacity would be biased).
-                float3 tint = float3(1.0, 1.0, 1.0) - opacityFetchData.opacityColor;
-                float surviveProb = max(1.0 - surfaceOpacity, 1e-4);
-                current_throughput = mul(
-                    current_throughput, Spectrum(tint / surviveProb));
-                current_ray.Origin =
-                    vertex.posW + current_ray.Direction * 1e-3f;
-                continue;
+            // Keep the same random sequence for subsequent BSDF sampling.
+            float opacitySample = random_float(payload.seed);
+            if ((material_header.flags & kMaterialFlagFullyOpaque) == 0) {
+                FetchCallableData opacityFetchData;
+                opacityFetchData.vertexInfo = vertex;
+                opacityFetchData.materialBlobID = material_header.material_blob_id;
+                opacityFetchData.material_params_index = 0;
+                opacityFetchData.shader_type_id = 0;
+                opacityFetchData.opacityColor = float3(1.0, 1.0, 1.0);
+                CallShader(
+                    ptConstants.materialFetchCallableBaseIndex +
+                        material_header.material_type_id +
+                        ptConstants.materialOpacityCallableOffset,
+                    opacityFetchData);
+                float surfaceOpacity = asfloat(opacityFetchData.material_params_index);
+                if (opacitySample > surfaceOpacity) {
+                    // Divide by the scalar survival probability to keep
+                    // colored opacity unbiased.
+                    float3 tint = float3(1.0, 1.0, 1.0) - opacityFetchData.opacityColor;
+                    float surviveProb = max(1.0 - surfaceOpacity, 1e-4);
+                    current_throughput = mul(
+                        current_throughput, Spectrum(tint / surviveProb));
+                    current_ray.Origin =
+                        vertex.posW + current_ray.Direction * 1e-3f;
+                    continue;
+                }
             }
 
             // Step 2: Call material evaluation callable
@@ -472,6 +475,7 @@ void RayGen()
             evalData.V = -current_ray.Direction;
             evalData.sampledDir = float3(0, 0, 0);
             evalData.pdf = 0.0;
+            evalData.sampledDelta = false;
             evalData.seed = payload.seed;
             evalData.eta_flipped = eta_flipped;
             evalData.material_params_index = id;
@@ -556,14 +560,18 @@ void RayGen()
                 payload.hitEmissiveTriIdx != kInvalidEmissiveIndex) {
                 float3 rayDir = normalize(current_ray.Direction);
                 float dist = length(vertex.posW - current_ray.Origin);
-                float emisPdf = evalEmissivePdf(
-                    current_ray.Origin, payload.prevShadingNormal,
-                    payload.hitEmissiveTriIdx, rayDir, dist);
                 float misWeight = 1.0;
-                if (emisPdf > 0.0) {
-                    float denom = emisPdf + payload.bsdfPdf;
-                    misWeight =
-                        denom > 0.0 ? payload.bsdfPdf / denom : 0.0;
+                // Camera rays have no competing NEE estimator. Only apply
+                // BSDF-hit MIS after a previous BSDF actually sampled a ray.
+                if (payload.bsdfPdf > 0.0) {
+                    float emisPdf = evalEmissivePdf(
+                        current_ray.Origin, payload.prevShadingNormal,
+                        payload.hitEmissiveTriIdx, rayDir, dist);
+                    if (emisPdf > 0.0) {
+                        float denom = emisPdf + payload.bsdfPdf;
+                        misWeight =
+                            denom > 0.0 ? payload.bsdfPdf / denom : 0.0;
+                    }
                 }
                 Spectrum emissiveContrib = mul(
                     mul(current_throughput, evalData.emissionLe),
@@ -582,8 +590,10 @@ void RayGen()
             // bsdf_pdf of this sampled direction (= pdf) and the light pdf for
             // this direction. The next bounce reads these if its ray hits a
             // light. lightPdf<0 signals "no MIS info".
-            payload.bsdfPdf = pdf;
-            payload.lightPdf = lightPdfForDir(vertex.posW, ray_dir);
+            payload.bsdfPdf = evalData.sampledDelta ? 0.0 : pdf;
+            payload.lightPdf = evalData.sampledDelta
+                                   ? -1.0
+                                   : lightPdfForDir(vertex.posW, ray_dir);
             // Carry the shading normal at this launch point for the next
             // bounce's BSDF-hit-emissive MIS (evalEmissivePdf needs the origin
             // normal, which is THIS surface's shading normal).
@@ -884,9 +894,6 @@ void ShadowHit(
     inout ShadowRayPayload payload,
     in BuiltInTriangleIntersectionAttributes attribs)
 {
-    payload.isVisible = true;
-    // payload.isVisible = false;
-    // return;
     // Limit recursion depth to prevent infinite loops
     const uint MAX_SHADOW_OPACITY = 4;
     if (payload.recursionDepth >= MAX_SHADOW_OPACITY) {
@@ -894,17 +901,22 @@ void ShadowHit(
         return;
     }
 
-    uint instance_id = InstanceID();
     uint prim_id = PrimitiveIndex();
+    GeometryInstanceData instance = instanceDescBuffer[InstanceID()];
+    MeshDesc mesh = meshDescBuffer[instance.geometryID];
+    ByteAddressBuffer vertex_buffer =
+        t_BindlessBuffers[NonUniformResourceIndex(mesh.bindlessIndex)];
 
-    // Get vertex information
-    VertexInfo vertex = get_interpolated_vertex_simple(
-        instance_id, prim_id, attribs.barycentrics);
-
-    // Get material ID
-    var material_id = instanceDescBuffer[instance_id].materialID;
-    if (vertex.subsetMaterialID != -1) {
-        material_id = vertex.subsetMaterialID;
+    // A face-varying subset binding uses the first corner's material.
+    uint material_id = instance.materialID;
+    uint subset_material_id = uint(-1);
+    if (mesh.subsetMatIdOffset != 0) {
+        DeviceMemoryBarrier();
+        subset_material_id =
+            vertex_buffer.Load(mesh.subsetMatIdOffset + prim_id * 3 * 4);
+        if (subset_material_id != uint(-1)) {
+            material_id = subset_material_id;
+        }
     }
 
     // No material — treat as opaque (shadow ray is blocked)
@@ -915,38 +927,33 @@ void ShadowHit(
 
     var material_header = materialHeaderBuffer[material_id];
 
-    // Optimized opacity fetch: Call the opacity-specific callable
-    // This avoids full material parameter buffer access
-    FetchCallableData opacityFetchData;
-    opacityFetchData.vertexInfo = vertex;
-    opacityFetchData.materialBlobID = material_header.material_blob_id;
-    opacityFetchData.material_params_index =
-        0;  // Will be filled with opacity value
-    opacityFetchData.shader_type_id = 0;
-    opacityFetchData.opacityColor = float3(1.0, 1.0, 1.0);
+    float opacity = 1.0f;
+    if ((material_header.flags & kMaterialFlagFullyOpaque) == 0) {
+        if (mesh.subsetMatIdOffset == 0) {
+            DeviceMemoryBarrier();
+        }
+        FetchCallableData opacityFetchData;
+        opacityFetchData.vertexInfo = get_interpolated_vertex_simple(
+            instance, mesh, vertex_buffer, prim_id, attribs.barycentrics,
+            subset_material_id);
+        opacityFetchData.materialBlobID = material_header.material_blob_id;
+        opacityFetchData.material_params_index = 0;
+        opacityFetchData.shader_type_id = 0;
+        opacityFetchData.opacityColor = float3(1.0, 1.0, 1.0);
+        CallShader(
+            ptConstants.materialFetchCallableBaseIndex +
+                material_header.material_type_id +
+                ptConstants.materialOpacityCallableOffset,
+            opacityFetchData);
+        opacity = opacityFetchData.shadowOpacity;
+    }
 
-    // Call opacity fetch callable (uses fetch_shader_opacity internally)
-    CallShader(
-        ptConstants.materialFetchCallableBaseIndex +
-            material_header.material_type_id +
-            ptConstants.materialOpacityCallableOffset,
-        opacityFetchData);
-
-    // Extract opacity from material_params_index (reinterpreted as float)
-    float opacity = asfloat(opacityFetchData.material_params_index);
-    // Stochastic opacity test — symmetric with the main radiance loop's
-    // presence pass-through (path_tracing.slang main loop). With probability
-    // (1-opacity) the shadow ray passes through this surface and keeps
-    // tracing, so a semi-transparent surface (opacity 0.5) blocks shadow
-    // rays only ~50% of the time → casts a soft partial shadow instead of
-    // the former hard binary cutoff at opacity<0.25. This replaces both the
-    // dead `opacity_threshold = random_float(...)` (which consumed a random
-    // number but never used it) and the `opacity < 0.25` binary test.
+    // Transmit the shadow ray with probability 1 - opacity.
     if (random_float(payload.seed) >= opacity) {
         // Surface is transparent to this shadow ray — continue tracing
         // toward the light. If there's no distance left, the light is
         // effectively unobstructed.
-        float3 rayOrigin = vertex.posW;
+        float3 rayOrigin = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
         float remainingDist = payload.rayTMax - RayTCurrent();
         if (remainingDist <= 0.001) {
             payload.isVisible = true;
@@ -1060,7 +1067,7 @@ void SphereShadowHit(
             ptConstants.materialOpacityCallableOffset,
         opacityFetchData);
 
-    float opacity = asfloat(opacityFetchData.material_params_index);
+    float opacity = opacityFetchData.shadowOpacity;
 
     // Stochastic opacity test — symmetric with ShadowHit above and the main
     // radiance loop. See ShadowHit for rationale.

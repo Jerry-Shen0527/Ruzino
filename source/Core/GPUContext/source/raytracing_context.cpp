@@ -1,6 +1,7 @@
 #include "GPUContext/raytracing_context.hpp"
 
 #include <iostream>
+#include <stdexcept>
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 RaytracingContext::RaytracingContext(ResourceAllocator& r, ProgramVars& vars)
@@ -144,6 +145,15 @@ void RaytracingContext::announce_miss(
 
 void RaytracingContext::finish_announcing_shader_names()
 {
+    auto desc = describe_pipeline();
+    if (!desc.shaders.empty()) {
+        resource_allocator_.destroy(raytracing_pipeline);
+        set_pipeline(resource_allocator_.create(desc));
+    }
+}
+
+nvrhi::rt::PipelineDesc RaytracingContext::describe_pipeline()
+{
     // prepare the shaders
     resource_allocator_.destroy(ray_generation_shader);
     for (auto& hitgroup : hit_group_shaders) {
@@ -171,7 +181,7 @@ void RaytracingContext::finish_announcing_shader_names()
     if (!local_program || !local_program->getBufferPointer()) {
         std::cerr << "[RaytracingContext] shader program has no valid buffer, "
                   << "skipping shader creation" << std::endl;
-        return;
+        return {};
     }
 
     nvrhi::ShaderDesc raygen_shader_desc;
@@ -338,9 +348,15 @@ void RaytracingContext::finish_announcing_shader_names()
             { miss_export_name, miss_shaders[i], nullptr });
     }
 
-    resource_allocator_.destroy(raytracing_pipeline);
-    raytracing_pipeline = resource_allocator_.create(pipeline_desc);
+    return pipeline_desc;
+}
 
+void RaytracingContext::set_pipeline(nvrhi::rt::PipelineHandle pipeline)
+{
+    if (!pipeline) {
+        throw std::runtime_error("Failed to create a ray tracing pipeline");
+    }
+    raytracing_pipeline = std::move(pipeline);
     sbt = raytracing_pipeline->createShaderTable();
     sbt->setRayGenerationShader("Raygen");
     for (size_t i = 0; i < hit_group_shaders.size(); ++i) {

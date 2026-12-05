@@ -26,15 +26,16 @@ if(SLANG_FOUND)
             "${OUT_BINARY_DIR}/rti/"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${_slang_includes} "${OUT_BINARY_DIR}/rti/slang"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${RUZINO_ROOT_DIR}/source/Runtime/renderer/resources/nvapi"
-            "${OUT_BINARY_DIR}/rti/nvapi"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${RUZINO_ROOT_DIR}/source/Core/RHI/include/RHI/internal/optix"
-            "${OUT_BINARY_DIR}/rti/optix"
     )
 
     if(WIN32)
+        add_custom_command(TARGET RHI POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${OUT_BINARY_DIR}/rti/nvapi"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${NVAPI_SHADER_HEADER_FILES} "${OUT_BINARY_DIR}/rti/nvapi"
+            VERBATIM
+        )
+        install(FILES ${NVAPI_SHADER_HEADER_FILES} DESTINATION bin/rti/nvapi)
         target_compile_definitions(RHI PUBLIC RUZINO_WITH_DX12=1)
         target_compile_definitions(RHI PUBLIC RUZINO_WITH_VULKAN=0)
         target_link_libraries(RHI PUBLIC d3d12 dxgi)
@@ -58,6 +59,14 @@ if(SLANG_FOUND)
     endif()
 
     if(RUZINO_WITH_CUDA)
+        set(OptiX_ROOT "${RUZINO_ROOT_DIR}/SDK/OptiX" CACHE PATH "OptiX SDK root directory")
+        set(RUZINO_OPTIX_INCLUDE_DIR "${OptiX_ROOT}/include")
+        if(NOT EXISTS "${RUZINO_OPTIX_INCLUDE_DIR}/optix.h")
+            message(FATAL_ERROR
+                "OptiX headers are missing. Run configure.py --library optix "
+                "or set OptiX_ROOT to your NVIDIA OptiX SDK.")
+        endif()
+        target_include_directories(RHI PUBLIC "${RUZINO_OPTIX_INCLUDE_DIR}")
         include(nvrtc.cmake)
     endif()
 

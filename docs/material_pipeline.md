@@ -50,8 +50,6 @@ generator 对每种材质生成一个 `fetch_shader_data`，运行时设
 - 生成的 shader 入口是 callable 风格 `fetch_shader_data(...)`；
 - 运行时后端是 **nvrhi**，不是 slang-rhi。
 
-`SlangResourceBindingContext`（register 风格）是死代码，生产中不实例化。
-
 ## 2026-08 重构记录
 
 ### P0：generator 直接生成 opacity 函数（删除字符串手术）

@@ -10,8 +10,11 @@ using uint = uint32_t;
 struct MaterialHeader {
     uint material_type_id;
     uint material_blob_id;
-    uint padding[2];
+    uint flags;
+    uint padding;
 };
+
+static const uint kMaterialFlagFullyOpaque = 1u;
 
 struct MaterialDataBlob {
     uint data[256];

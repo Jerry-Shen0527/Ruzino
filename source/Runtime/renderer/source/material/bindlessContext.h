@@ -2,6 +2,7 @@
 #include <pxr/imaging/hdMtlx/hdMtlx.h>
 
 #include <filesystem>
+#include <optional>
 
 #include "MaterialX/SlangShaderGenerator.h"
 #include "MaterialXGenShader/Shader.h"
@@ -17,6 +18,11 @@ struct ParameterMapping {
     unsigned int dataLocation;
     MaterialX::TypeDesc parameterType;
     size_t parameterSize;  // Size in bytes
+};
+
+struct OpacityBindings {
+    std::optional<unsigned int> opacity;
+    std::optional<unsigned int> threshold;
 };
 
 /// Shared pointer to a BindlessContext
@@ -42,6 +48,7 @@ class BindlessContext : public HwResourceBindingContext {
     {
         fetch_data = "\n VertexData vd; \n";
         data_location = 0;
+        opacity_bindings = {};
     }
 
     void emitDirectives(GenContext& context, ShaderStage& stage) override
@@ -66,9 +73,10 @@ class BindlessContext : public HwResourceBindingContext {
         const std::string& structInstanceName,
         const std::string& arraySuffix) override;
 
-    std::string get_data_code()
+    void emit_data_loads(GenContext& context, ShaderStage& stage) const
     {
-        return fetch_data;
+        context.getShaderGenerator().emitBlock(
+            fetch_data, FilePath(), context, stage);
     }
 
     MaterialDataBlob& get_material_data()
@@ -106,6 +114,8 @@ class BindlessContext : public HwResourceBindingContext {
     {
         parameter_mappings.clear();
     }
+
+    OpacityBindings opacity_bindings;
 
    private:
     std::string fetch_data = "";

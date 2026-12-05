@@ -19,8 +19,6 @@ class HD_RUZINO_API LightShaderNodeSlang : public SourceCodeNode {
 
     static ShaderNodeImplPtr create();
 
-    const string& getTarget() const override;
-
     void initialize(const InterfaceElement& element, GenContext& context)
         override;
 

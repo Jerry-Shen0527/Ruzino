@@ -5,14 +5,33 @@
 
 #include "ClosureCompoundNodeSlang.h"
 
+#include <MaterialXCore/Definition.h>
+#include <MaterialXCore/Node.h>
 #include <MaterialXGenShader/GenContext.h>
-#include <MaterialXGenShader/HwShaderGenerator.h>
+#include <MaterialXGenHw/HwShaderGenerator.h>
 #include <MaterialXGenShader/ShaderGenerator.h>
 
+#include <unordered_set>
+
+#include "material/bindlessContext.h"
+
 MATERIALX_NAMESPACE_BEGIN
+using Ruzino::MaterialKind;
+
 ShaderNodeImplPtr ClosureCompoundNodeSlang::create()
 {
     return std::make_shared<ClosureCompoundNodeSlang>();
+}
+
+void ClosureCompoundNodeSlang::initialize(
+    const InterfaceElement& element,
+    GenContext& context)
+{
+    CompoundNode::initialize(element, context);
+    if (const auto definition = static_cast<const NodeGraph&>(element).getNodeDef()) {
+        material_kind_ =
+            Ruzino::material_kind_from_category(definition->getNodeString());
+    }
 }
 
 void ClosureCompoundNodeSlang::addClassification(ShaderNode& node) const
@@ -31,19 +50,9 @@ void ClosureCompoundNodeSlang::emitFunctionDefinition(
         const ShaderGenerator& shadergen = context.getShaderGenerator();
         const Syntax& syntax = shadergen.getSyntax();
 
-        bool isStandardSurface =
-            _functionName.find("standard_surface") != string::npos;
-        bool isUsdPreviewSurface =
-            _functionName.find("UsdPreviewSurface") != string::npos;
-
-        if (isStandardSurface || isUsdPreviewSurface) {
-            // Emit the opacity fetch function directly from the MaterialX
-            // graph (texture sampling + opacity input expression). The bindless
-            // data loading placeholder ($BindlessDataLoading) is the only thing
-            // filled in later by materialX.cpp; the opacity computation itself
-            // is emitted here, replacing the old string-surgery approach.
-            emitOpacityFetchFunctionDefinition(
-                node, context, stage, isUsdPreviewSurface);
+        if (material_kind_ != MaterialKind::Fallback) {
+            // Built-in surface scattering is implemented in shared modules.
+            emitOpacityFetchFunctionDefinition(node, context, stage);
             return;
         }
 
@@ -105,12 +114,6 @@ void ClosureCompoundNodeSlang::emitFunctionDefinition(
         // Begin function body
         shadergen.emitFunctionBodyBegin(*_rootGraph, context, stage);
 
-        if (isStandardSurface) {
-            shadergen.emitLine("if (transmission > 0.0)", stage, false);
-            shadergen.emitLine("if (eta_flipped > 0.0)", stage, false);
-            shadergen.emitLine("specular_IOR = 1.0 / specular_IOR", stage);
-        }
-
         // Emit all texturing nodes. These are inputs to the
         // closure nodes and need to be emitted first.
         shadergen.emitFunctionCalls(
@@ -151,13 +154,14 @@ void ClosureCompoundNodeSlang::emitFunctionDefinition(
 void ClosureCompoundNodeSlang::emitOpacityFetchFunctionDefinition(
     const ShaderNode& node,
     GenContext& context,
-    ShaderStage& stage,
-    bool isUsdPreviewSurface) const
+    ShaderStage& stage) const
 {
     const ShaderGenerator& shadergen = context.getShaderGenerator();
-    const Syntax& syntax = shadergen.getSyntax();
 
     shadergen.emitLineBreak(stage);
+    if (material_kind_ == MaterialKind::UsdPreviewSurface) {
+        shadergen.emitLine("import Scene.UsdPreviewSurfaceOpacity", stage);
+    }
     shadergen.emitComment(
         "Opacity fetch function - computes opacity from material graph", stage);
 
@@ -166,119 +170,137 @@ void ClosureCompoundNodeSlang::emitOpacityFetchFunctionDefinition(
     shadergen.emitLine("    inout uint material_params_index,", stage, false);
     shadergen.emitLine("    inout uint shader_type_id,", stage, false);
     shadergen.emitLine("    inout float3 opacityColor,", stage, false);
+    shadergen.emitLine("    inout float shadowOpacity,", stage, false);
     shadergen.emitLine("    in MaterialDataBlob data,", stage, false);
     shadergen.emitLine("    in VertexInfo vertexInfo)", stage, false);
-    shadergen.emitLine("{", stage, false);
+    shadergen.emitScopeBegin(stage);
 
-    // Bindless data loading placeholder — replaced by materialX.cpp with the
-    // per-material bindless data code from BindlessContext (uniform values +
-    // texture id slots). This is the ONLY placeholder this function relies on;
-    // the opacity value itself is emitted directly below, no string surgery.
-    shadergen.emitLine("$BindlessDataLoading", stage, false);
+    if (const auto binding = context.getUserData<Ruzino::BindlessContext>(
+            HW::USER_DATA_BINDING_CONTEXT)) {
+        binding->emit_data_loads(context, stage);
+    }
 
-    // Find the "opacity" input by name. When it is driven by a texture, the
-    // upstream sampling calls exist only inside fetch_shader_data — walking
-    // the shader graph again here is unsafe (nodes are already released by
-    // the time this function body is emitted) — so sample the texture that
-    // $BindlessDataLoading bound as <nodename>_file directly. vertexInfo.texC
-    // is the same UV the texture's st input resolves to (UsdPrimvarReader
-    // "st"). This replaces the old hack that string-parsed the opacity
-    // expression out of fetch_shader_data (with a hardcoded magic parameter
-    // index of 38).
-    //
-    // standard_surface.opacity is color3 → take its luminance.
-    // UsdPreviewSurface.opacity is float   → use as-is.
-    bool opacityEmitted = false;
-    for (const auto& input : node.getInputs()) {
-        if (input->getName() == "opacity") {
-            TypeDesc type = input->getType();
-            const ShaderOutput* conn = input->getConnection();
-            const ShaderNode* upstream = conn ? conn->getNode() : nullptr;
-            const bool textureDriven =
-                upstream && upstream->hasClassification(
-                                ShaderNode::Classification::TEXTURE);
-            if (upstream && textureDriven) {
-                const std::string texVar = upstream->getName() + "_file";
-                if (type == Type::COLOR3) {
-                    shadergen.emitLine(
-                        "    float3 opacity_color3 = " + texVar +
-                            ".SampleLevel(samplers[1], vertexInfo.texC, "
-                            "0).rgb;",
-                        stage,
-                        false);
-                    shadergen.emitLine(
-                        "    float opacity_value = dot(opacity_color3, "
-                        "float3(0.212671, 0.715160, 0.072169));",
-                        stage,
-                        false);
-                    shadergen.emitLine(
-                        "    opacityColor = opacity_color3;", stage, false);
+    const auto* opacity = node.getInput("opacity");
+    const auto* mode = node.getInput("opacityMode");
+    const auto* threshold = node.getInput("opacityThreshold");
+
+    const auto* output = node.getParent()->getOutputSocket()->getConnection();
+    if (output && output->getNode() == &node) {
+        if (const auto binding = context.getUserData<Ruzino::BindlessContext>(
+                HW::USER_DATA_BINDING_CONTEXT)) {
+            // Only direct uniforms have a value that scene sync can prove
+            // independently of the hit location and the rest of the graph.
+            const auto& mappings = binding->get_parameter_mappings();
+            const auto uniform_location = [&](const ShaderInput* input,
+                                              TypeDesc type)
+                -> std::optional<unsigned int> {
+                if (!input || !input->getConnection() ||
+                    input->getConnection()->getNode() != node.getParent() ||
+                    input->getType() != type) {
+                    return std::nullopt;
                 }
-                else {
-                    shadergen.emitLine(
-                        "    float opacity_value = " + texVar +
-                            ".SampleLevel(samplers[1], vertexInfo.texC, "
-                            "0).a;",
-                        stage,
-                        false);
-                    shadergen.emitLine(
-                        "    opacityColor = float3(opacity_value, "
-                        "opacity_value, opacity_value);",
-                        stage,
-                        false);
+                const auto entry =
+                    mappings.find(shadergen.getUpstreamResult(input, context));
+                if (entry == mappings.end() || entry->second.parameterType != type) {
+                    return std::nullopt;
                 }
-                opacityEmitted = true;
-                break;
+                return entry->second.dataLocation;
+            };
+            const bool preview = material_kind_ == MaterialKind::UsdPreviewSurface;
+            binding->opacity_bindings.opacity =
+                uniform_location(opacity, preview ? Type::FLOAT : Type::COLOR3);
+            if (preview) {
+                binding->opacity_bindings.threshold =
+                    uniform_location(threshold, Type::FLOAT);
             }
-            if (type == Type::COLOR3) {
-                // Emit the color3 expression, then convert to luminance for
-                // the scalar survival probability. Keep the original color3
-                // as opacityColor so pass-through rays can be tinted.
-                shadergen.emitLineBegin(stage);
-                shadergen.emitString("    float3 opacity_color3 = ", stage);
-                shadergen.emitInput(input, context, stage);
-                shadergen.emitLineEnd(stage, true);
-                shadergen.emitLine(
-                    "    float opacity_value = dot(opacity_color3, "
-                    "float3(0.212671, 0.715160, 0.072169));",
-                    stage,
-                    false);
-                shadergen.emitLine(
-                    "    opacityColor = opacity_color3;", stage, false);
-            }
-            else {
-                // Float (or other scalar) — use directly. No tint (neutral).
-                shadergen.emitLineBegin(stage);
-                shadergen.emitString("    float opacity_value = ", stage);
-                shadergen.emitInput(input, context, stage);
-                shadergen.emitLineEnd(stage, true);
-                shadergen.emitLine(
-                    "    opacityColor = float3(opacity_value, opacity_value, "
-                    "opacity_value);",
-                    stage,
-                    false);
-            }
-            opacityEmitted = true;
-            break;
         }
     }
 
-    if (!opacityEmitted) {
-        // No opacity input on this material — fully opaque, neutral tint.
-        shadergen.emitLine("    float opacity_value = 1.0;", stage, false);
+    // Use the same topological ordering and node implementations as the
+    // full material fetch. Only evaluate the inputs needed for opacity.
+    std::unordered_set<const ShaderNode*> dependencies;
+    auto collect_dependencies = [&](auto&& collect, const ShaderInput* input)
+        -> void {
+        if (!input) {
+            return;
+        }
+        const auto* upstream = input->getConnectedSibling();
+        if (!upstream || !dependencies.insert(upstream).second) {
+            return;
+        }
+        for (const auto* upstream_input : upstream->getInputs()) {
+            collect(collect, upstream_input);
+        }
+    };
+    collect_dependencies(collect_dependencies, opacity);
+    collect_dependencies(collect_dependencies, mode);
+    collect_dependencies(collect_dependencies, threshold);
+    for (const auto* upstream : node.getParent()->getNodes()) {
+        if (dependencies.contains(upstream)) {
+            shadergen.emitFunctionCall(*upstream, context, stage);
+        }
+    }
+
+    if (opacity && opacity->getType() == Type::COLOR3) {
+        shadergen.emitLineBegin(stage);
+        shadergen.emitString("opacityColor = ", stage);
+        shadergen.emitInput(opacity, context, stage);
+        shadergen.emitLineEnd(stage);
         shadergen.emitLine(
-            "    opacityColor = float3(1.0, 1.0, 1.0);", stage, false);
+            "float opacity_value = dot(opacityColor, "
+            "float3(0.212671, 0.715160, 0.072169))", stage);
+    }
+    else {
+        shadergen.emitLineBegin(stage);
+        shadergen.emitString("float opacity_value = ", stage);
+        if (opacity) {
+            shadergen.emitInput(opacity, context, stage);
+        }
+        else {
+            shadergen.emitString("1.0", stage);
+        }
+        shadergen.emitLineEnd(stage);
+        shadergen.emitLine("opacityColor = float3(opacity_value)", stage);
+    }
+
+    if (material_kind_ == MaterialKind::UsdPreviewSurface) {
+        shadergen.emitLineBegin(stage);
+        shadergen.emitString(
+            "UsdPreviewSurfaceOpacity surface_opacity = "
+            "usd_preview_surface_opacity(opacity_value, ",
+            stage);
+        if (mode) {
+            shadergen.emitInput(mode, context, stage);
+        }
+        else {
+            shadergen.emitString("0", stage);
+        }
+        shadergen.emitString(", ", stage);
+        if (threshold) {
+            shadergen.emitInput(threshold, context, stage);
+        }
+        else {
+            shadergen.emitString("0.0", stage);
+        }
+        shadergen.emitString(")", stage);
+        shadergen.emitLineEnd(stage);
+        shadergen.emitLine("opacity_value = surface_opacity.coverage", stage);
+        shadergen.emitLine("opacityColor = float3(opacity_value)", stage);
+        shadergen.emitLine("shadowOpacity = surface_opacity.shadow_opacity", stage);
+    }
+    else {
+        shadergen.emitLine("shadowOpacity = opacity_value", stage);
     }
 
     shadergen.emitLineBreak(stage);
     shadergen.emitLine(
-        "    shader_type_id = " + std::to_string(isUsdPreviewSurface ? 1 : 0) +
-            ";",
+        "    shader_type_id = " +
+            std::to_string(static_cast<uint32_t>(material_kind_)) + ";",
         stage,
         false);
     shadergen.emitLine(
         "    material_params_index = asuint(opacity_value);", stage, false);
-    shadergen.emitLine("}", stage, false);
+    shadergen.emitScopeEnd(stage, false);
     shadergen.emitLineBreak(stage);
 }
 
@@ -304,18 +326,12 @@ void ClosureCompoundNodeSlang::emitFunctionCall(
         //// Declare the output variables
         emitOutputVariables(node, context, stage);
 
-        // Check if this is a standard surface material
-        bool isStandardSurface =
-            _functionName.find("standard_surface") != string::npos;
-        bool isUsdPreviewSurface =
-            _functionName.find("UsdPreviewSurface") != string::npos;
-
-        if (isStandardSurface) {
+        if (material_kind_ == MaterialKind::StandardSurface) {
             // Use packStandardSurfaceMaterialParams to create optimized
             // structure
 
-            // Parameter name mapping for standard_surface - must match input
-            // order
+            // Match the packing function's argument order. MaterialX populates
+            // each named shader input from the selected NodeDef and instance.
             static const std::vector<string> paramNames = {
                 "base",
                 "base_color",
@@ -361,8 +377,6 @@ void ClosureCompoundNodeSlang::emitFunctionCall(
                 "tangent"
             };
 
-            auto inputs = node.getInputs();
-
             // Begin function call to packStandardSurfaceMaterialParams
             shadergen.emitLineBegin(stage);
             shadergen.emitString(
@@ -371,27 +385,30 @@ void ClosureCompoundNodeSlang::emitFunctionCall(
                 stage);
             shadergen.emitLineEnd(stage, false);
 
-            // Emit all parameters to the packing function
-            size_t minInputs = std::min(inputs.size(), paramNames.size());
-            for (size_t i = 0; i < minInputs; ++i) {
+            for (size_t i = 0; i < paramNames.size(); ++i) {
+                const auto& name = paramNames[i];
                 shadergen.emitLineBegin(stage);
                 shadergen.emitString("    ", stage);
-                shadergen.emitInput(inputs[i], context, stage);
-                if (i < minInputs - 1 || inputs.size() < paramNames.size()) {
+                if (const auto* input = node.getInput(name)) {
+                    shadergen.emitInput(input, context, stage);
+                }
+                else if (name == "thin_walled") {
+                    shadergen.emitString("false", stage);
+                }
+                else if (name == "normal") {
+                    shadergen.emitString("vd.normalW", stage);
+                }
+                else if (name == "tangent") {
+                    shadergen.emitString("vd.tangentW", stage);
+                }
+                else {
+                    throw ExceptionShaderGenError(
+                        "Missing standard_surface input '" + name + "'");
+                }
+                if (i + 1 < paramNames.size()) {
                     shadergen.emitString(",", stage);
                 }
                 shadergen.emitLineEnd(stage, false);
-            }
-
-            // Fill defaults for missing parameters
-            if (inputs.size() < 40) {
-                shadergen.emitLine("    0,  // thin_walled", stage, false);
-            }
-            if (inputs.size() < 41) {
-                shadergen.emitLine("    vd.normalW,  // normal", stage, false);
-            }
-            if (inputs.size() < 42) {
-                shadergen.emitLine("    vd.tangentW  // tangent", stage, false);
             }
 
             // Close function call
@@ -404,13 +421,12 @@ void ClosureCompoundNodeSlang::emitFunctionCall(
                 stage);
             shadergen.emitLine("shader_type_id = 0;", stage);
         }
-        else if (isUsdPreviewSurface) {
+        else if (material_kind_ == MaterialKind::UsdPreviewSurface) {
             // Fill PreviewSurfaceMaterialParams
             shadergen.emitLine(
                 "PreviewSurfaceMaterialParams params = {};", stage);
 
-            // Parameter name mapping for preview_surface
-            // Order MUST match the USD Preview Surface node inputs order
+            // Match fields of the packed Preview Surface parameters by name.
             static const std::vector<string> paramNames = {
                 "diffuseColor",         // 0
                 "emissiveColor",        // 1
@@ -429,23 +445,15 @@ void ClosureCompoundNodeSlang::emitFunctionCall(
                 "occlusion"             // 14
             };
 
-            auto inputs = node.getInputs();
-
-            // Map inputs by NAME, not by position — getInputs() only
-            // returns authored inputs whose order depends on USD dict
-            // ordering, which may not match paramNames.
-            for (auto& input : inputs) {
-                const string& inputName = input->getName();
-                for (size_t j = 0; j < paramNames.size(); ++j) {
-                    if (paramNames[j] == inputName) {
-                        shadergen.emitLineBegin(stage);
-                        shadergen.emitString(
-                            "params." + inputName + " = ", stage);
-                        shadergen.emitInput(input, context, stage);
-                        shadergen.emitLineEnd(stage);
-                        break;
-                    }
+            for (const auto& name : paramNames) {
+                const auto* input = node.getInput(name);
+                if (!input) {
+                    continue;
                 }
+                shadergen.emitLineBegin(stage);
+                shadergen.emitString("params." + name + " = ", stage);
+                shadergen.emitInput(input, context, stage);
+                shadergen.emitLineEnd(stage);
             }
 
             // Write params to buffer using reinterpret cast

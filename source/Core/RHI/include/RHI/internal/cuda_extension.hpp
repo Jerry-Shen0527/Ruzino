@@ -5,6 +5,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <nvrhi/nvrhi.h>
+#include <optix.h>
 #include <thrust/host_vector.h>
 
 #include <cstdint>
@@ -18,7 +19,6 @@
 #include "cuda_extension_utils.h"
 #include "optix/ShaderNameAbbre.h"
 #include "optix/WorkQueue.cuh"
-#include "optix/optix.h"
 RUZINO_NAMESPACE_OPEN_SCOPE
 
 namespace cuda {

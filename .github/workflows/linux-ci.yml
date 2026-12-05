@@ -31,7 +31,10 @@ jobs:
         id: check
         shell: bash
         run: |
-          configureHash=$(sha256sum configure.py | awk '{print $1}')
+          configureHash=$(git ls-tree HEAD -- configure.py cmake/dependencies external/stb_image \
+            external/imgui external/user_imgui/imgui_user_config.h \
+            source/Editor/GUI/include/GUI/ImGuiFileDialogConfig.h \
+            source/Editor/GUI/include/GUI/ImGuizmo.h source/Editor/GUI/include/GUI/api.h | sha256sum | awk '{print $1}')
           echo "configure-hash=$configureHash" >> $GITHUB_OUTPUT
           
           hashFile="SDK/.configure_hash_linux"

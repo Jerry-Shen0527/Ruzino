@@ -72,7 +72,6 @@ class HD_RUZINO_API Hd_RUZINO_MaterialX : public Hd_RUZINO_Material {
         SdfPath& surfTerminalPath,
         HdMaterialNode2 const*& surfTerminal);
 
-    std::string get_data_code;
     // Mapping from texture variable name to data location for texture IDs
     std::unordered_map<std::string, unsigned int> texture_id_locations;
     // Flag to track if material data needs to be uploaded to GPU
@@ -87,7 +86,10 @@ class HD_RUZINO_API Hd_RUZINO_MaterialX : public Hd_RUZINO_Material {
     std::unordered_map<std::string, ParameterMapping> cached_parameter_mappings;
 
    private:
-    void MtlxGenerateShader(
+    bool is_fully_opaque() const;
+    OpacityBindings opacity_bindings_;
+
+    bool MtlxGenerateShader(
         MaterialX::ElementPtr mtlx_element,
         HdMaterialNetwork2Interface netInterface,
         HdMtlxTexturePrimvarData& hdMtlxData);
@@ -108,13 +110,14 @@ class HD_RUZINO_API Hd_RUZINO_MaterialX : public Hd_RUZINO_Material {
 
     // Helper method to compute network structure hash
     size_t compute_network_hash(
-        const HdMaterialNetwork2Interface& netInterface);
+        const HdMaterialNetwork2Interface& netInterface,
+        const TfToken& surfaceNode) const;
 
     // Helper method to update parameters incrementally without shader
     // regeneration
     void update_parameters_incremental(
         const HdMaterialNetwork2Interface& netInterface,
-        HdMtlxTexturePrimvarData& hdMtlxData);
+        const TfToken& surfaceNode);
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

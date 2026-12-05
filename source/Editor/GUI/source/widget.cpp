@@ -25,6 +25,11 @@ std::atomic<unsigned>& NextWidgetSerial()
 IWidget::IWidget()
 {
     instance_serial_ = NextWidgetSerial()++;
+    // window is assigned by register_widget; initialize it so a widget that
+    // somehow misses that path reads nullptr instead of a garbage pointer
+    // (widgets reopened from the Window menu used to hit this).
+    window = nullptr;
+    draw_list = nullptr;
 }
 
 bool IWidget::Begin()

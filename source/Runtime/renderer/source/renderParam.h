@@ -31,6 +31,7 @@
 #include "DescriptorTableManager.h"
 #include "RHI/rhi.hpp"
 #include "api.h"
+#include "pxr/base/work/dispatcher.h"
 #include "pxr/imaging/hd/renderDelegate.h"
 #include "pxr/imaging/hd/renderThread.h"
 #include "pxr/pxr.h"
@@ -54,8 +55,7 @@ using namespace pxr;
 /// \class Hd_RUZINO_RenderParam
 ///
 /// The render delegate can create an object of type HdRenderParam, to pass
-/// to each prim during Sync(). Hd_RUZINO uses this class to pass top-level
-/// embree state around.
+/// to each prim during Sync(). Hd_RUZINO uses this class to share render state.
 ///
 class Hd_RUZINO_RenderParam final : public HdRenderParam {
    public:
@@ -120,8 +120,8 @@ class Hd_RUZINO_RenderParam final : public HdRenderParam {
     // pending_force_reset_accumulation above is the host escape hatch.
     std::map<std::string, uint64_t> last_grid_field_versions;
 
-    std::vector<std::thread> texture_loading_threads;
-    std::vector<std::thread> material_loading_threads;
+    pxr::WorkDispatcher texture_loads;
+    std::atomic<bool> mesh_uploads_pending{ false };
 
    private:
     /// A handle to the global render thread.

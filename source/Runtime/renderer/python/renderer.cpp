@@ -51,22 +51,31 @@
 namespace nb = nanobind;
 using namespace Ruzino;
 
-// Create an OpenGL 4.5+ context current on this thread.
-//
-// HgiGL reads glGetString(GL_VERSION) when it is constructed (which happens
-// lazily inside UsdImagingGLEngine::SetRendererPlugin via
-// _InitializeHgiIfNecessary), so a hardware GL context MUST be current on this
-// thread *before* any Hgi/Storm object is built, or Hydra rejects it with
-// "HgiGL minimum OpenGL requirements not met". RHI::ensure_gl_driver_loaded is
-// the single canonical implementation of that (dedicated window -> legacy ctx
-// -> wglCreateContextAttribsARB 4.5..4.0 / EGL on Linux); this thin wrapper
-// keeps the per-call-site name so callers read naturally.
-static void CreateGLContext()
-{
-    if (!RHI::ensure_gl_driver_loaded()) {
-        spdlog::error("CreateGLContext: failed to create OpenGL 4.5 context");
+namespace {
+
+class RendererRhi {
+   public:
+    RendererRhi()
+    {
+        // HgiGL needs a current OpenGL 4.5+ context before it is constructed.
+        // The GL context itself has process scope.
+        if (!RHI::ensure_gl_driver_loaded()) {
+            spdlog::error("Failed to create OpenGL 4.5 context");
+        }
+        GarchGLApiLoad();
+        if (RHI::init(false, true) != 0) {
+            RHI::shutdown();
+            throw std::runtime_error("Failed to initialize the renderer RHI");
+        }
     }
-}
+
+    ~RendererRhi() { RHI::shutdown(); }
+
+    RendererRhi(const RendererRhi&) = delete;
+    RendererRhi& operator=(const RendererRhi&) = delete;
+};
+
+}  // namespace
 
 // Wrapper class for USD Imaging rendering with node system access
 class HydraRenderer {
@@ -75,11 +84,6 @@ class HydraRenderer {
         : width_(width),
           height_(height)
     {
-        // Initialize OpenGL context (critical for MaterialX shader generation)
-        CreateGLContext();
-        GarchGLApiLoad();
-        RHI::init(false, true);
-
         // Load USD stage
         stage_ = pxr::UsdStage::Open(usd_file);
         if (!stage_) {
@@ -99,6 +103,8 @@ class HydraRenderer {
 
         engine_ = std::make_unique<pxr::UsdImagingGLEngine>(params);
         engine_->SetRendererPlugin(pxr::TfToken("Hd_RUZINO_RendererPlugin"));
+        engine_->SetRendererSetting(
+            pxr::TfToken("RuzinoSynchronousRender"), pxr::VtValue(true));
         engine_->SetEnablePresentation(false);
         engine_->SetRenderBufferSize(pxr::GfVec2i(width, height));
         engine_->SetRenderViewport(pxr::GfVec4d(0, 0, width, height));
@@ -326,18 +332,13 @@ class HydraRenderer {
         params.colorCorrectionMode = pxr::HdxColorCorrectionTokens->disabled;
         params.clearColor = pxr::GfVec4f(0.2f, 0.2f, 0.2f, 1.0f);
 
-        spdlog::info("[hangprobe] py render() begin");
         pxr::UsdPrim root = stage_->GetPseudoRoot();
         engine_->Render(root, params);
-        spdlog::info("[hangprobe] py engine Render returned");
 
-        // Wait for GPU work to complete, matching headless_render.cpp flow
+        // The render pass has finished submitting this sample. The same
+        // thread can now wait for the GPU and collect its command lists.
         RHI::get_device()->waitForIdle();
-        spdlog::info("[hangprobe] py waitForIdle done");
         RHI::get_device()->runGarbageCollection();
-        spdlog::info("[hangprobe] py GC done");
-        engine_->StopRenderer();
-        spdlog::info("[hangprobe] py StopRenderer done");
     }
 
     // Stop the render thread and wait for completion
@@ -350,12 +351,7 @@ class HydraRenderer {
     // name: optional texture name (uses default if empty)
     std::vector<float> get_output_texture(const std::string& name = "")
     {
-        // NOTE: do NOT call engine_->StopRenderer() here. render() already
-        // calls StopRenderer at its end, and calling it again clears the
-        // render delegate's presented_textures map (StopRenderer finalizes the
-        // frame), so GetRendererSetting("VulkanColorAov") would return an empty
-        // VtValue and the texture pointer below would be null — crashing on
-        // texture->getDesc(). Callers must render() before reading output.
+        // render() publishes the AOV and waits for the GPU before readback.
         pxr::TfToken token_key;
 
         if (name.empty()) {
@@ -507,17 +503,10 @@ class HydraRenderer {
         return height_;
     }
 
-    ~HydraRenderer()
-    {
-        engine_.reset();
-        hgi_.reset();
-        // Note: the GL context/window created by RHI::ensure_gl_driver_loaded
-        // intentionally outlive this object (their lifetime is process-scoped
-        // via statics in RHI), matching the process-scoped caching of HgiGL
-        // capabilities. Do not tear them down here.
-    }
-
    private:
+    // Release the event query, engine, and Hgi before dropping the device
+    // reference, including when construction fails partway through.
+    RendererRhi rhi_;
     pxr::UsdStageRefPtr stage_;
     pxr::UsdGeomCamera camera_;
     std::unique_ptr<pxr::Hgi> hgi_;

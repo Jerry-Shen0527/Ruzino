@@ -8,6 +8,7 @@
 
 #include <RHI/rhi.hpp>
 #include <any>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
@@ -342,16 +343,16 @@ void DockingImguiRenderer::register_widget(std::unique_ptr<IWidget> widget)
         return;
     }
 
-    // If the widget with the "UniqueName" exists, replace it
-    std::string unique_name = widget->GetWindowUniqueName();
-    for (auto& w : widgets_) {
-        if (w && w->GetWindowUniqueName() == unique_name) {
-            w = std::move(widget);
-            return;
-        }
-    }
+    // Set the owner here so EVERY registration path reaches the widget —
+    // Window::register_widget does it too, but widgets opened from the
+    // Window menu enter through this function directly.
+    widget->SetWindow(window_);
 
-    // Add to pending queue to avoid modifying widgets_ during iteration
+    // Queue everything. Replacing a same-name slot in place would run the
+    // old widget's destructor re-entrantly inside another widget's BuildUI
+    // (the material_editor_requested event registers from mid-draw); the
+    // swap is applied at frame start instead, where pending widgets are
+    // promoted.
     pending_widgets_.push_back(std::move(widget));
 }
 
@@ -430,10 +431,26 @@ void DockingImguiRenderer::drawMenuBar()
 
 void DockingImguiRenderer::buildUI()
 {
-    // Process pending widgets before frame callbacks
+    // Process pending widgets before frame callbacks. A pending widget
+    // whose unique name matches a live one REPLACES it (the deferred
+    // same-name contract of register_widget — e.g. the stage_reloaded
+    // recreation and material editor reopening); otherwise it is appended.
     if (!pending_widgets_.empty()) {
         for (auto& widget : pending_widgets_) {
-            if (widget) {
+            if (!widget) {
+                continue;
+            }
+            const std::string unique_name = widget->GetWindowUniqueName();
+            auto existing = std::find_if(
+                widgets_.begin(),
+                widgets_.end(),
+                [&unique_name](const std::unique_ptr<IWidget>& w) {
+                    return w && w->GetWindowUniqueName() == unique_name;
+                });
+            if (existing != widgets_.end()) {
+                *existing = std::move(widget);
+            }
+            else {
                 widgets_.push_back(std::move(widget));
             }
         }

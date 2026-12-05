@@ -68,7 +68,12 @@ struct HD_RUZINO_API GPUSceneAssember {
 
     static void destroy_instance()
     {
-        get_instance().sa_resource_allocator.terminate();
+        auto& assembler = get_instance();
+        assembler.sphere_aabb_program = nullptr;
+        assembler.segment_aabb_program = nullptr;
+        assembler.sphere_aabb_params = nullptr;
+        assembler.segment_aabb_params = nullptr;
+        assembler.sa_resource_allocator.terminate();
     }
 
     ResourceAllocator sa_resource_allocator;

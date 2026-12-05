@@ -6,8 +6,6 @@ import pbrlib.genslang.mx_roughness_anisotropy;
 
 import pbrlib.genslang.mx_sheen_bsdf;
 
-import stdlib.genslang.mx_luminance_color3;
-
 import stdlib.genslang.mx_rotate_vector3;
 
 import pbrlib.genslang.mx_artistic_ior;
@@ -17,6 +15,7 @@ import pbrlib.genslang.mx_uniform_edf;
 import pbrlib.genslang.mx_multiply_edf_color3;
 
 import pbrlib.genslang.mx_dielectric_bsdf;
+import pbrlib.genslang.lib.mx_transmission_refract;
 
 import pbrlib.genslang.mx_conductor_bsdf;
 
@@ -28,12 +27,6 @@ import pbrlib.genslang.mx_oren_nayar_diffuse_bsdf;
 
 import utils.Math.ShadingFrame;
 
-void NG_convert_float_color3(VertexData vd, float in, out float3 out1)
-{
-    float3 combine_out = float3(in, in, in);
-    out1 = combine_out;
-}
-
 import pbrlib.genslang.mx_mix_bsdf;
 
 import pbrlib.genslang.mx_generalized_schlick_edf;
@@ -44,10 +37,30 @@ import pbrlib.genslang.mx_layer_bsdf;
 
 import pbrlib.genslang.mx_multiply_bsdf_color3;
 
-bool is_close(float3 a, float3 b)
+struct StandardSurfaceRoughness {
+    float2 reflection;
+    float2 transmission;
+};
+
+StandardSurfaceRoughness standard_surface_roughness(
+    float specular_roughness,
+    float specular_anisotropy,
+    float transmission_extra_roughness,
+    float coat,
+    float coat_roughness,
+    float coat_affect_roughness)
 {
-    const float EPSILON = 1e-5;
-    return all(abs(a - b) < float3(EPSILON, EPSILON, EPSILON));
+    float coat_mix = coat_affect_roughness * coat * coat_roughness;
+    float transmission = saturate(
+        specular_roughness + transmission_extra_roughness);
+    StandardSurfaceRoughness roughness;
+    mx_roughness_anisotropy(
+        lerp(specular_roughness, 1.0, coat_mix), specular_anisotropy,
+        roughness.reflection);
+    mx_roughness_anisotropy(
+        lerp(transmission, 1.0, coat_mix), specular_anisotropy,
+        roughness.transmission);
+    return roughness;
 }
 
 void NG_standard_surface_surfaceshader_100(
@@ -99,31 +112,6 @@ void NG_standard_surface_surfaceshader_100(
     float3 tangent,
     out surfaceshader out1)
 {
-    // The straight-through direction L = -V is a real transmission sample for
-    // thin_walled shells. Let it fall through to the full BSDF eval (which
-    // applies transmission_color tint) instead of short-circuiting to white.
-    if (!thin_walled && is_close(normalize(L), normalize(-V))) {
-        // For near-perfect mirror reflection, use Fresnel-weighted response
-        // instead of plain white (which is wrong for colored conductors).
-        if (metalness > 1e-5) {
-            float3 metal_reflectivity_out = base_color * base;
-            float3 metal_edgecolor_out = specular_color * specular;
-            float3 artistic_ior_ior_fast = float3(0.0);
-            float3 artistic_ior_extinction_fast = float3(0.0);
-            mx_artistic_ior(
-                metal_reflectivity_out,
-                metal_edgecolor_out,
-                artistic_ior_ior_fast,
-                artistic_ior_extinction_fast);
-            float3 F = mx_fresnel_conductor(
-                1.0, artistic_ior_ior_fast, artistic_ior_extinction_fast);
-            out1 = surfaceshader(F, float3(0.0));
-        }
-        else {
-            out1 = surfaceshader(float3(1.0f), float3(1.0));
-        }
-        return;
-    }
     // NOTE: the hard cutout (opacity.r<0.25 → fully transparent) was removed
     // because it overlapped with the path-tracing main loop's stochastic
     // pass-through. Rays reaching this BSDF eval have already been judged to
@@ -142,12 +130,9 @@ void NG_standard_surface_surfaceshader_100(
         coat_rotation * coat_tangent_rotate_degree_in2_tmp;
     float3 metal_reflectivity_out = base_color * base;
     float3 metal_edgecolor_out = specular_color * specular;
-    float coat_affect_roughness_multiply1_out = coat_affect_roughness * coat;
     const float tangent_rotate_degree_in2_tmp = 360.000000;
     float tangent_rotate_degree_out =
         specular_rotation * tangent_rotate_degree_in2_tmp;
-    float transmission_roughness_add_out =
-        specular_roughness + transmission_extra_roughness;
     const float subsurface_color_nonnegative_in2_tmp = 0.000000;
     float3 subsurface_color_nonnegative_out =
         max(subsurface_color, subsurface_color_nonnegative_in2_tmp);
@@ -163,14 +148,7 @@ void NG_standard_surface_surfaceshader_100(
     const float3 coat_attenuation_bg_tmp = float3(1.000000, 1.000000, 1.000000);
     float3 coat_attenuation_out =
         lerp(coat_attenuation_bg_tmp, coat_color, coat);
-    const float one_minus_coat_ior_in1_tmp = 1.000000;
-    float one_minus_coat_ior_out = one_minus_coat_ior_in1_tmp - coat_IOR;
-    const float one_plus_coat_ior_in1_tmp = 1.000000;
-    float one_plus_coat_ior_out = one_plus_coat_ior_in1_tmp + coat_IOR;
     float3 emission_weight_out = emission_color * emission;
-    float3 opacity_luminance_out = float3(0.0);
-    mx_luminance_color3(
-        opacity, float3(0.272229, 0.674082, 0.053689), opacity_luminance_out);
     float3 coat_tangent_rotate_out = float3(0.0);
     mx_rotate_vector3(
         tangent,
@@ -184,66 +162,32 @@ void NG_standard_surface_surfaceshader_100(
         metal_edgecolor_out,
         artistic_ior_ior,
         artistic_ior_extinction);
-    float coat_affect_roughness_multiply2_out =
-        coat_affect_roughness_multiply1_out * coat_roughness;
     float3 tangent_rotate_out = float3(0.0);
     mx_rotate_vector3(
         tangent, tangent_rotate_degree_out, normal, tangent_rotate_out);
-    const float transmission_roughness_clamped_low_tmp = 0.000000;
-    const float transmission_roughness_clamped_high_tmp = 1.000000;
-    float transmission_roughness_clamped_out = clamp(
-        transmission_roughness_add_out,
-        transmission_roughness_clamped_low_tmp,
-        transmission_roughness_clamped_high_tmp);
     float coat_gamma_multiply_out = coat_clamped_out * coat_affect_color;
-    float coat_ior_to_F0_sqrt_out =
-        one_minus_coat_ior_out / one_plus_coat_ior_out;
-    const int opacity_luminance_float_index_tmp = 0;
-    float opacity_luminance_float_out =
-        opacity_luminance_out[opacity_luminance_float_index_tmp];
     float3 coat_tangent_rotate_normalize_out =
         normalize(coat_tangent_rotate_out);
-    const float coat_affected_roughness_fg_tmp = 1.000000;
-    float coat_affected_roughness_out = lerp(
-        specular_roughness,
-        coat_affected_roughness_fg_tmp,
-        coat_affect_roughness_multiply2_out);
     float3 tangent_rotate_normalize_out = normalize(tangent_rotate_out);
-    const float coat_affected_transmission_roughness_fg_tmp = 1.000000;
-    float coat_affected_transmission_roughness_out = lerp(
-        transmission_roughness_clamped_out,
-        coat_affected_transmission_roughness_fg_tmp,
-        coat_affect_roughness_multiply2_out);
     const float coat_gamma_in2_tmp = 1.000000;
     float coat_gamma_out = coat_gamma_multiply_out + coat_gamma_in2_tmp;
-    float coat_ior_to_F0_out =
-        coat_ior_to_F0_sqrt_out * coat_ior_to_F0_sqrt_out;
     const float coat_tangent_value2_tmp = 0.000000;
     float3 coat_tangent_out = (coat_anisotropy > coat_tangent_value2_tmp)
                                   ? coat_tangent_rotate_normalize_out
                                   : tangent;
-    float2 main_roughness_out = float2(0.0);
-    mx_roughness_anisotropy(
-        coat_affected_roughness_out, specular_anisotropy, main_roughness_out);
+    StandardSurfaceRoughness roughness = standard_surface_roughness(
+        specular_roughness, specular_anisotropy, transmission_extra_roughness,
+        coat, coat_roughness, coat_affect_roughness);
+    float2 main_roughness_out = roughness.reflection;
     const float main_tangent_value2_tmp = 0.000000;
     float3 main_tangent_out = (specular_anisotropy > main_tangent_value2_tmp)
                                   ? tangent_rotate_normalize_out
                                   : tangent;
-    float2 transmission_roughness_out = float2(0.0);
-    mx_roughness_anisotropy(
-        coat_affected_transmission_roughness_out,
-        specular_anisotropy,
-        transmission_roughness_out);
+    float2 transmission_roughness_out = roughness.transmission;
     float3 coat_affected_subsurface_color_out =
         pow(subsurface_color_nonnegative_out, float3(coat_gamma_out));
     float3 coat_affected_diffuse_color_out =
         pow(base_color_nonnegative_out, float3(coat_gamma_out));
-    const float one_minus_coat_ior_to_F0_in1_tmp = 1.000000;
-    float one_minus_coat_ior_to_F0_out =
-        one_minus_coat_ior_to_F0_in1_tmp - coat_ior_to_F0_out;
-    float3 emission_color0_out = float3(0.0);
-    NG_convert_float_color3(
-        vd, one_minus_coat_ior_to_F0_out, emission_color0_out);
     surfaceshader shader_constructor_out =
         surfaceshader(float3(0.0), float3(0.0));
     {
@@ -251,12 +195,17 @@ void NG_standard_surface_surfaceshader_100(
         float3 P = vd.positionWorld;
         float occlusion = 1.0;
 
-        // Shadow occlusion
-
-        // Calculate the BSDF response for this light source
-        {
+        // Specialize the same layer graph for reflection and transmission.
+        [ForceUnroll]
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && !(transmission > 1e-5)) {
+                continue;
+            }
+            int closureType = pass == 0
+                ? CLOSURE_TYPE_REFLECTION
+                : CLOSURE_TYPE_TRANSMISSION;
             ClosureData closureData =
-                ClosureData(CLOSURE_TYPE_REFLECTION, L, V, N, P, occlusion);
+                ClosureData(closureType, L, V, N, P, occlusion);
 
             // Skip coat layer if weight is negligible
             BSDF coat_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
@@ -413,169 +362,8 @@ void NG_standard_surface_surfaceshader_100(
                 thin_film_layer_attenuated_out,
                 coat_layer_out);
 
-            // Accumulate the light's contribution
             shader_constructor_out.color += coat_layer_out.response;
         }
-
-        // Calculate the BSDF transmission for viewing direction
-        // Skip transmission calculation if transmission weight is negligible
-        if (transmission > 1e-5) {
-            ClosureData closureData =
-                ClosureData(CLOSURE_TYPE_TRANSMISSION, L, V, N, P, occlusion);
-            BSDF coat_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            if (coat > 1e-5) {
-                mx_dielectric_bsdf(
-                    closureData,
-                    coat,
-                    float3(1.000000, 1.000000, 1.000000),
-                    coat_IOR,
-                    coat_roughness_vector_out,
-                    0.000000,
-                    1.500000,
-                    coat_normal,
-                    coat_tangent_out,
-                    0,
-                    0,
-                    coat_bsdf_out);
-            }
-            BSDF metal_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            if (metalness > 1e-5) {
-                mx_conductor_bsdf(
-                    closureData,
-                    1.000000,
-                    artistic_ior_ior,
-                    artistic_ior_extinction,
-                    main_roughness_out,
-                    thin_film_thickness,
-                    thin_film_IOR,
-                    normal,
-                    main_tangent_out,
-                    0,
-                    metal_bsdf_out);
-            }
-            BSDF specular_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            if (specular > 1e-5 && metalness < 0.99999) {
-                mx_dielectric_bsdf(
-                    closureData,
-                    specular,
-                    specular_color,
-                    specular_IOR,
-                    main_roughness_out,
-                    thin_film_thickness,
-                    thin_film_IOR,
-                    normal,
-                    main_tangent_out,
-                    0,
-                    0,
-                    specular_bsdf_out);
-            }
-            BSDF transmission_bsdf_out =
-                BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_dielectric_bsdf(
-                closureData,
-                1.000000,
-                transmission_color,
-                specular_IOR,
-                transmission_roughness_out,
-                0.000000,
-                1.500000,
-                normal,
-                main_tangent_out,
-                0,
-                1,
-                transmission_bsdf_out);
-            BSDF sheen_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_sheen_bsdf(
-                closureData,
-                sheen,
-                sheen_color,
-                sheen_roughness,
-                normal,
-                0,
-                sheen_bsdf_out);
-            BSDF translucent_bsdf_out =
-                BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_translucent_bsdf(
-                closureData,
-                1.000000,
-                coat_affected_subsurface_color_out,
-                normal,
-                translucent_bsdf_out);
-            BSDF subsurface_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_subsurface_bsdf(
-                closureData,
-                1.000000,
-                coat_affected_subsurface_color_out,
-                subsurface_radius_scaled_out,
-                subsurface_anisotropy,
-                normal,
-                subsurface_bsdf_out);
-            BSDF selected_subsurface_bsdf_out =
-                BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_mix_bsdf(
-                closureData,
-                translucent_bsdf_out,
-                subsurface_bsdf_out,
-                subsurface_selector_out,
-                selected_subsurface_bsdf_out);
-            BSDF diffuse_bsdf_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_oren_nayar_diffuse_bsdf(
-                closureData,
-                base,
-                coat_affected_diffuse_color_out,
-                diffuse_roughness,
-                normal,
-                false,
-                diffuse_bsdf_out);
-            BSDF subsurface_mix_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_mix_bsdf(
-                closureData,
-                selected_subsurface_bsdf_out,
-                diffuse_bsdf_out,
-                subsurface,
-                subsurface_mix_out);
-            BSDF sheen_layer_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_layer_bsdf(
-                closureData,
-                sheen_bsdf_out,
-                subsurface_mix_out,
-                sheen_layer_out);
-            BSDF transmission_mix_out =
-                BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_mix_bsdf(
-                closureData,
-                transmission_bsdf_out,
-                sheen_layer_out,
-                transmission,
-                transmission_mix_out);
-            BSDF specular_layer_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_layer_bsdf(
-                closureData,
-                specular_bsdf_out,
-                transmission_mix_out,
-                specular_layer_out);
-            BSDF metalness_mix_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_mix_bsdf(
-                closureData,
-                metal_bsdf_out,
-                specular_layer_out,
-                metalness,
-                metalness_mix_out);
-            BSDF thin_film_layer_attenuated_out =
-                BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_multiply_bsdf_color3(
-                closureData,
-                metalness_mix_out,
-                coat_attenuation_out,
-                thin_film_layer_attenuated_out);
-            BSDF coat_layer_out = BSDF(float3(0.0), float3(1.0), 0.0, 0.0);
-            mx_layer_bsdf(
-                closureData,
-                coat_bsdf_out,
-                thin_film_layer_attenuated_out,
-                coat_layer_out);
-            shader_constructor_out.color += coat_layer_out.response;
-        }  // End transmission calculation
 
         // The former `color *= surfaceOpacity` multiply is removed: it
         // double-attenuated energy the path-tracing main loop already handles
@@ -631,6 +419,8 @@ struct LayeredBsdfContext {
     float NdotV;
     float coat_NdotV;
     float2 alpha;
+    float2 transmission_alpha;
+    bool delta_transmission;
     float2 coat_alpha;
     float eta;
     float coat_sample_weight;
@@ -642,6 +432,11 @@ struct LayeredBsdfContext {
     float transmission_weight;
     float total_nonmetal_weight;
 };
+
+float transmission_discriminant(float VdotH, float eta)
+{
+    return 1.0 - (1.0 - VdotH * VdotH) / (eta * eta);
+}
 
 // Evaluate the layered BSDF sampling pdf for a query direction L_local (in the
 // base-layer local frame). This is the "Calculate MIS PDF" block factored out
@@ -695,20 +490,30 @@ float _layered_pdf(LayeredBsdfContext ctx, float3 L_local)
                 ctx.alpha.y);
             float vndf_pdf = D * G1 * VdotH / ctx.NdotV;
             reflection_pdf = vndf_pdf / (4.0 * VdotH);
+            // The transmission proposal also reflects this microfacet under
+            // total internal reflection. Its roughness may differ from specular.
+            if (!ctx.delta_transmission &&
+                transmission_discriminant(VdotH, ctx.eta) < 0.0) {
+                float2 alpha = ctx.transmission_alpha;
+                float transmission_D = mx_ggx_NDF(H, alpha);
+                float transmission_G1 = mx_ggx_smith_G1_aniso(
+                    ctx.NdotV, ctx.V_local.x, ctx.V_local.y, alpha.x, alpha.y);
+                transmission_pdf = transmission_D * transmission_G1 /
+                    (4.0 * ctx.NdotV);
+            }
         }
-        else if (L_local.z < -M_FLOAT_EPS) {
-            float3 H = normalize(ctx.V_local + L_local * ctx.eta);
-            if (H.z < 0.0) H = -H;
-            float VdotH = max(dot(ctx.V_local, H), M_FLOAT_EPS);
-            float LdotH = max(abs(dot(L_local, H)), M_FLOAT_EPS);
-            float D = mx_ggx_NDF(H, ctx.alpha);
-            float G1 = mx_ggx_smith_G1_aniso(
-                ctx.NdotV, ctx.V_local.x, ctx.V_local.y, ctx.alpha.x,
-                ctx.alpha.y);
-            float vndf_pdf = D * G1 * VdotH / ctx.NdotV;
-            float denom = VdotH + LdotH / ctx.eta;
-            float jacobian = (ctx.eta * ctx.eta * LdotH) / (denom * denom);
-            transmission_pdf = vndf_pdf * jacobian / (4.0 * VdotH);
+        else if (L_local.z < -M_FLOAT_EPS && !ctx.delta_transmission) {
+            float3 H;
+            float VdotH;
+            float jacobian = mx_rough_transmission_jacobian(
+                float3(0, 0, 1), ctx.V_local, L_local, ctx.eta, H, VdotH);
+            if (jacobian > 0.0) {
+                float D = mx_ggx_NDF(H, ctx.transmission_alpha);
+                float G1 = mx_ggx_smith_G1_aniso(
+                    ctx.NdotV, ctx.V_local.x, ctx.V_local.y,
+                    ctx.transmission_alpha.x, ctx.transmission_alpha.y);
+                transmission_pdf = D * G1 * VdotH * jacobian / ctx.NdotV;
+            }
         }
 
         nonmetal_pdf = diffuse_pdf * ctx.diffuse_weight +
@@ -733,11 +538,13 @@ LayeredBsdfContext build_layered_bsdf_context(
     float3 tangent,
     float specular_roughness,
     float specular_anisotropy,
+    float transmission_extra_roughness,
     float specular_rotation,
     float specular_IOR,
     float coat,
     float3 coat_normal,
     float coat_roughness,
+    float coat_affect_roughness,
     float coat_anisotropy,
     float coat_rotation,
     float coat_IOR,
@@ -746,7 +553,8 @@ LayeredBsdfContext build_layered_bsdf_context(
     float metalness,
     float specular,
     float transmission,
-    float3 transmission_color)
+    float3 transmission_color,
+    bool thin_walled)
 {
     float3 shading_normal = normal;
     float3 shading_tangent = tangent;
@@ -772,8 +580,9 @@ LayeredBsdfContext build_layered_bsdf_context(
     float3 V_local = sf.toLocal(V);
     float NdotV = clamp(V_local.z, M_FLOAT_EPS, 1.0);
 
-    float2 alpha;
-    mx_roughness_anisotropy(specular_roughness, specular_anisotropy, alpha);
+    StandardSurfaceRoughness roughness = standard_surface_roughness(
+        specular_roughness, specular_anisotropy, transmission_extra_roughness,
+        coat, coat_roughness, coat_affect_roughness);
 
     float3 coat_rotated_tangent;
     mx_rotate_vector3(
@@ -821,7 +630,9 @@ LayeredBsdfContext build_layered_bsdf_context(
     ctx.V_coat_local = V_coat_local;
     ctx.NdotV = NdotV;
     ctx.coat_NdotV = coat_NdotV;
-    ctx.alpha = alpha;
+    ctx.alpha = roughness.reflection;
+    ctx.transmission_alpha = roughness.transmission;
+    ctx.delta_transmission = thin_walled || eta == 1.0;
     ctx.coat_alpha = coat_alpha;
     ctx.eta = eta;
     ctx.coat_sample_weight = coat_sample_weight;
@@ -833,6 +644,16 @@ LayeredBsdfContext build_layered_bsdf_context(
     ctx.transmission_weight = transmission_weight;
     ctx.total_nonmetal_weight = total_nonmetal_weight;
     return ctx;
+}
+
+float3 standard_surface_delta_transmittance(
+    LayeredBsdfContext ctx, float transmission, float3 tint)
+{
+    float fresnel = fresnel_dielectric(ctx.NdotV, ctx.eta);
+    // Sum internal reflections between the two coincident dielectric faces.
+    float interface_transmission = (1.0 - fresnel) / (1.0 + fresnel);
+    return ctx.base_sample_weight * ctx.nonmetal_weight * transmission *
+        interface_transmission * tint;
 }
 
 // Sample diffuse component using cosine hemisphere sampling
@@ -905,10 +726,11 @@ sample_transmission(float2 u, float3 V, float2 alpha, float eta, out float pdf)
     // Check for total internal reflection: return the reflected direction.
     // This is a valid scatter direction (handled by the reflection branch of
     // _layered_pdf and the reflection closure on the eval side), so flag ok.
-    float discriminant = 1.0 - (1.0 - VdotH * VdotH) / (eta * eta);
+    float discriminant = transmission_discriminant(VdotH, eta);
     if (discriminant < 0.0) {
-        pdf = 1.0;  // valid: reflection direction
-        return reflect(-V, H);
+        float3 reflected = reflect(-V, H);
+        pdf = reflected.z > 0.0 ? 1.0 : 0.0;
+        return reflected;
     }
 
     // Compute refracted direction using Snell's law
@@ -973,8 +795,10 @@ float3 sample_standard_surface(
     float3 tangent,
     uint eta_flipped,  // 0 for normal, 1 for flipped
     inout uint seed,
-    out float pdf)
+    out float pdf,
+    out bool sampled_delta)
 {
+    sampled_delta = false;
     // thin_walled: single-sided open shell — no Snell refraction. Keep IOR
     // un-flipped so both faces of the infinitesimally thin wall are treated
     // symmetrically (the ray enters and exits the medium at the same point).
@@ -992,9 +816,10 @@ float3 sample_standard_surface(
     // bsdf_pdf(L) stay consistent.
     LayeredBsdfContext ctx = build_layered_bsdf_context(
         V, normal, tangent, specular_roughness, specular_anisotropy,
-        specular_rotation, specular_IOR, coat, coat_normal, coat_roughness,
-        coat_anisotropy, coat_rotation, coat_IOR, base, base_color, metalness,
-        specular, transmission, transmission_color);
+        transmission_extra_roughness, specular_rotation, specular_IOR, coat,
+        coat_normal, coat_roughness, coat_affect_roughness, coat_anisotropy,
+        coat_rotation, coat_IOR, base, base_color, metalness, specular,
+        transmission, transmission_color, thin_walled);
     // Local aliases so the sampling block below reads unchanged.
     ShadingFrame sf = ctx.sf;
     ShadingFrame coat_sf = ctx.coat_sf;
@@ -1061,21 +886,18 @@ float3 sample_standard_surface(
                 float2 u = random_float2(seed);
                 L_local = sample_specular_reflection(u, V_local, alpha, pdf);
             }
-            else if (thin_walled) {
-                // Thin-shell straight-through transmission (no Snell bend).
-                // The infinitely-thin wall enters & exits the medium at the
-                // same point, so the net direction is unchanged: L = -V.
-                // The eval side still applies Fresnel + transmission_color
-                // tint via mx_dielectric_bsdf, giving the colored-but-flat
-                // look of e.g. a soap bubble or leaf. pdf is near-Dirac; the
-                // throughput comes from the eval-side BSDF response.
-                L_local = -V_local;
-                pdf = 1.0;
+            else if (ctx.delta_transmission) {
+                // Straight-through transmission is a discrete event.
+                sampled_delta = true;
+                pdf = ctx.base_sample_weight * ctx.nonmetal_weight *
+                    ctx.transmission_weight;
+                return -V;
             }
             else {
                 // Solid: refract via Snell's law (paired entry/exit faces)
                 float2 u = random_float2(seed);
-                L_local = sample_transmission(u, V_local, alpha, eta, pdf);
+                L_local = sample_transmission(
+                    u, V_local, ctx.transmission_alpha, eta, pdf);
             }
 
             if (pdf <= 0.0) {

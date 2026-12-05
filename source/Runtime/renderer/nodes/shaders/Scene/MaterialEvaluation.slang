@@ -33,7 +33,8 @@ struct MaterialDataBlob {
 struct MaterialHeader {
     uint material_type_id;
     uint material_blob_id;
-    uint padding[2];
+    uint flags;
+    uint padding;
 };
 // Use explicit register annotations matching BindlessMaterial.slang (t3/t4)
 // so slang's register allocation is deterministic across VS+PS merge.

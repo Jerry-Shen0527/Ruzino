@@ -36,6 +36,26 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 
 using namespace pxr;
 
+static std::string _MaterialNameFromUsdPath(const SdfPath& path)
+{
+    // Escape separators, underscores, and all other non-alphanumeric bytes.
+    // This keeps paths such as /A_B/C and /A/B_C distinct.
+    constexpr char hex[] = "0123456789abcdef";
+    std::string name = "rzUsd";
+    for (unsigned char byte : path.GetString()) {
+        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+            (byte >= '0' && byte <= '9')) {
+            name += static_cast<char>(byte);
+        }
+        else {
+            name += '_';
+            name += hex[byte >> 4];
+            name += hex[byte & 0xf];
+        }
+    }
+    return name;
+}
+
 TF_DEFINE_PRIVATE_TOKENS(
     _tokens,
     (texcoord)(geompropvalue)(filename)(ND_surface)(typeName)((
@@ -439,7 +459,7 @@ static void _GatherUpstreamNodes(
     mx::NodePtr* mxUpstreamNode,
     std::string const& connectionName,
     HdMtlxTexturePrimvarData* mxHdData,
-    std::string const& materialPathStr = "")
+    std::string const& nodeGraphName)
 {
     TfToken const& hdNodeName = hdConnection.upstreamNodeName;
     if (netInterface->GetNodeType(hdNodeName).IsEmpty()) {
@@ -449,15 +469,7 @@ static void _GatherUpstreamNodes(
         return;
     }
 
-    // Initilize the mxNodeGraph if needed
     if (!(*mxNodeGraph)) {
-        // Use material path to ensure unique NodeGraph names in shared document
-        std::string baseNodeGraphName =
-            !materialPathStr.empty()
-                ? materialPathStr + "_NG"
-                : SdfPath(hdNodeName).GetParentPath().GetName();
-        const std::string nodeGraphName =
-            mxDoc->createValidChildName(baseNodeGraphName);
         *mxNodeGraph = mxDoc->addNodeGraph(nodeGraphName);
     }
 
@@ -493,7 +505,7 @@ static void _GatherUpstreamNodes(
                 mxUpstreamNode,
                 connName.GetString(),
                 mxHdData,
-                materialPathStr);
+                nodeGraphName);
 
             // Connect mxCurrNode to the mxUpstreamNode
             mx::NodePtr mxNextNode = *mxUpstreamNode;
@@ -619,19 +631,11 @@ static void _CreateMtlxNodeGraphFromTerminalNodeConnections(
     TfTokenVector const& terminalNodeConnectionNames,
     mx::DocumentPtr const& mxDoc,
     mx::NodePtr const& mxShaderNode,
+    std::string const& nodeGraphName,
     HdMtlxTexturePrimvarData* mxHdData)
 {
     mx::NodeGraphPtr mxNodeGraph;
     mx::StringSet addedNodeNames;  // Set of NodeNames in the mxNodeGraph
-
-    // Get material path for unique naming
-    SdfPath materialPath = netInterface->GetMaterialPrimPath();
-    std::string materialPathStr = materialPath.GetString();
-    // Replace '/' with '_' to make it a valid name
-    std::replace(materialPathStr.begin(), materialPathStr.end(), '/', '_');
-    if (!materialPathStr.empty() && materialPathStr[0] == '_') {
-        materialPathStr = materialPathStr.substr(1);
-    }
 
     for (TfToken const& cName : terminalNodeConnectionNames) {
         const std::string& mxNodeGraphOutput = cName.GetString();
@@ -650,7 +654,7 @@ static void _CreateMtlxNodeGraphFromTerminalNodeConnections(
                 &mxUpstreamNode,
                 mxNodeGraphOutput,
                 mxHdData,
-                materialPathStr);
+                nodeGraphName);
 
             if (!mxUpstreamNode) {
                 continue;
@@ -732,21 +736,29 @@ HdMtlxCreateMtlxDocumentFromHdMaterialNetworkInterfaceFast(
     }
     mxDoc->setVersionString(materialXVersionString);
 
-    // Create a material that instantiates the shader
-    SdfPath materialPath = netInterface->GetMaterialPrimPath();
-    const std::string& materialName = materialPath.GetName();
-    TfToken mxType =
-        _GetMxNodeType(mxDoc, netInterface->GetNodeType(terminalNodeName));
+    const std::string materialName =
+        _MaterialNameFromUsdPath(netInterface->GetMaterialPrimPath());
+    const std::string shaderName = materialName + "_Surface";
+    const std::string nodeGraphName = MaterialXNodeGraphName(materialName);
+    const TfToken nodeDefName = netInterface->GetNodeType(terminalNodeName);
+    TfToken mxType = _GetMxNodeType(mxDoc, nodeDefName);
 
-    // Use unique names for all nodes since we're using a shared document
-    std::string uniqueShaderName =
-        mxDoc->createValidChildName(materialName + "_Surface");
-    std::string uniqueMaterialName = mxDoc->createValidChildName(materialName);
+    // Replace the previous graph when the same material is synchronized again.
+    // Input conversions added alongside the old surface belong to it too.
+    if (auto shader = mxDoc->getNode(shaderName)) {
+        for (const auto& input : shader->getInputs()) {
+            mxDoc->removeNode(
+                MaterialXInputConversionName(shaderName, input->getName()));
+        }
+    }
+    mxDoc->removeNode(materialName);
+    mxDoc->removeNode(shaderName);
+    mxDoc->removeNodeGraph(nodeGraphName);
 
     mx::NodePtr mxShaderNode =
-        mxDoc->addNode(mxType.GetString(), uniqueShaderName, "surfaceshader");
-    mx::NodePtr mxMaterial =
-        mxDoc->addMaterialNode(uniqueMaterialName, mxShaderNode);
+        mxDoc->addNode(mxType.GetString(), shaderName, "surfaceshader");
+    mxShaderNode->setNodeDefString(_GetNodeDefName(nodeDefName.GetString()));
+    mx::NodePtr mxMaterial = mxDoc->addMaterialNode(materialName, mxShaderNode);
 
     _CreateMtlxNodeGraphFromTerminalNodeConnections(
         netInterface,
@@ -754,6 +766,7 @@ HdMtlxCreateMtlxDocumentFromHdMaterialNetworkInterfaceFast(
         terminalNodeConnectionNames,
         mxDoc,
         mxShaderNode,
+        nodeGraphName,
         mxHdData);
 
     _AddParameterInputsToTerminalNode(

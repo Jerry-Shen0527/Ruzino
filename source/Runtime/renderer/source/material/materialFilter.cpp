@@ -4,6 +4,7 @@
 
 #include "MaterialXGenShader/TypeDesc.h"
 #include "MaterialXGenShader/Util.h"
+#include "hdMtlxFast.h"
 #include "pxr/base/arch/library.h"
 #include "pxr/usd/ar/resolver.h"
 #include "pxr/usdImaging/usdImaging/tokens.h"
@@ -38,46 +39,6 @@ TfToken _FixSingleType(TfToken const& nodeType)
     else {
         return TfToken("ND_" + nodeType.GetString());
     }
-}
-
-bool _FindGraphAndNodeByName(
-    mx::DocumentPtr const& mxDoc,
-    std::string const& mxNodeGraphName,
-    std::string const& mxNodeName,
-    mx::NodeGraphPtr* mxNodeGraph,
-    mx::NodePtr* mxNode)
-{
-    // Graph names are uniquified with mxDoc->createValidChildName in hdMtlx,
-    // so attempting to get the graph by the expected name may fail.
-    // Go to some extra effort to find the graph that contains the named node.
-
-    *mxNodeGraph = mxDoc->getNodeGraph(mxNodeGraphName);
-
-    if (*mxNodeGraph) {
-        *mxNode = (*mxNodeGraph)->getNode(mxNodeName);
-    }
-    if (!*mxNode) {
-        std::vector<mx::NodeGraphPtr> graphs = mxDoc->getNodeGraphs();
-        // first try last graph
-        if (graphs.size()) {
-            *mxNode = (*(graphs.rbegin()))->getNode(mxNodeName);
-            if (*mxNode) {
-                *mxNodeGraph = *graphs.rbegin();
-            }
-        }
-        // Sometimes the above approach fails, so go looking
-        // through all the graph nodes for the texture
-        if (!*mxNode) {
-            for (auto graph : graphs) {
-                *mxNode = graph->getNode(mxNodeName);
-                if (*mxNode) {
-                    *mxNodeGraph = graph;
-                    break;
-                }
-            }
-        }
-    }
-    return (*mxNode != nullptr);
 }
 
 TfToken _GetHdWrapString(
@@ -189,8 +150,12 @@ TfToken _GetColorSpace(
 void _UpdateTextureNodes(
     HdMaterialNetworkInterface* netInterface,
     std::set<SdfPath> const& hdTextureNodePaths,
-    mx::DocumentPtr const& mxDoc)
+    mx::NodeGraphPtr const& mxNodeGraph)
 {
+    if (!mxNodeGraph || hdTextureNodePaths.empty()) {
+        return;
+    }
+    const auto mxDoc = mxNodeGraph->getDocument();
     for (SdfPath const& texturePath : hdTextureNodePaths) {
         TfToken const& textureNodeName = texturePath.GetToken();
         std::string mxTextureNodeName = HdMtlxCreateNameFromPath(texturePath);
@@ -249,15 +214,7 @@ void _UpdateTextureNodes(
         if (!path.empty()) {
             const std::string ext = ArGetResolver().GetExtension(path);
 
-            mx::NodeGraphPtr mxNodeGraph;
-            mx::NodePtr mxTextureNode;
-            _FindGraphAndNodeByName(
-                mxDoc,
-                texturePath.GetParentPath().GetName(),
-                mxTextureNodeName,
-                &mxNodeGraph,
-                &mxTextureNode);
-
+            auto mxTextureNode = mxNodeGraph->getNode(mxTextureNodeName);
             if (!mxTextureNode) {
                 continue;
             }
@@ -510,6 +467,28 @@ void _FixNodeValues(HdMaterialNetwork2Interface* netInterface)
         }
 
         if (nodeType == _tokens->ND_UsdPreviewSurface_surfaceshader) {
+            // USD authors tokens. The MaterialX NodeDef uses a 0/1 enum.
+            const TfToken opacity_mode_name("opacityMode");
+            const VtValue opacity_mode =
+                netInterface->GetNodeParameterValue(nodeName, opacity_mode_name);
+            if (opacity_mode.IsHolding<TfToken>()) {
+                netInterface->SetNodeParameterValue(
+                    nodeName,
+                    opacity_mode_name,
+                    VtValue(opacity_mode.UncheckedGet<TfToken>() ==
+                                    TfToken("presence")
+                                ? 1
+                                : 0));
+            }
+            else if (opacity_mode.IsHolding<std::string>()) {
+                netInterface->SetNodeParameterValue(
+                    nodeName,
+                    opacity_mode_name,
+                    VtValue(opacity_mode.UncheckedGet<std::string>() == "presence"
+                                ? 1
+                                : 0));
+            }
+
             // Delete the 'specular' input from UsdPreviewSurface if exists
 
             auto specularInput = netInterface->GetNodeParameterValue(
@@ -661,14 +640,16 @@ void _FixOmittedConnections(
                         continue;
                     }
 
-                    // Create conversion node with unique name for shared
-                    // document
-                    std::string baseConversionName =
-                        upstream->getName() + "_conversion";
-                    std::string uniqueConversionName =
-                        graphParent->createValidChildName(baseConversionName);
+                    // Document-level conversions belong to a specific surface
+                    // input, while graph-local names are already isolated.
+                    const std::string conversionName =
+                        graphParent == mxDoc
+                            ? MaterialXInputConversionName(
+                                  node->getName(), input->getName())
+                            : graphParent->createValidChildName(
+                                  upstream->getName() + "_conversion");
                     auto conversionNode =
-                        graphParent->addNode(nodeName, uniqueConversionName);
+                        graphParent->addNode(nodeName, conversionName);
                     conversionNode->setNodeDefString(nodeDefString);
                     conversionNode->addInputsFromNodeDef();
 

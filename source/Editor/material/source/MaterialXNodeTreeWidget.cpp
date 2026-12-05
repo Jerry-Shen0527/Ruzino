@@ -6,10 +6,9 @@
 
 #include <MCore/MaterialXNodeTreeWidget.h>
 #include <MaterialXFormat/Util.h>
-#include <blueprints/imgui_node_editor_internal.h>
+#include <imgui_internal.h>
 #include <imgui_stdlib.h>
 
-#include <nodes/core/io/json.hpp>
 #include <nodes/core/node_link.hpp>
 
 #include "GUI/window.h"
@@ -777,57 +776,7 @@ void MaterialXNodeTreeWidget::readOnlyPopup()
 
 void MaterialXNodeTreeWidget::initialize()
 {
-    ed::Config config;
-
-    config.UserPointer = this;
-
-    config.SaveSettings = [](const char* data,
-                             size_t size,
-                             ax::NodeEditor::SaveReasonFlags reason,
-                             void* userPointer) -> bool {
-        // No Navigation early-out: pan/zoom is exactly what must persist, and
-        // skipping those flushes is why reopen showed a stale view. The editor
-        // only saves when no gesture is in progress, so this is one small
-        // serialize+write per navigation gesture, not per frame.
-        auto ptr = static_cast<MaterialXNodeTreeWidget*>(userPointer);
-        auto storage = ptr->storage_.get();
-
-        auto ui_json = std::string(data + 1, size - 2);
-
-        ptr->tree_->set_ui_settings(ui_json);
-
-        std::string node_serialize = ptr->tree_->serialize();
-
-        storage->save(node_serialize);
-        return true;
-    };
-
-    config.LoadSettings = [](void* userPointer) {
-        auto ptr = static_cast<MaterialXNodeTreeWidget*>(userPointer);
-        auto storage = ptr->storage_.get();
-
-        std::string data = storage->load();
-        if (data.empty()) {
-            return data;
-        }
-        // The stored blob is the node-tree JSON with the editor settings
-        // inlined. Drop view.visible_rect before handing the string to the
-        // editor: with it present, EditorContext::LoadSettings re-fits the
-        // view to whatever canvas size exists on the first frame after
-        // restart (often degenerate while the dock layout is still settling),
-        // clamping the zoom to an extreme. Restoring view.scroll/zoom
-        // verbatim reopens the view exactly as it was at close.
-        nlohmann::json merged = nlohmann::json::parse(data, nullptr, false);
-        if (!merged.is_discarded() && merged.is_object() &&
-            merged.contains("view") && merged["view"].is_object() &&
-            merged["view"].contains("visible_rect")) {
-            merged["view"].erase("visible_rect");
-            data = merged.dump();
-        }
-        return data;
-    };
-
-    m_Editor = ed::CreateEditor(&config);
+    initialize_editor(false);
 }
 
 std::string MaterialXNodeTreeWidget::GetWindowUniqueName()

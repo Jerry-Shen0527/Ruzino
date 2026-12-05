@@ -1,158 +1,158 @@
-// Material BRDF Eval and PDF Visualization Shader
-// Computes BRDF eval and PDF for all outgoing directions on hemisphere
-
 import callable_data;
-#include "utils/random.slangh"
-#include "utils/ray.slang"
-import Scene.SceneTypes;
 import Scene.BindlessMaterial;
 import Scene.BindlessVertexBuffer;
-import utils.Math.ShadingFrame;
-import utils.Math.MathHelpers;
-
-RWTexture2D<float4> eval_output;
-RWTexture2D<float4> pdf_output;
-RaytracingAccelerationStructure SceneBVH;
+import Scene.VertexInfo;
+import utils.Spectrum;
+#include "utils/random.slangh"
 
 struct AnalysisConstants {
-    float3 incident_direction;  // Wi in world space
-    float _pad0;
-    float2 uv_coord;
+    float3 view_direction;
     uint material_id;
+    float2 uv;
     uint resolution;
+    uint num_samples;
+    uint pass;
+    uint eval_override;
+    uint transmission;
 };
 
 ConstantBuffer<AnalysisConstants> analysis_params;
+RWTexture2D<float4> eval_output;
+RWTexture2D<float4> pdf_output;
+RWStructuredBuffer<uint> analysis_eval_index;
+RWStructuredBuffer<uint> histogram;
 
-// Convert 2D texture coordinate to 3D direction using equal-area projection
-// Standard Lambert azimuthal equal-area projection
-float3 texcoord_to_direction(float2 uv)
+static const uint kSelectedCallable = 3;
+static const uint kFetchEvaluation = 0xffffffffu;
+
+VertexInfo analysis_vertex()
 {
-    // Equal-area projection (Lambert azimuthal)
-    // Maps unit disk to hemisphere uniformly by area
-    float2 p = uv * 2.0 - 1.0;  // Map to [-1, 1]
+    VertexInfo vertex = {};
+    float side = analysis_params.view_direction.z < 0.0 ? -1.0 : 1.0;
+    vertex.normalW = float3(0, 0, side);
+    vertex.faceNormalW = vertex.normalW;
+    vertex.tangentW = float4(1, 0, 0, 1) * side;
+    vertex.texC = analysis_params.uv;
+    vertex.subsetMaterialID = 0xffffffffu;
+    return vertex;
+}
 
-    float r_squared = dot(p, p);
-    if (r_squared > 1.0) {
-        // Outside hemisphere, return zero direction
-        return float3(0, 0, -1);
+void resolve_material(VertexInfo vertex)
+{
+    uint eval_index = analysis_params.eval_override;
+    if (eval_index == kFetchEvaluation) {
+        FetchCallableData fetch = {};
+        fetch.vertexInfo = vertex;
+        fetch.materialBlobID =
+            materialHeaderBuffer[analysis_params.material_id].material_blob_id;
+        fetch.material_params_index = 0;
+        CallShader(kSelectedCallable, fetch);
+        eval_index = fetch.shader_type_id;
+    }
+    analysis_eval_index[0] = eval_index;
+}
+
+EvalCallableData analyze(VertexInfo vertex, float3 direction, uint seed)
+{
+    EvalCallableData evaluation;
+    evaluation.color = Spectrum(0.0);
+    evaluation.throughput = Spectrum(1.0);
+    evaluation.sampledDir = 0.0;
+    evaluation.pdf = 0.0;
+    evaluation.bsdfPdfForLightDir = 0.0;
+    evaluation.emissionLe = Spectrum(0.0);
+    evaluation.sampledDelta = false;
+    evaluation.vertexInfo = vertex;
+    evaluation.material_params_index = 0;
+    evaluation.eta_flipped = uint(vertex.normalW.z < 0.0);
+    evaluation.V = analysis_params.view_direction;
+    evaluation.L = direction;
+    evaluation.seed = seed;
+    CallShader(analysis_eval_index[0], evaluation);
+    return evaluation;
+}
+
+// Lambert azimuthal equal-area projection onto the unit disk.
+void eval_direction(uint2 pixel, VertexInfo vertex)
+{
+    float2 disk = (float2(pixel) + 0.5) * (2.0 / float(analysis_params.resolution)) - 1.0;
+    float radius_squared = dot(disk, disk);
+    if (radius_squared >= 1.0) {
+        eval_output[pixel] = 0.0;
+        pdf_output[pixel] = 0.0;
+        return;
     }
 
-    // Standard Lambert azimuthal equal-area projection:
-    // For unit disk mapped to unit hemisphere:
-    // x = p.x, y = p.y, z = sqrt(1 - p²)
-    // This automatically gives unit vectors: x² + y² + z² = p² + (1-p²) = 1
-    float z = sqrt(1.0 - r_squared);
-
-    // This is already a unit vector
-    return float3(p.x, p.y, z);
+    float side = analysis_params.transmission != 0 ? -vertex.normalW.z : vertex.normalW.z;
+    float cosine = 1.0 - radius_squared;
+    float3 direction = float3(disk * sqrt(2.0 - radius_squared), side * cosine);
+    EvalCallableData evaluation = analyze(vertex, direction, 12345u);
+    eval_output[pixel] = float4(evaluation.color.toFloat3(), cosine);
+    pdf_output[pixel] = float4(evaluation.bsdfPdfForLightDir.xxx, 1.0);
 }
 
-// Compute Jacobian for the equal-area projection
-// This is needed to convert between direction probability and texture space probability
-float compute_jacobian(float3 dir)
+void add_importance(uint index, float value)
 {
-    float z = dir.z;
-    if (z <= 0.0) return 0.0;
-
-    // For Lambert azimuthal equal-area projection:
-    // The Jacobian |dω/dA| = 2π (constant)
-    // This means pdf_texture = pdf_solid_angle * 2π
-    return 2.0 * 3.14159265359;
+    uint old_value = histogram[index];
+    while (true) {
+        uint previous;
+        InterlockedCompareExchange(
+            histogram[index], old_value, asuint(asfloat(old_value) + value),
+            previous);
+        if (previous == old_value) {
+            return;
+        }
+        old_value = previous;
+    }
 }
 
-struct EvalPayload {
-    float3 brdf_value;
-    float pdf_value;
-    bool valid;
-};
+void count_sample(uint sample_id, VertexInfo vertex)
+{
+    if (sample_id >= analysis_params.num_samples) {
+        return;
+    }
+    uint seed = sample_id * 1664525u + 1013904223u;
+    random_unsigned(seed);
+    EvalCallableData evaluation = analyze(vertex, vertex.normalW, seed);
+    if (!isfinite(evaluation.pdf) || evaluation.pdf <= 0.0 ||
+        !all(isfinite(evaluation.sampledDir)) ||
+        dot(evaluation.sampledDir, evaluation.sampledDir) == 0.0) {
+        return;
+    }
+
+    bool transmission = dot(evaluation.sampledDir, vertex.normalW) < 0.0;
+    uint resolution = analysis_params.resolution;
+    if (evaluation.sampledDelta) {
+        InterlockedAdd(histogram[2u * resolution * resolution + uint(transmission)], 1u);
+        return;
+    }
+    if (transmission != (analysis_params.transmission != 0)) {
+        return;
+    }
+
+    float2 disk = evaluation.sampledDir.xy / sqrt(1.0 + abs(evaluation.sampledDir.z));
+    float2 uv = disk * 0.5 + 0.5;
+    uint2 pixel = min(uint2(saturate(uv) * resolution), resolution - 1);
+    uint bin = 2u * (pixel.y * resolution + pixel.x);
+    InterlockedAdd(histogram[bin], 1u);
+    float importance = 1.0 / evaluation.pdf;
+    if (isfinite(importance)) {
+        add_importance(bin + 1, importance);
+    }
+}
 
 [shader("raygeneration")]
-void EvalPdfRayGen()
+void AnalyzeBRDF()
 {
     uint2 pixel = DispatchRaysIndex().xy;
-    uint resolution = analysis_params.resolution;
-
-    if (any(pixel >= resolution)) {
-        return;
+    VertexInfo vertex = analysis_vertex();
+    if (analysis_params.pass == 0) {
+        resolve_material(vertex);
     }
-
-    // Convert pixel to UV [0, 1]
-    float2 uv = (float2(pixel) + 0.5) / float(resolution);
-
-    // Convert UV to outgoing direction (local space, z-up hemisphere)
-    // texcoord_to_direction now returns unit vectors directly
-    float3 local_wo = texcoord_to_direction(uv);
-
-    // Check if direction is valid (inside hemisphere)
-    if (local_wo.z <= 0.0) {
-        eval_output[pixel] = float4(0, 0, 0, 0);
-        pdf_output[pixel] = float4(0, 0, 0, 0);
-        return;
+    else if (analysis_params.pass == 1) {
+        eval_direction(pixel, vertex);
     }
-
-    // Incident direction (view direction)
-    // In our setup: normal=(0,0,1), so world space = local space
-    float3 world_wi = normalize(analysis_params.incident_direction);
-    float3 world_wo = local_wo;  // Since our coordinate system is world = local
-
-    // Debug: For one pixel, check if directions are varying
-    if (pixel.x == 256 && pixel.y == 256) {
-        // Center pixel - log to see what we're passing
-        // This would require a debug buffer, but we can output to RGB channels for visualization
+    else {
+        count_sample(pixel.y * DispatchRaysDimensions().x + pixel.x, vertex);
     }
-
-    // Create a dummy vertex info for material evaluation
-    VertexInfo vertex;
-    vertex.posW = float3(0, 0, 0);
-    vertex.normalW = float3(0, 0, 1);  // Z-up in world space
-    vertex.tangentW = float4(1, 0, 0, 1);  // X-axis tangent
-    vertex.texC = analysis_params.uv_coord;
-    vertex.subsetMaterialID = -1;
-
-    // Get material
-    uint material_id = analysis_params.material_id;
-    var material_header = materialHeaderBuffer[material_id];
-
-    // Prepare callable data
-    CallableData callData;
-    callData.vertexInfo = vertex;
-    callData.L = world_wo;   // Outgoing/Light direction in WORLD space
-    callData.V = world_wi;   // View/Incident direction in WORLD space
-    callData.color = float4(0, 0, 0, 1);
-    callData.seed = 12345;  // Dummy seed
-    callData.eta_flipped = 0;
-    callData.materialBlobID = material_header.material_blob_id;
-
-    // Call material evaluation
-    CallShader(material_header.material_type_id, callData);
-
-    // Extract BRDF value
-    // Note: fetch_shader_data returns BRDF in 'color' output (Surface_out.color)
-    // The 'pdf' and 'throughput' from fetch_shader_data are for the sampled direction,
-    // not for our input L direction, so they're not useful for evaluation
-    float3 brdf = callData.color.rgb;
-
-    // Store results
-    // RGB = BRDF value, A = cos(theta) for reference
-    eval_output[pixel] = float4(brdf, local_wo.z);
-
-    // PDF output: We cannot get meaningful PDF from MaterialX for arbitrary L direction
-    // MaterialX's fetch_shader_data only returns PDF for importance-sampled directions
-    // Store BRDF again for now (or could compute theoretical PDF if we had BRDF parameters)
-    pdf_output[pixel] = float4(brdf, 1.0);
-}
-
-[shader("closesthit")]
-void EvalHit(inout EvalPayload payload, in BuiltInTriangleIntersectionAttributes attribs)
-{
-    // Not used for this shader
-    payload.valid = false;
-}
-
-[shader("miss")]
-void EvalMiss(inout EvalPayload payload)
-{
-    // Not used for this shader
-    payload.valid = false;
 }

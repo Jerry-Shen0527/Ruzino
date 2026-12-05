@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <unordered_map>
 
 #include "api.h"
@@ -26,6 +27,18 @@ using ElementPtr = std::shared_ptr<class Element>;
 MATERIALX_NAMESPACE_END
 
 RUZINO_NAMESPACE_OPEN_SCOPE
+
+inline std::string MaterialXNodeGraphName(const std::string& materialName)
+{
+    return materialName + "_NG";
+}
+
+inline std::string MaterialXInputConversionName(
+    const std::string& shaderName, const std::string& inputName)
+{
+    return shaderName + "_" + inputName + "_conversion";
+}
+
 // Create/update MaterialX Document from the given HdMaterialNetwork2
 // Now uses a shared document - returns the element to use for shader generation
 MaterialX::ElementPtr HdMtlxCreateMtlxDocumentFromHdNetworkFast(

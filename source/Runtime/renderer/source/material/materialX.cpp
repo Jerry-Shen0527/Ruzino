@@ -1,9 +1,14 @@
 #include "materialX.h"
 
+#include <pxr/base/tf/hash.h>
+#include <pxr/base/tf/stringUtils.h>
 #include <pxr/imaging/hdMtlx/hdMtlx.h>
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <fstream>
+#include <memory>
 
 #include "MaterialX/SlangShaderGenerator.h"
 #include "MaterialXCore/Document.h"
@@ -18,12 +23,14 @@
 #include "spdlog/spdlog.h"
 RUZINO_NAMESPACE_OPEN_SCOPE
 
-TF_DEFINE_PRIVATE_TOKENS(_tokens, (file)(sourceColorSpace)(raw)(srgb));
+TF_DEFINE_PRIVATE_TOKENS(
+    _tokens,
+    (file)(sourceColorSpace)(raw)((sRGB, "sRGB"))(srgb_texture)(srgb_rec709_scene));
 
 namespace mx = MaterialX;
 
 MaterialX::GenContextPtr Hd_RUZINO_MaterialX::shader_gen_context_ =
-    std::make_shared<mx::GenContext>(mx::SlangShaderGenerator::create());
+    std::make_shared<mx::GenContext>(mx::RuzinoSlangShaderGenerator::create());
 MaterialX::DocumentPtr Hd_RUZINO_MaterialX::libraries = mx::createDocument();
 MaterialX::DocumentPtr Hd_RUZINO_MaterialX::shared_document = nullptr;
 
@@ -40,6 +47,7 @@ void Hd_RUZINO_MaterialX::reset_shared_state()
     // next render delegate starts with a clean document instead of one still
     // holding the previous scene's accumulated material/shader nodes. See the
     // header doc for why this matters. libraries is left untouched.
+    std::lock_guard<std::mutex> generation_lock(shadergen_mutex);
     std::lock_guard<std::mutex> doc_lock(document_mutex);
     std::lock_guard<std::mutex> cache_lock(nodedef_cache_mutex_);
 
@@ -61,9 +69,10 @@ Hd_RUZINO_MaterialX::Hd_RUZINO_MaterialX(SdfPath const& id)
 
         searchPath.append(mx::FileSearchPath("usd/hd_RUZINO/resources"));
 
-        loadLibraries({ "libraries" }, searchPath, libraries);
+        // Load the renderer's node overrides before the SDK's implementations.
         mx::loadLibraries(
             { "usd/hd_RUZINO/resources/libraries" }, searchPath, libraries);
+        loadLibraries({ "libraries" }, searchPath, libraries);
         shader_gen_context_->registerSourceCodeSearchPath(searchPath);
 
         shader_gen_context_->pushUserData(
@@ -84,7 +93,6 @@ void Hd_RUZINO_MaterialX::Sync(
     HdRenderParam* renderParam,
     HdDirtyBits* dirtyBits)
 {
-    Hd_RUZINO_Material::Sync(sceneDelegate, renderParam, dirtyBits);
     spdlog::info("MaterialX::Sync called for material '{}'", GetId().GetText());
 
     auto param = static_cast<Hd_RUZINO_RenderParam*>(renderParam);
@@ -164,6 +172,8 @@ void Hd_RUZINO_MaterialX::Sync(
 
                 shader_ready = true;
                 shader_generation++;
+                set_material_flags(0);
+                param->InstanceCollection->mark_materials_dirty();
                 *dirtyBits = HdChangeTracker::Clean;
                 return;
             }
@@ -176,6 +186,8 @@ void Hd_RUZINO_MaterialX::Sync(
         surfTerminalPath.GetText());
 
     if (!surfTerminal) {
+        set_material_flags(0);
+        param->InstanceCollection->mark_materials_dirty();
         spdlog::warn(
             "MaterialX: No surface terminal found for material '{}'. "
             "This material has no connected shader network.",
@@ -185,9 +197,10 @@ void Hd_RUZINO_MaterialX::Sync(
     }
 
     HdMtlxTexturePrimvarData hdMtlxData;
+    const TfToken surfaceNode(surfTerminalPath.GetString());
 
     // Compute network structure hash to detect if only parameters changed
-    size_t current_network_hash = compute_network_hash(netInterface);
+    size_t current_network_hash = compute_network_hash(netInterface, surfaceNode);
     bool network_structure_changed =
         (current_network_hash != last_network_hash);
 
@@ -198,16 +211,22 @@ void Hd_RUZINO_MaterialX::Sync(
             "incremental update",
             GetId().GetText());
 
-        update_parameters_incremental(netInterface, hdMtlxData);
+        update_parameters_incremental(netInterface, surfaceNode);
+        set_material_flags(is_fully_opaque() ? kMaterialFlagFullyOpaque : 0u);
         BuildGPUTextures(param);
+        param->InstanceCollection->mark_material_parameters_dirty();
 
         *dirtyBits = HdChangeTracker::Clean;
         return;
     }
 
-    // Network structure changed or first time, do full shader generation
-    MaterialX::ElementPtr mtlx_element =
-        HdMtlxCreateMtlxDocumentFromHdNetworkFast(
+    param->InstanceCollection->mark_materials_dirty();
+
+    {
+        // Keep the graph alive through generation even if another delegate
+        // synchronizes the same path or resets the shared document.
+        std::lock_guard generation_lock(shadergen_mutex);
+        auto mtlx_element = HdMtlxCreateMtlxDocumentFromHdNetworkFast(
             hdNetwork,
             *surfTerminal,
             surfTerminalPath,
@@ -216,20 +235,22 @@ void Hd_RUZINO_MaterialX::Sync(
             document_mutex,
             &hdMtlxData);
 
-    if (!mtlx_element) {
-        spdlog::error(
-            "MaterialX: Failed to add material to shared document for '{}'",
-            GetId().GetText());
-        *dirtyBits = HdChangeTracker::Clean;
-        return;
+        if (!mtlx_element) {
+            set_material_flags(0);
+            spdlog::error(
+                "MaterialX: Failed to add material to shared document for '{}'",
+                GetId().GetText());
+            *dirtyBits = HdChangeTracker::Clean;
+            return;
+        }
+
+        can_use_incremental_update =
+            MtlxGenerateShader(mtlx_element, netInterface, hdMtlxData);
     }
 
-    spdlog::info("MaterialX: Added material to shared document successfully");
-
+    set_material_flags(
+        can_use_incremental_update && is_fully_opaque() ? kMaterialFlagFullyOpaque : 0u);
     CollectTextures(netInterface, hdMtlxData);
-
-    // Full shader generation with network structure changed
-    MtlxGenerateShader(mtlx_element, netInterface, hdMtlxData);
 
     // Reset shader_ready so ensure_shader_ready() will reprocess the
     // newly generated eval_shader_source on the next GetShader() call.
@@ -238,8 +259,9 @@ void Hd_RUZINO_MaterialX::Sync(
     shader_ready = false;
 
     // Update hash after successful shader generation
-    last_network_hash = current_network_hash;
-    can_use_incremental_update = true;
+    if (can_use_incremental_update) {
+        last_network_hash = compute_network_hash(netInterface, surfaceNode);
+    }
 
     BuildGPUTextures(param);
 
@@ -273,16 +295,6 @@ void Hd_RUZINO_MaterialX::ensure_shader_ready(const ShaderFactory& factory)
         spdlog::info(
             "MaterialX: Processing shader source ({} bytes)",
             eval_shader_source.size());
-
-        // Replace all data loading placeholders with actual data code
-        constexpr char DATA_PLACEHOLDER[] = "$BindlessDataLoading";
-        size_t pos = 0;
-        while ((pos = eval_shader_source.find(DATA_PLACEHOLDER, pos)) !=
-               std::string::npos) {
-            eval_shader_source.replace(
-                pos, strlen(DATA_PLACEHOLDER), get_data_code);
-            pos += get_data_code.length();
-        }
 
         try {
             std::filesystem::create_directories("generated_shaders");
@@ -340,71 +352,76 @@ void Hd_RUZINO_MaterialX::BuildGPUTextures(Hd_RUZINO_RenderParam* render_param)
         render_param->InstanceCollection->get_texture_descriptor_table();
 
     for (auto& texture_resource : textureResources) {
-        // Create a thread for asynchronous processing
-        std::thread texture_thread([&texture_resource,
-                                    this,
-                                    descriptor_table]() {
-            auto device = RHI::get_device();
-
+        render_param->texture_loads.Run([&texture_resource, this, descriptor_table]() {
             auto image = texture_resource.second.image;
+            const auto imageFormat = image->GetFormat();
+            const bool expandRgb = imageFormat == HioFormatUNorm8Vec3 ||
+                                   imageFormat == HioFormatUNorm8Vec3srgb;
 
             nvrhi::TextureDesc desc;
             desc.width = image->GetWidth();
             desc.height = image->GetHeight();
-            desc.format = RHI::ConvertFromHioFormat(image->GetFormat());
-
-            // Force linear format for non-sRGB textures (like normal maps)
-            if (!texture_resource.second.isSRGB) {
-                if (desc.format == nvrhi::Format::SRGBA8_UNORM) {
-                    desc.format = nvrhi::Format::RGBA8_UNORM;
-                }
+            desc.format = RHI::ConvertFromHioFormat(imageFormat);
+            if (expandRgb) {
+                desc.format = image->IsColorSpaceSRGB()
+                                  ? nvrhi::Format::SRGBA8_UNORM
+                                  : nvrhi::Format::RGBA8_UNORM;
+            }
+            if (desc.format == nvrhi::Format::UNKNOWN) {
+                spdlog::warn(
+                    "Unsupported GPU format for texture '{}'",
+                    texture_resource.second.filePath);
+                return;
             }
 
             desc.initialState = nvrhi::ResourceStates::ShaderResource;
             desc.isRenderTarget = false;
             desc.keepInitialState = true;
 
-            texture_resource.second.texture = device->createTexture(desc);
-
-            auto texture_name = std::filesystem::path(texture_resource.first)
-                                    .filename()
-                                    .string();
-
-            auto storage_byte_size = image->GetBytesPerPixel();
-
-            std::vector<uint8_t> data(
-                image->GetWidth() * image->GetHeight() * storage_byte_size, 0);
+            const size_t pixel_count = size_t(desc.width) * desc.height;
+            auto data = std::make_unique_for_overwrite<uint8_t[]>(
+                pixel_count * image->GetBytesPerPixel());
 
             HioImage::StorageSpec storageSpec;
             storageSpec.width = image->GetWidth();
             storageSpec.height = image->GetHeight();
-            storageSpec.format = image->GetFormat();
+            storageSpec.format = imageFormat;
             storageSpec.flipped = true;
-            storageSpec.data = data.data();
+            storageSpec.data = data.get();
 
-            // Read the image data asynchronously
-            texture_resource.second.image->Read(storageSpec);
-
-            {
-                std::lock_guard lock(texture_mutex);
-                if (image->GetFormat() == HioFormatUNorm8Vec3srgb) {
-                    // rearrange the data to be RGBA
-                    std::vector<uint8_t> rgba_data(
-                        image->GetWidth() * image->GetHeight() * 4, 0);
-                    for (size_t i = 0; i < data.size() / 3; i++) {
-                        rgba_data[i * 4] = data[i * 3];
-                        rgba_data[i * 4 + 1] = data[i * 3 + 1];
-                        rgba_data[i * 4 + 2] = data[i * 3 + 2];
-                        rgba_data[i * 4 + 3] = 255;
-                    }
-                    data = std::move(rgba_data);
-                }
-
-                auto [gpu_texture, staging] =
-                    RHI::load_texture(desc, data.data());
-
-                texture_resource.second.texture = gpu_texture;
+            if (!image->Read(storageSpec)) {
+                spdlog::warn(
+                    "Failed to decode texture '{}'",
+                    texture_resource.second.filePath);
+                return;
             }
+
+            if (expandRgb) {
+                auto rgba_data = std::make_unique_for_overwrite<uint8_t[]>(
+                    pixel_count * 4);
+                for (size_t i = 0; i < pixel_count; ++i) {
+                    rgba_data[i * 4] = data[i * 3];
+                    rgba_data[i * 4 + 1] = data[i * 3 + 1];
+                    rgba_data[i * 4 + 2] = data[i * 3 + 2];
+                    rgba_data[i * 4 + 3] = 255;
+                }
+                data = std::move(rgba_data);
+            }
+
+            auto [gpu_texture, staging] =
+                RHI::prepare_texture_upload(desc, data.get());
+            if (!gpu_texture) {
+                spdlog::warn(
+                    "Failed to upload texture '{}'",
+                    texture_resource.second.filePath);
+                return;
+            }
+            data.reset();
+
+            // Mesh uploads and texture copies submit to the same graphics queue.
+            std::lock_guard lock(execution_launch_mutex);
+            RHI::submit_texture_upload(gpu_texture, staging);
+            texture_resource.second.texture = gpu_texture;
 
             texture_resource.second.descriptor =
                 descriptor_table->CreateDescriptorHandle(
@@ -445,10 +462,6 @@ void Hd_RUZINO_MaterialX::BuildGPUTextures(Hd_RUZINO_RenderParam* render_param)
                 }
             }
         });
-
-        // Add the thread to the render_param for tracking
-        render_param->texture_loading_threads.push_back(
-            std::move(texture_thread));
     }
 }
 
@@ -460,8 +473,9 @@ void Hd_RUZINO_MaterialX::CollectTextures(
     for (const SdfPath& texturePath : hdMtlxData.hdTextureNodes) {
         TfToken textureNodeName = texturePath.GetToken();
         // Get the file parameter from the node.
-        VtValue vFile =
-            netInterface.GetNodeParameterValue(textureNodeName, _tokens->file);
+        const auto fileParam =
+            netInterface.GetNodeParameterData(textureNodeName, _tokens->file);
+        const VtValue& vFile = fileParam.value;
         std::string path;
         if (vFile.IsHolding<SdfAssetPath>()) {
             path = vFile.Get<SdfAssetPath>().GetResolvedPath();
@@ -473,27 +487,36 @@ void Hd_RUZINO_MaterialX::CollectTextures(
             path = vFile.Get<std::string>();
         }
 
-        VtValue sourceColorSpace = netInterface.GetNodeParameterValue(
-            textureNodeName, _tokens->sourceColorSpace);
-
-        bool isSRGB = false;
-        if (sourceColorSpace.IsHolding<std::string>()) {
-            std::string colorSpace = sourceColorSpace.Get<std::string>();
-            if (colorSpace == "srgb_texture") {
-                isSRGB = true;
+        // Hydra's scene index forwards UsdUVTexture's color space on the
+        // file parameter. Older scene delegates can still expose the input.
+        TfToken colorSpace = fileParam.colorSpace;
+        if (colorSpace.IsEmpty()) {
+            const VtValue sourceColorSpace = netInterface.GetNodeParameterValue(
+                textureNodeName, _tokens->sourceColorSpace);
+            if (sourceColorSpace.IsHolding<TfToken>()) {
+                colorSpace = sourceColorSpace.UncheckedGet<TfToken>();
             }
+            else if (sourceColorSpace.IsHolding<std::string>()) {
+                colorSpace = TfToken(sourceColorSpace.UncheckedGet<std::string>());
+            }
+        }
+        auto hioColorSpace = HioImage::Auto;
+        if (colorSpace == _tokens->raw) {
+            hioColorSpace = HioImage::Raw;
+        }
+        else if (
+            colorSpace == _tokens->sRGB ||
+            colorSpace == _tokens->srgb_texture ||
+            colorSpace == _tokens->srgb_rec709_scene) {
+            hioColorSpace = HioImage::SRGB;
         }
 
         texturePaths[textureNodeName.GetString()] = path;
 
-        // Extract the base name for MaterialX node (last component of path)
-        // For example:
-        // "/mesh_0/mtl/brickwall_01_usd/brickwall_01_Metalness/brickwall_01_Metalness"
-        // -> "brickwall_01_Metalness"
-        std::string mxNodeName = texturePath.GetName();
+        const std::string mxNodeName = HdMtlxCreateNameFromPath(texturePath);
 
         spdlog::info(
-            "CollectTextures: Full path='{}', extracted name='{}', file "
+            "CollectTextures: Full path='{}', MaterialX name='{}', file "
             "path='{}'",
             textureNodeName.GetString(),
             mxNodeName,
@@ -508,7 +531,8 @@ void Hd_RUZINO_MaterialX::CollectTextures(
             continue;
         }
 
-        HioImageSharedPtr image = pxr::HioImage::OpenForReading(path);
+        HioImageSharedPtr image =
+            pxr::HioImage::OpenForReading(path, 0, 0, hioColorSpace);
         if (!image) {
             TF_WARN(
                 "Texture '%s': failed to load image from file '%s'.",
@@ -517,11 +541,9 @@ void Hd_RUZINO_MaterialX::CollectTextures(
             continue;
         }
 
-        // Use MaterialX node name (last path component) as key to match
-        // bindlessContext
         textureResources[mxNodeName].filePath = path;
         textureResources[mxNodeName].image = image;
-        textureResources[mxNodeName].isSRGB = isSRGB;
+        textureResources[mxNodeName].isSRGB = image->IsColorSpaceSRGB();
     }
 }
 
@@ -544,7 +566,7 @@ HdMaterialNetwork2Interface Hd_RUZINO_MaterialX::FetchMaterialNetwork(
     return netInterface;
 }
 
-void Hd_RUZINO_MaterialX::MtlxGenerateShader(
+bool Hd_RUZINO_MaterialX::MtlxGenerateShader(
     MaterialX::ElementPtr mtlx_element,
     HdMaterialNetwork2Interface netInterface,
     HdMtlxTexturePrimvarData& hdMtlxData)
@@ -552,7 +574,7 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
     if (!mtlx_element) {
         TF_RUNTIME_ERROR(
             "MaterialX: Null element passed to MtlxGenerateShader");
-        return;
+        return false;
     }
 
     mx::DocumentPtr mtlx_document = mtlx_element->getDocument();
@@ -562,14 +584,17 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
         std::lock_guard<std::mutex> lock(document_mutex);
 
         _UpdateTextureNodes(
-            &netInterface, hdMtlxData.hdTextureNodes, mtlx_document);
+            &netInterface,
+            hdMtlxData.hdTextureNodes,
+            mtlx_document->getNodeGraph(
+                MaterialXNodeGraphName(mtlx_element->getName())));
 
         // The element passed in is already the material element, get its shader
         // node
         mx::NodePtr mxMaterialNode = mtlx_element->asA<mx::Node>();
         if (!mxMaterialNode) {
             TF_RUNTIME_ERROR("MaterialX: Element is not a material node");
-            return;
+            return false;
         }
 
         // Get the shader node connected to this material
@@ -583,7 +608,7 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
 
         if (!mxShaderNode) {
             TF_RUNTIME_ERROR("MaterialX: No shader node found for material");
-            return;
+            return false;
         }
 
         // Use a vector with single element for compatibility with
@@ -641,16 +666,7 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
 
     std::string elementName(element->getNamePath());
 
-    // Use material ID path to create unique names to avoid conflicts
-    // when multiple instances use the same MaterialX but different paths
-    std::string materialIdStr = GetId().GetString();
-    // Replace path separators with underscores to make valid shader name
-    std::replace(materialIdStr.begin(), materialIdStr.end(), '/', '_');
-    // Remove leading underscore
-    if (!materialIdStr.empty() && materialIdStr[0] == '_') {
-        materialIdStr = materialIdStr.substr(1);
-    }
-    material_name = mx::createValidName(materialIdStr);
+    material_name = mtlx_element->getName();
 
     spdlog::info(
         "MaterialX: Generating shader for material '{}' from element '{}'",
@@ -660,17 +676,14 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
     ShaderGenerator& shader_generator_ =
         shader_gen_context_->getShaderGenerator();
 
-    // Clear parameter mappings before generating new shader
-    // (BindlessContext is shared globally, needs to be reset for each material)
-    BindlessContextPtr context =
-        shader_gen_context_->getUserData<BindlessContext>(
-            mx::HW::USER_DATA_BINDING_CONTEXT);
-    if (context) {
-        context->clear_parameter_mappings();
-    }
-
     {
-        std::lock_guard lock(shadergen_mutex);
+        const auto context = shader_gen_context_->getUserData<BindlessContext>(
+            mx::HW::USER_DATA_BINDING_CONTEXT);
+        if (!context) {
+            TF_RUNTIME_ERROR("MaterialX: Failed to get BindlessContext");
+            return false;
+        }
+        context->clear_parameter_mappings();
         try {
             auto shader = shader_generator_.generate(
                 material_name, element, *shader_gen_context_);
@@ -679,34 +692,30 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
                 TF_RUNTIME_ERROR(
                     "MaterialX: Shader generation failed for material '%s'",
                     material_name.c_str());
-                return;
+                return false;
             }
 
-            eval_shader_source = shader->getSourceCode(mx::Stage::PIXEL);
-
-            if (eval_shader_source.empty()) {
+            auto generated_source = shader->getSourceCode(mx::Stage::PIXEL);
+            if (generated_source.empty()) {
                 TF_RUNTIME_ERROR(
                     "MaterialX: Empty shader source generated for material "
                     "'%s'",
                     material_name.c_str());
-                return;
+                return false;
             }
 
+            eval_shader_source = std::move(generated_source);
             spdlog::info(
                 "MaterialX: Generated {} bytes of shader code",
                 eval_shader_source.size());
 
-            BindlessContextPtr context =
-                shader_gen_context_->getUserData<BindlessContext>(
-                    mx::HW::USER_DATA_BINDING_CONTEXT);
-
-            if (!context) {
-                TF_RUNTIME_ERROR("MaterialX: Failed to get BindlessContext");
-                return;
-            }
-
-            get_data_code = context->get_data_code();
+            const auto definition = mxShaderNode->getNodeDef();
+            material_kind = definition
+                                ? material_kind_from_category(
+                                      definition->getNodeString())
+                                : MaterialKind::Fallback;
             material_data = context->get_material_data();
+            opacity_bindings_ = context->opacity_bindings;
             texture_id_locations = context->get_texture_id_locations();
 
             // Cache parameter mappings for incremental updates
@@ -728,9 +737,10 @@ void Hd_RUZINO_MaterialX::MtlxGenerateShader(
                 "MaterialX: Exception during shader generation for '%s': %s",
                 material_name.c_str(),
                 e.what());
-            return;
+            return false;
         }
     }
+    return true;
 }
 
 void Hd_RUZINO_MaterialX::upload_material_data()
@@ -739,6 +749,30 @@ void Hd_RUZINO_MaterialX::upload_material_data()
         material_data_handle->write_data(&material_data);
         material_data_dirty = false;
     }
+}
+
+bool Hd_RUZINO_MaterialX::is_fully_opaque() const
+{
+    if (!opacity_bindings_.opacity) {
+        return false;
+    }
+
+    const auto value = [&](unsigned int location) {
+        return std::bit_cast<float>(material_data.data[location]);
+    };
+    const auto opacity = *opacity_bindings_.opacity;
+    if (material_kind == MaterialKind::UsdPreviewSurface &&
+        opacity_bindings_.threshold) {
+        // At unit opacity both preview modes have unit coverage and shadow
+        // opacity, including the threshold test when it is enabled.
+        const float threshold = value(*opacity_bindings_.threshold);
+        return value(opacity) == 1.0f && std::isfinite(threshold) &&
+               threshold <= 1.0f;
+    }
+    // Standard Surface uses the luminance of its RGB opacity for both tests.
+    return material_kind == MaterialKind::StandardSurface &&
+           value(opacity) == 1.0f && value(opacity + 1) == 1.0f &&
+           value(opacity + 2) == 1.0f;
 }
 
 bool Hd_RUZINO_MaterialX::isEmissive() const
@@ -840,167 +874,107 @@ uint32_t Hd_RUZINO_MaterialX::getEmissionTextureIndex() const
     return 0xffffffffu;
 }
 
-size_t Hd_RUZINO_MaterialX::compute_network_hash(
-    const HdMaterialNetwork2Interface& netInterface)
+namespace {
+
+bool write_bound_parameter(
+    const ParameterMapping& mapping,
+    const VtValue& value,
+    void* destination)
 {
-    // Compute hash of network structure (node types, connections) but not
-    // parameter values
-    std::hash<std::string> hasher;
-    size_t hash_value = 0;
+    auto copy = [&](const void* bytes) {
+        if (destination) {
+            std::memcpy(destination, bytes, mapping.parameterSize);
+        }
+        return true;
+    };
 
-    // Hash all node types
-    TfTokenVector nodeNames = netInterface.GetNodeNames();
-    for (const auto& nodeName : nodeNames) {
-        TfToken nodeType = netInterface.GetNodeType(nodeName);
-        hash_value ^= hasher(nodeType.GetString()) + 0x9e3779b9 +
-                      (hash_value << 6) + (hash_value >> 2);
+    const auto type = mapping.parameterType;
+    if (type == mx::Type::FLOAT && value.IsHolding<float>()) {
+        return copy(&value.UncheckedGet<float>());
     }
+    if ((type == mx::Type::INTEGER || type == mx::Type::BOOLEAN) &&
+        value.IsHolding<int>()) {
+        return copy(&value.UncheckedGet<int>());
+    }
+    if (type == mx::Type::BOOLEAN && value.IsHolding<bool>()) {
+        const int flag = value.UncheckedGet<bool>();
+        return copy(&flag);
+    }
+    if (type == mx::Type::VECTOR2 && value.IsHolding<GfVec2f>()) {
+        return copy(value.UncheckedGet<GfVec2f>().data());
+    }
+    if ((type == mx::Type::VECTOR3 || type == mx::Type::COLOR3) &&
+        value.IsHolding<GfVec3f>()) {
+        return copy(value.UncheckedGet<GfVec3f>().data());
+    }
+    if ((type == mx::Type::VECTOR4 || type == mx::Type::COLOR4) &&
+        value.IsHolding<GfVec4f>()) {
+        return copy(value.UncheckedGet<GfVec4f>().data());
+    }
+    if (type == mx::Type::MATRIX44 && value.IsHolding<GfMatrix4f>()) {
+        return copy(value.UncheckedGet<GfMatrix4f>().data());
+    }
+    return false;
+}
 
-    // Hash all connections (structure) - just check node existence and types
-    // since HdMaterialNetwork2Interface doesn't provide direct connection
-    // queries
-    for (const auto& nodeName : nodeNames) {
-        TfTokenVector paramNames =
-            netInterface.GetAuthoredNodeParameterNames(nodeName);
-        for (const auto& paramName : paramNames) {
-            // Hash parameter names that are present (not values)
-            std::string paramStr =
-                nodeName.GetString() + ":" + paramName.GetString();
-            hash_value ^= hasher(paramStr) + 0x9e3779b9 + (hash_value << 6) +
-                          (hash_value >> 2);
+}  // namespace
+
+size_t Hd_RUZINO_MaterialX::compute_network_hash(
+    const HdMaterialNetwork2Interface& netInterface,
+    const TfToken& surfaceNode) const
+{
+    // The bindless mapping uses terminal input names. Upstream nodes may
+    // share those names, so treat their changes as graph edits.
+    size_t hash = TfHash()(surfaceNode);
+    for (const auto& node : netInterface.GetNodeNames()) {
+        hash = TfHash::Combine(hash, node, netInterface.GetNodeType(node));
+
+        for (const auto& input : netInterface.GetNodeInputConnectionNames(node)) {
+            hash = TfHash::Combine(hash, input);
+            for (const auto& connection :
+                 netInterface.GetNodeInputConnection(node, input)) {
+                hash = TfHash::Combine(
+                    hash, connection.upstreamNodeName,
+                    connection.upstreamOutputName);
+            }
+        }
+
+        for (const auto& param : netInterface.GetAuthoredNodeParameterNames(node)) {
+            const VtValue value = netInterface.GetNodeParameterValue(node, param);
+            hash = TfHash::Combine(hash, param, value.GetTypeName());
+
+            const auto mapping = cached_parameter_mappings.find(param.GetString());
+            if (node == surfaceNode && mapping != cached_parameter_mappings.end() &&
+                write_bound_parameter(mapping->second, value, nullptr)) {
+                continue;
+            }
+            hash = value.CanHash()
+                       ? TfHash::Combine(hash, value.GetHash())
+                       : TfHash::Combine(hash, TfStringify(value));
         }
     }
-
-    return hash_value;
+    return hash;
 }
 
 void Hd_RUZINO_MaterialX::update_parameters_incremental(
     const HdMaterialNetwork2Interface& netInterface,
-    HdMtlxTexturePrimvarData& hdMtlxData)
+    const TfToken& surfaceNode)
 {
-    if (cached_parameter_mappings.empty()) {
-        spdlog::warn(
-            "MaterialX: No cached parameter mappings for material '{}', cannot "
-            "do incremental update",
-            GetId().GetText());
-        return;
-    }
-
-    spdlog::info(
-        "MaterialX: Updating {} parameter mappings for material '{}'",
-        cached_parameter_mappings.size(),
-        GetId().GetText());
-
-    // Get all nodes for parameter queries
-    TfTokenVector nodeNames = netInterface.GetNodeNames();
-
-    int updated_count = 0;
-    for (const auto& nodeName : nodeNames) {
-        // Get all parameters for this node
-        TfTokenVector paramNames =
-            netInterface.GetAuthoredNodeParameterNames(nodeName);
-
-        for (const auto& paramName : paramNames) {
-            // O(1) lookup in cached mappings
-            auto it = cached_parameter_mappings.find(paramName.GetString());
-            if (it == cached_parameter_mappings.end()) {
-                continue;  // Not a parameter we're tracking
-            }
-
-            const ParameterMapping& mapping = it->second;
-            VtValue paramValue =
-                netInterface.GetNodeParameterValue(nodeName, paramName);
-
-            if (paramValue.IsEmpty()) {
-                continue;
-            }
-
-            // Update material_data based on parameter type
-            using namespace MaterialX;
-            if (mapping.parameterType == Type::FLOAT) {
-                float val = paramValue.Get<float>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    &val,
-                    sizeof(float));
-                updated_count++;
-            }
-            else if (
-                mapping.parameterType == Type::INTEGER ||
-                mapping.parameterType == Type::BOOLEAN) {
-                int val = paramValue.Get<int>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    &val,
-                    sizeof(int));
-                updated_count++;
-            }
-            else if (mapping.parameterType == Type::VECTOR2) {
-                GfVec2f val = paramValue.Get<GfVec2f>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    val.data(),
-                    sizeof(float) * 2);
-                updated_count++;
-            }
-            else if (mapping.parameterType == Type::VECTOR3) {
-                GfVec3f val = paramValue.Get<GfVec3f>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    val.data(),
-                    sizeof(float) * 3);
-                updated_count++;
-            }
-            else if (mapping.parameterType == Type::VECTOR4) {
-                GfVec4f val = paramValue.Get<GfVec4f>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    val.data(),
-                    sizeof(float) * 4);
-                updated_count++;
-            }
-            else if (mapping.parameterType == Type::COLOR3) {
-                GfVec3f val = paramValue.Get<GfVec3f>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    val.data(),
-                    sizeof(float) * 3);
-                updated_count++;
-            }
-            else if (mapping.parameterType == Type::COLOR4) {
-                GfVec4f val = paramValue.Get<GfVec4f>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    val.data(),
-                    sizeof(float) * 4);
-                updated_count++;
-            }
-            else if (mapping.parameterType == Type::MATRIX44) {
-                GfMatrix4f val = paramValue.Get<GfMatrix4f>();
-                memcpy(
-                    &material_data.data[mapping.dataLocation],
-                    val.data(),
-                    sizeof(float) * 16);
-                updated_count++;
-            }
+    bool updated = false;
+    for (const auto& param :
+         netInterface.GetAuthoredNodeParameterNames(surfaceNode)) {
+        const auto mapping = cached_parameter_mappings.find(param.GetString());
+        if (mapping == cached_parameter_mappings.end()) {
+            continue;
         }
+        const auto& entry = mapping->second;
+        const VtValue value = netInterface.GetNodeParameterValue(surfaceNode, param);
+        updated |= write_bound_parameter(
+            entry, value, &material_data.data[entry.dataLocation]);
     }
 
-    // Upload updated data to GPU
-    if (updated_count > 0) {
+    if (updated) {
         material_data_handle->write_data(&material_data);
-        spdlog::info(
-            "MaterialX: Incremental update wrote {} parameters to GPU for "
-            "material '{}'",
-            updated_count,
-            GetId().GetText());
-    }
-    else {
-        spdlog::info(
-            "MaterialX: Incremental parameter update completed - {} parameters "
-            "checked for material '{}'",
-            updated_count,
-            GetId().GetText());
     }
 }
 

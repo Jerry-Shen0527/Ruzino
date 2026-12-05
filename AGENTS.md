@@ -93,6 +93,9 @@ python scripts/run_all_tests.py rhi_test        # filter by name
 - C++ tests: `Binaries/Release/*_test.exe`, 300s timeout each.
 - Exit code 0 = all pass, 1 = any failure; failures print their last 50 lines.
 
+For agent-run rendering tests and benchmarks, set `PXR_WORK_THREAD_LIMIT=16`
+in the test process environment before launching the renderer.
+
 ### Test output layout
 
 All test/render/diagnostic artifacts go to `Binaries/<Build>/test_output/<feature>/`
@@ -181,8 +184,9 @@ Per-frame accumulation across ticks is driven by the **simulation-zone feedback 
   static-blueprints pitfall below). `NodeEditorWidgetBase::nodes_drawn_hook`
   is the seam for measuring node geometry inside the editor scope.
 - **blueprints is a SHARED library (deliberate).** The node-editor keeps a
-  process-wide "current editor" pointer (`s_Editor` in
-  imgui_node_editor_api.cpp), exactly like imgui's current context. This
+  process-wide "current editor" pointer (`s_Editor` in the upstream
+  imgui_node_editor_api.cpp), exactly like imgui's current context. The SDK
+  archive is linked once, into blueprints. This
   does NOT limit editor COUNT — `ed::CreateEditor()` contexts are
   per-widget and unlimited (render graph, geometry graph, MaterialX
   editor coexist; each widget calls `SetCurrentEditor(its own)` in its
@@ -194,17 +198,15 @@ Per-frame accumulation across ticks is driven by the **simulation-zone feedback 
   `GetCurrentZoom` read freed memory. `node_ui_test`'s phase 1 asserts
   `ed::GetCurrentEditor() != nullptr` from the exe while a DLL-side widget
   is alive — that fails if anyone flips blueprints back to STATIC.
-  Export macros: `IMGUI_NODE_EDITOR_API`/`BLUEPRINTS_API` (api.h, gated by
-  BUILD_BLUEPRINTS_MODULE which AddLibrary.cmake defines). DLL-side seams
-  that remain useful regardless: `NodeEditorWidgetBase::nodes_drawn_hook`,
-  `create_canvas_zoom_probe_widget`.
+  Export macros: `IMGUI_NODE_EDITOR_API`/`BLUEPRINTS_API`. The SDK build
+  exports upstream symbols and the blueprints header imports them.
+  The ID adapter and the widget's storage callbacks use upstream public APIs.
 - `NodeTree::add_node` with an unregistered id used to install a node
   with null typeinfo and crash in `Node::refresh_node` — it now logs and
   returns nullptr (regression-tested in node_ui_test). Runtime `add_node`
   on a live tree is otherwise safe — the tree executor is synchronous.
-- `NodeEditorWidgetBase`'s destructor resets the current editor after
-  `DestroyEditor` (which itself does not reset it; the dangling pointer
-  made `GetCurrentZoom` read freed memory).
+- Upstream `DestroyEditor` clears the current editor when that context is
+  destroyed. Other live contexts stay available.
 - The nvrhi backend runs ImGui 1.92's dynamic-texture path
   (`RendererHasTextures`, see `ProcessTextureRequests` in
   `imgui_nvrhi.cpp`): glyphs rasterize on demand, so fonts (incl. the merged

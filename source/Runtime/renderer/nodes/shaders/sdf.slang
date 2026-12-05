@@ -1,5 +1,5 @@
 #define PNANOVDB_HLSL
-#include "PNanoVDB.h"
+#include "nanovdb/PNanoVDB.h"
 #include "utils/random.slangh"
 #include "utils/ray.slang"
 

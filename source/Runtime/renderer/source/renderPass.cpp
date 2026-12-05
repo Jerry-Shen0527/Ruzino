@@ -53,6 +53,11 @@ Hd_RUZINO_RenderPass::~Hd_RUZINO_RenderPass()
     std::cout << "Destroying renderPass" << std::endl;
 }
 
+void Hd_RUZINO_RenderPass::_Sync()
+{
+    _renderer->PrewarmPathTracing();
+}
+
 static GfRect2i _GetDataWindow(
     const HdRenderPassStateSharedPtr& renderPassState)
 {
@@ -78,6 +83,10 @@ void Hd_RUZINO_RenderPass::_Execute(
 
     // Likewise the render settings.
     HdRenderDelegate* renderDelegate = GetRenderIndex()->GetRenderDelegate();
+    static const TfToken synchronousRenderSetting("RuzinoSynchronousRender");
+    const bool synchronousRender =
+        renderDelegate->GetRenderSetting(synchronousRenderSetting)
+            .GetWithDefault<bool>(false);
     int currentSettingsVersion = renderDelegate->GetRenderSettingsVersion();
     if (_lastSettingsVersion != currentSettingsVersion) {
         _renderThread->StopRender();
@@ -125,12 +134,17 @@ void Hd_RUZINO_RenderPass::_Execute(
     }
 
     TF_VERIFY(!_aovBindings.empty(), "No aov bindings to render into");
-    // Only start a new render if something in the scene has changed.
-    if (needStartRender) {
+    if (synchronousRender || needStartRender) {
         _renderer->MarkAovBuffersUnconverged();
         _renderer->Clear();
-        _renderThread->StartRender();
-        //_renderer->Render(nullptr);
+        if (synchronousRender) {
+            // Complete the render callback before the host waits for GPU
+            // completion or collects shared command-list resources.
+            _renderer->Render(nullptr);
+        }
+        else {
+            _renderThread->StartRender();
+        }
     }
 }
 

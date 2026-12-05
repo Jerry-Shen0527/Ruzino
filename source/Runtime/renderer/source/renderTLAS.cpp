@@ -1,6 +1,7 @@
 #include "renderTLAS.h"
 
 #include "RHI/rhi.hpp"
+#include "path_tracing_pipeline.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 
@@ -30,9 +31,14 @@ nvrhi::rt::IAccelStruct* Hd_RUZINO_RenderInstanceCollection::get_tlas()
     if (rt_instance_pool.take_pending_changes()) {
         require_rebuild_tlas = true;
     }
-    if (require_rebuild_tlas) {
-        rebuild_tlas();
-        require_rebuild_tlas = false;
+    if (require_rebuild_tlas.exchange(false)) {
+        try {
+            rebuild_tlas();
+        }
+        catch (...) {
+            require_rebuild_tlas = true;
+            throw;
+        }
     }
 
     return TLAS;

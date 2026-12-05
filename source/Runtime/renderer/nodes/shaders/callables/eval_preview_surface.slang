@@ -2,6 +2,7 @@ import callable_data;
 import Scene.MaterialParams;
 import Scene.MaterialParamsBuffer;
 import Scene.UsdPreviewSurface;
+import Scene.UsdPreviewSurfaceOpacity;
 import utils.Spectrum;
 
 // Preview Surface evaluation
@@ -57,38 +58,22 @@ void eval_preview_surface(inout EvalCallableData data)
 
     data.color = Spectrum(bsdf_result.color);
 
-    // bsdf_pdf(L) for MIS balance heuristic on the NEE path.
-    data.bsdfPdfForLightDir = eval_preview_surface_pdf(
-        vd, data.V, data.L, data.eta_flipped, params.diffuseColor,
-        params.metallic, params.roughness, params.ior);
+    float transmission = usd_preview_surface_opacity(
+        params.opacity, params.opacityMode, params.opacityThreshold).transmission;
+    PreviewSurfaceSampling sampling = preview_surface_sampling(
+        vd, data.V, params.diffuseColor, params.useSpecularWorkflow != 0,
+        params.specularColor, params.metallic, params.roughness,
+        params.clearcoat, params.clearcoatRoughness, params.ior, params.normal,
+        transmission, data.eta_flipped);
+    data.bsdfPdfForLightDir = eval_preview_surface_pdf(sampling, data.L);
 
-    // Emitted radiance Le for UsdPreviewSurface = emissiveColor (already
-    // texture-resolved by the fetch callable). The main loop accumulates this
-    // when a BSDF-sampled ray hits an emissive mesh surface.
     data.emissionLe = Spectrum(params.emissiveColor);
-
-    // Sample the BSDF for next direction
     data.sampledDir = sample_preview_surface(
-        vd,
-        data.V,
-        params.diffuseColor,
-        params.emissiveColor,
-        params.useSpecularWorkflow,
-        params.specularColor,
-        params.metallic,
-        params.roughness,
-        params.clearcoat,
-        params.clearcoatRoughness,
-        params.opacity,
-        params.opacityMode,
-        params.opacityThreshold,
-        params.ior,
-        params.normal,
-        params.displacement,
-        params.occlusion,
-        data.eta_flipped,
-        data.seed,
-        data.pdf);
+        sampling, data.seed, data.pdf, data.sampledDelta);
+    if (data.sampledDelta) {
+        data.throughput = Spectrum(sampling.transmission_throughput);
+        return;
+    }
 
     // Evaluate BSDF again with sampled direction to get throughput
     surfaceshader weight_result = surfaceshader(float3(0.0), float3(0.0));

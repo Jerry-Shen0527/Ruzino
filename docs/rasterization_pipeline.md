@@ -116,10 +116,9 @@ G-Buffer texture `register(t3/t4/t5)` 冲突 → root signature overlap。
 8. **`get_output_texture()` 硬编码 16B/像素**:只支持 RGBA32_FLOAT。
    RGBA16_FLOAT 会 segfault。所有需要 readback 的 render target 用 RGBA32_FLOAT。
 9. **`hd_RUZINO.dll` / 节点 DLL 锁**:重建前要 kill 占用 DLL 的 python 进程。
-10. **DistantLight `dirW` = 变换矩阵的 Z 轴**(`light.cpp:275` 取 `transform.GetRow(2)`)。
-    默认恒等变换 → `dirW=(0,0,1)` → `-dirW=(0,0,-1)` 指向远离相机 → 朝相机的
-    表面永远 `NdotL<0` 全黑。要让光从相机侧照来,必须旋转使 `dirW.Z < 0`。
-    调试方法:在 deferred CS 里把 `NdotL`/`L.z`/`N.z` 编码进输出通道读回。
+10. **DistantLight 的局部 -Z 轴指向光线传播方向**。默认恒等变换下
+    `dirW=(0,0,-1)`，着色时用 `L=-dirW=(0,0,1)` 指向光源。
+    可把 `NdotL`、`L.z` 和 `N.z` 编码进 deferred CS 输出进行调试。
 11. **USD 灯光的 `intensity` 必须写 `inputs:intensity`**:少了 `inputs:` 前缀
     属性被 schema 忽略,fallback 到 `UsdLuxDistantLight` 默认值 **50000**
     (近似太阳)。`float intensity = 1.0` 会静默变成 50000 → 渲染全白。

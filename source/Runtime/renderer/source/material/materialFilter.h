@@ -12,13 +12,6 @@ namespace mx = MaterialX;
 
 TfToken _FixSingleType(TfToken const& nodeType);
 
-bool _FindGraphAndNodeByName(
-    mx::DocumentPtr const& mxDoc,
-    std::string const& mxNodeGraphName,
-    std::string const& mxNodeName,
-    mx::NodeGraphPtr* mxNodeGraph,
-    mx::NodePtr* mxNode);
-
 // Get the Hydra equivalent for the given MaterialX input value
 TfToken _GetHdWrapString(
     TfToken const& hdTextureNodeName,
@@ -52,7 +45,7 @@ TfToken _GetColorSpace(
 void _UpdateTextureNodes(
     HdMaterialNetworkInterface* netInterface,
     std::set<SdfPath> const& hdTextureNodePaths,
-    mx::DocumentPtr const& mxDoc);
+    mx::NodeGraphPtr const& mxNodeGraph);
 
 void _FixNodeTypes(HdMaterialNetwork2Interface* netInterface);
 

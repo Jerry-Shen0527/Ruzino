@@ -8,6 +8,7 @@
 #include <MaterialXGenShader/Nodes/CompoundNode.h>
 
 #include "api.h"
+#include "material/material_kind.h"
 
 MATERIALX_NAMESPACE_BEGIN
 
@@ -15,6 +16,10 @@ MATERIALX_NAMESPACE_BEGIN
 class HD_RUZINO_API ClosureCompoundNodeSlang : public CompoundNode {
    public:
     static ShaderNodeImplPtr create();
+
+    void initialize(
+        const InterfaceElement& element,
+        GenContext& context) override;
 
     void addClassification(ShaderNode& node) const override;
 
@@ -32,8 +37,10 @@ class HD_RUZINO_API ClosureCompoundNodeSlang : public CompoundNode {
     void emitOpacityFetchFunctionDefinition(
         const ShaderNode& node,
         GenContext& context,
-        ShaderStage& stage,
-        bool isUsdPreviewSurface) const;
+        ShaderStage& stage) const;
+
+   private:
+    Ruzino::MaterialKind material_kind_ = Ruzino::MaterialKind::Fallback;
 };
 
 MATERIALX_NAMESPACE_END

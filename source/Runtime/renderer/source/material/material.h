@@ -2,6 +2,7 @@
 
 #include "GPUContext/program_vars.hpp"
 #include "api.h"
+#include "material_kind.h"
 #include "pxr/imaging/hd/material.h"
 #include "pxr/imaging/hd/materialNetwork2Interface.h"
 #include "pxr/imaging/hdMtlx/hdMtlx.h"
@@ -40,6 +41,11 @@ class HD_RUZINO_API Hd_RUZINO_Material : public HdMaterial {
     }
 
     unsigned GetMaterialLocation() const;
+
+    MaterialKind GetMaterialKind() const
+    {
+        return has_valid_shader ? MaterialKind::Fallback : material_kind;
+    }
 
     std::string GetShader(const ShaderFactory& factory);
 
@@ -97,6 +103,8 @@ class HD_RUZINO_API Hd_RUZINO_Material : public HdMaterial {
     }
 
    protected:
+    void set_material_flags(uint32_t flags);
+
     HdMaterialNetwork2 surfaceNetwork;
 
     std::string eval_shader_source;
@@ -104,6 +112,7 @@ class HD_RUZINO_API Hd_RUZINO_Material : public HdMaterial {
     std::string final_shader_source;
 
     bool shader_ready = false;
+    MaterialKind material_kind = MaterialKind::Fallback;
 
     std::unordered_map<std::string, std::string> texturePaths;
     ProgramHandle final_program;
@@ -129,9 +138,7 @@ class HD_RUZINO_API Hd_RUZINO_Material : public HdMaterial {
     MaterialDataBlob material_data;
 
     std::string slang_source_code_main;
-    static std::string slang_source_code_template;
     static std::string eval_source_code_fallback;
-    static std::mutex texture_mutex;
     static std::mutex material_data_handle_mutex;
 
     uint32_t shader_generation = 0;  // Incremented when shader is regenerated
@@ -140,6 +147,10 @@ class HD_RUZINO_API Hd_RUZINO_Material : public HdMaterial {
     std::string shader_path;
     bool has_valid_shader =
         false;  // True only if shader_path points to a valid file
+
+   private:
+    void write_material_header();
+    uint32_t material_flags_ = 0;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

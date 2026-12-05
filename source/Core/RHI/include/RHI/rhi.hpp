@@ -48,6 +48,14 @@ load_texture(
     const void* data,
     nvrhi::ICommandList* command_list = nullptr);
 
+// Allocate a texture and fill its staging resource. Queue submission is separate.
+RHI_API std::tuple<nvrhi::TextureHandle, nvrhi::StagingTextureHandle>
+prepare_texture_upload(const nvrhi::TextureDesc& desc, const void* data);
+RHI_API void submit_texture_upload(
+    nvrhi::ITexture* texture,
+    nvrhi::IStagingTexture* staging,
+    nvrhi::ICommandList* command_list = nullptr);
+
 RHI_API void write_texture(
     nvrhi::ITexture* texture,
     nvrhi::IStagingTexture* staging,

@@ -14,7 +14,7 @@
 
 MATERIALX_NAMESPACE_BEGIN
 
-class SlangShaderGenerator;
+class RuzinoSlangShaderGenerator;
 
 /// LightCompound node implementation for SLANG
 class HD_RUZINO_API LightCompoundNodeSlang : public CompoundNode {
@@ -22,8 +22,6 @@ class HD_RUZINO_API LightCompoundNodeSlang : public CompoundNode {
     LightCompoundNodeSlang();
 
     static ShaderNodeImplPtr create();
-
-    const string& getTarget() const override;
 
     void initialize(const InterfaceElement& element, GenContext& context)
         override;

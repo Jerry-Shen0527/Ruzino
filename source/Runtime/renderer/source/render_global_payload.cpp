@@ -32,6 +32,21 @@ static std::string resolve_mtlx_library_path()
     return cached;
 }
 
+static void configure_renderer_shader_paths(ShaderFactory& shader_factory)
+{
+    const auto shaders =
+        SlangShaderCompiler::get_shader_dir(ShaderDirType::Renderer);
+    shader_factory.set_search_path(shaders.string());
+    auto shader_headers = shaders;
+    if (!std::filesystem::exists(shaders / "nanovdb" / "PNanoVDB.h")) {
+        const auto sdk = SlangShaderCompiler::find_root(".") / "SDK";
+        shader_headers = sdk / "ShaderHeaders";
+        shader_factory.add_search_path(shader_headers.string());
+    }
+    shader_factory.add_search_path((shader_headers / "FidelityFX/gpu").string());
+    shader_factory.add_search_path(resolve_mtlx_library_path());
+}
+
 RenderGlobalPayload::RenderGlobalPayload()
 {
 }
@@ -47,9 +62,7 @@ RenderGlobalPayload::RenderGlobalPayload(
       nvrhi_device(nvrhi_device),
       shader_factory(&resource_allocator)
 {
-    shader_factory.set_search_path(
-        SlangShaderCompiler::get_shader_dir(ShaderDirType::Renderer).string());
-    shader_factory.add_search_path(resolve_mtlx_library_path());
+    configure_renderer_shader_paths(shader_factory);
     resource_allocator.device = RHI::get_device();
     resource_allocator.shader_factory = &shader_factory;
 }
@@ -62,9 +75,7 @@ RenderGlobalPayload::RenderGlobalPayload(const RenderGlobalPayload& rhs)
       node_profiler(rhs.node_profiler),
       shader_factory(&resource_allocator)
 {
-    shader_factory.set_search_path(
-        SlangShaderCompiler::get_shader_dir(ShaderDirType::Renderer).string());
-    shader_factory.add_search_path(resolve_mtlx_library_path());
+    configure_renderer_shader_paths(shader_factory);
 
     resource_allocator.device = nvrhi_device;
     resource_allocator.shader_factory = &shader_factory;
@@ -80,9 +91,7 @@ RenderGlobalPayload& RenderGlobalPayload::operator=(
     node_profiler = rhs.node_profiler;
     shader_factory = ShaderFactory(&resource_allocator);
 
-    shader_factory.set_search_path(
-        SlangShaderCompiler::get_shader_dir(ShaderDirType::Renderer).string());
-    shader_factory.add_search_path(resolve_mtlx_library_path());
+    configure_renderer_shader_paths(shader_factory);
 
     resource_allocator.device = nvrhi_device;
     resource_allocator.shader_factory = &shader_factory;

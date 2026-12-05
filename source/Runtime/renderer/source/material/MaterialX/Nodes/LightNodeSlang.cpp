@@ -45,8 +45,8 @@ void LightNodeSlang::createVariables(
         "direction",
         Value::createValue<Vector3>(Vector3(0.0f, 1.0f, 0.0f)));
 
-    const SlangShaderGenerator& shadergen =
-        static_cast<const SlangShaderGenerator&>(context.getShaderGenerator());
+    const RuzinoSlangShaderGenerator& shadergen =
+        static_cast<const RuzinoSlangShaderGenerator&>(context.getShaderGenerator());
     shadergen.addStageLightingUniforms(context, ps);
 }
 
@@ -57,8 +57,8 @@ void LightNodeSlang::emitFunctionCall(
 {
     DEFINE_SHADER_STAGE(stage, Stage::PIXEL)
     {
-        const SlangShaderGenerator& shadergen =
-            static_cast<const SlangShaderGenerator&>(
+        const RuzinoSlangShaderGenerator& shadergen =
+            static_cast<const RuzinoSlangShaderGenerator&>(
                 context.getShaderGenerator());
 
         shadergen.emitBlock(

@@ -2,9 +2,43 @@
 
 #include "GUI/text_editor_widget.hpp"
 #include "imgui.h"
-#include "text_editor_widget.h"
+
+#include <ImGuiColorTextEdit/TextEditor.h>
 
 RUZINO_NAMESPACE_OPEN_SCOPE
+
+namespace {
+const TextEditor::LanguageDefinition& xml_language_definition()
+{
+    static const auto definition = [] {
+        using Palette = TextEditor::PaletteIndex;
+        TextEditor::LanguageDefinition xml;
+        xml.mName = "XML";
+        xml.mCommentStart = "<!--";
+        xml.mCommentEnd = "-->";
+        xml.mKeywords = {
+            "xml", "version", "encoding", "standalone", "DOCTYPE",
+            "ELEMENT", "ATTLIST", "ENTITY", "NOTATION",
+        };
+        for (const auto* entity : {
+                 "lt", "gt", "amp", "quot", "apos", "nbsp", "copy", "reg", "trade",
+             }) {
+            TextEditor::Identifier identifier;
+            identifier.mDeclaration = "XML Entity";
+            xml.mIdentifiers.emplace(entity, identifier);
+        }
+        xml.mTokenRegexStrings = {
+            { R"xml("[^"]*")xml", Palette::String },
+            { R"('[^']*')", Palette::String },
+            { R"([+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?)", Palette::Number },
+            { R"([a-zA-Z_:][-a-zA-Z0-9_:.]*)", Palette::Identifier },
+            { R"([<>/=?!])", Palette::Punctuation },
+        };
+        return xml;
+    }();
+    return definition;
+}
+}  // namespace
 
 TextEditorWidget::TextEditorWidget(const std::string& title)
     : title_(title),
@@ -136,8 +170,7 @@ void TextEditorWidget::SetLanguage(Language lang)
                 TextEditor::LanguageDefinition::Lua());
             break;
         case Language::XML:
-            editor_->SetLanguageDefinition(
-                TextEditor::LanguageDefinition::XML());
+            editor_->SetLanguageDefinition(xml_language_definition());
             break;
     }
 }

@@ -800,9 +800,9 @@ void ShaderFactory::SlangCompile(
                     .parent_path()
                     .parent_path() /
                 "resources" / "nvapi",
-            // External folder
+            // Source checkout with a deployed SDK
             // shader_search_path is: .../source/Runtime/renderer/nodes/shaders/
-            // we need: .../external/nvapi
+            // we need: .../SDK/NVAPI/include
             std::filesystem::path(shader_search_path)
                     .parent_path()
                     .parent_path()
@@ -810,7 +810,7 @@ void ShaderFactory::SlangCompile(
                     .parent_path()
                     .parent_path()
                     .parent_path() /
-                "external" / "nvapi"
+                "SDK" / "NVAPI" / "include"
         };
 
         for (const auto& nvapi_path : potential_nvapi_paths) {
@@ -1184,8 +1184,8 @@ std::string ShaderFactory::get_cache_filename(
     return ss.str() + extension;
 }
 
-// Walks one shader search directory and returns the newest mtime among
-// shader source files (.slang/.slangh/.hlsl/.glsl), folded into `latest`.
+// Walks one shader search directory and returns the newest shader source or
+// module modification time, folded into `latest`.
 static long long walk_shader_sources(const std::string& dir, long long latest)
 {
     namespace fs = std::filesystem;
@@ -1205,7 +1205,7 @@ static long long walk_shader_sources(const std::string& dir, long long latest)
         }
         const std::string ext = it->path().extension().string();
         if (ext != ".slang" && ext != ".slangh" && ext != ".hlsl" &&
-            ext != ".glsl") {
+            ext != ".glsl" && ext != ".slang-module") {
             continue;
         }
         auto t = fs::last_write_time(it->path(), ec).time_since_epoch().count();

@@ -54,10 +54,10 @@ void SurfaceNodeSlang::createVariables(
     addStageUniform(
         HW::PRIVATE_UNIFORMS, Type::VECTOR3, HW::T_VIEW_POSITION, ps);
 
-    const SlangShaderGenerator& shadergen =
-        static_cast<const SlangShaderGenerator&>(context.getShaderGenerator());
+    const RuzinoSlangShaderGenerator& shadergen =
+        static_cast<const RuzinoSlangShaderGenerator&>(context.getShaderGenerator());
     // Note: addStageLightingUniforms method might not exist in
-    // SlangShaderGenerator If this causes compilation errors, remove this line
+    // RuzinoSlangShaderGenerator If this causes compilation errors, remove this line
     // as it's GLSL-specific shadergen.addStageLightingUniforms(context, ps);
 }
 
@@ -66,8 +66,8 @@ void SurfaceNodeSlang::emitFunctionCall(
     GenContext& context,
     ShaderStage& stage) const
 {
-    const SlangShaderGenerator& shadergen =
-        static_cast<const SlangShaderGenerator&>(context.getShaderGenerator());
+    const RuzinoSlangShaderGenerator& shadergen =
+        static_cast<const RuzinoSlangShaderGenerator&>(context.getShaderGenerator());
 
     DEFINE_SHADER_STAGE(stage, Stage::VERTEX)
     {
@@ -300,8 +300,8 @@ void SurfaceNodeSlang::emitLightLoop(
     // Generate Light loop if requested
     //
     if (context.getOptions().hwMaxActiveLightSources > 0) {
-        const SlangShaderGenerator& shadergen =
-            static_cast<const SlangShaderGenerator&>(
+        const RuzinoSlangShaderGenerator& shadergen =
+            static_cast<const RuzinoSlangShaderGenerator&>(
                 context.getShaderGenerator());
         const VariableBlock& vertexData = stage.getInputBlock(HW::VERTEX_DATA);
         const string prefix = shadergen.getVertexDataPrefix(vertexData);

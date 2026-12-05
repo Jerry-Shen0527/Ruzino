@@ -144,7 +144,9 @@ void Hd_RUZINO_Mesh::_UpdatePrimvarSources(
                         sceneDelegate, id, pv.name, &pvValue)) {
                     pvValue = GetPrimvar(sceneDelegate, pv.name);
                 }
-                _primvarSourceMap[pv.name] = { pvValue, pv.interpolation };
+                _primvarSourceMap[pv.name] = {
+                    pvValue, pv.interpolation, pv.role
+                };
             }
         }
         return;
@@ -156,11 +158,41 @@ void Hd_RUZINO_Mesh::_UpdatePrimvarSources(
             if (HdChangeTracker::IsPrimvarDirty(dirtyBits, id, pv.name) &&
                 pv.name != HdTokens->points) {
                 _primvarSourceMap[pv.name] = {
-                    GetPrimvar(sceneDelegate, pv.name), interp
+                    GetPrimvar(sceneDelegate, pv.name), interp, pv.role
                 };
             }
         }
     }
+}
+
+const Hd_RUZINO_Mesh::PrimvarSource*
+Hd_RUZINO_Mesh::_FindTextureCoordinates() const
+{
+    const auto usable = [](const PrimvarSource& source) {
+        return source.data.IsHolding<VtVec2fArray>() &&
+               !source.data.UncheckedGet<VtVec2fArray>().empty();
+    };
+    static const TfToken preferred[] = {
+        TfToken("st"), TfToken("UVMap"), TfToken("map1")
+    };
+    for (const auto& name : preferred) {
+        auto it = _primvarSourceMap.find(name);
+        if (it != _primvarSourceMap.end() && usable(it->second)) {
+            return &it->second;
+        }
+    }
+
+    const PrimvarSource* candidate = nullptr;
+    for (const auto& [name, source] : _primvarSourceMap) {
+        if (source.role == HdPrimvarRoleTokens->textureCoordinate &&
+            usable(source)) {
+            if (candidate) {
+                return nullptr;
+            }
+            candidate = &source;
+        }
+    }
+    return candidate;
 }
 
 void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
@@ -203,16 +235,10 @@ void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
 
     VtVec2fArray texcoords;
     InterpolationType texCrdInterpolation = InterpolationType::Vertex;
-    for (auto pv : _primvarSourceMap) {
-        if (pv.first == pxr::TfToken("UVMap") ||
-            pv.first == pxr::TfToken("st")) {
-            texcoords = pv.second.data.Get<VtVec2fArray>();
-            if (pv.second.interpolation == HdInterpolationFaceVarying) {
-                texCrdInterpolation = InterpolationType::FaceVarying;
-            }
-            else {
-                texCrdInterpolation = InterpolationType::Vertex;
-            }
+    if (const auto* uv = _FindTextureCoordinates()) {
+        texcoords = uv->data.UncheckedGet<VtVec2fArray>();
+        if (uv->interpolation == HdInterpolationFaceVarying) {
+            texCrdInterpolation = InterpolationType::FaceVarying;
         }
     }
 
@@ -295,11 +321,8 @@ void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
             subset_mat_id_offset);
     }
 
-    copy_commandlist->close();
-
     {
         std::lock_guard lock(execution_launch_mutex);
-        device->executeCommandList(copy_commandlist);
 
         nvrhi::rt::AccelStructDesc blas_desc;
         nvrhi::rt::GeometryDesc geometry_desc;
@@ -319,12 +342,11 @@ void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
         blas_desc.isTopLevel = false;
         BLAS = device->createAccelStruct(blas_desc);
 
-        copy_commandlist->open();
         nvrhi::utils::BuildBottomLevelAccelStruct(
             copy_commandlist, BLAS, blas_desc);
         copy_commandlist->close();
         device->executeCommandList(copy_commandlist);
-        device->waitForIdle();
+        render_param->mesh_uploads_pending.store(true);
 
         descriptor_handle = descriptor_table->CreateDescriptorHandle(
             nvrhi::BindingSetItem::RawBuffer_SRV(0, vertexBuffer.Get()));
@@ -657,15 +679,38 @@ void Hd_RUZINO_Mesh::Sync(
         }
     }
 
-    if (!points.empty()) {
-        if (HdChangeTracker::IsPrimvarDirty(
-                *dirtyBits, id, HdTokens->normals) ||
-            HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->widths) ||
-            HdChangeTracker::IsPrimvarDirty(
-                *dirtyBits, id, HdTokens->primvar)) {
-            _UpdatePrimvarSources(sceneDelegate, *dirtyBits, renderParam);
-        }
+    if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->normals) ||
+        HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->widths) ||
+        HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->primvar)) {
+        _UpdatePrimvarSources(sceneDelegate, *dirtyBits, renderParam);
+    }
 
+    // UsdSkel supplies points through an external computation rather than
+    // the ordinary points primvar. Evaluate before the empty-points gate and
+    // before normals/tangents, then use the result as the GPU vertex source.
+    // Read ordinary primvars first so they cannot overwrite computed normals.
+    const TfTokenVector computedPrimvars =
+        _UpdateComputedPrimvarSources(sceneDelegate, *dirtyBits);
+    for (const TfToken& name : computedPrimvars) {
+        if (name == HdTokens->points) {
+            const VtValue& value = _primvarSourceMap[name].data;
+            if (value.IsHolding<VtVec3fArray>()) {
+                points = value.UncheckedGet<VtVec3fArray>();
+                _normalsValid = false;
+                requires_rebuild_blas = true;
+                requires_rebuild_tlas = true;
+            }
+        }
+        else if (name == HdTokens->normals) {
+            _normalsValid = false;
+            // Normals share the vertex buffer; rebuilding also refreshes the
+            // instance's mesh descriptor and acceleration-structure address.
+            requires_rebuild_blas = true;
+            requires_rebuild_tlas = true;
+        }
+    }
+
+    if (!points.empty()) {
         // Gprim topology was produced by the tessellation branch above.
         if (!is_gprim && HdChangeTracker::IsTopologyDirty(*dirtyBits, id)) {
             // Hydra 2.0 direct read (mesh schema + geom subset children)
@@ -1009,13 +1054,9 @@ void Hd_RUZINO_Mesh::Sync(
             // Get texture coordinates from primvar map
             VtVec2fArray texcoords;
             HdInterpolation texcoord_interp = HdInterpolationVertex;
-            for (auto& pv : _primvarSourceMap) {
-                if (pv.first == pxr::TfToken("UVMap") ||
-                    pv.first == pxr::TfToken("st")) {
-                    texcoords = pv.second.data.Get<VtVec2fArray>();
-                    texcoord_interp = pv.second.interpolation;
-                    break;
-                }
+            if (const auto* uv = _FindTextureCoordinates()) {
+                texcoords = uv->data.UncheckedGet<VtVec2fArray>();
+                texcoord_interp = uv->interpolation;
             }
 
             if (!texcoords.empty()) {
@@ -1117,7 +1158,6 @@ void Hd_RUZINO_Mesh::Sync(
             }
         }
 
-        _UpdateComputedPrimvarSources(sceneDelegate, *dirtyBits);
         if (!points.empty()) {
             if (requires_rebuild_blas) {
                 create_gpu_resources(

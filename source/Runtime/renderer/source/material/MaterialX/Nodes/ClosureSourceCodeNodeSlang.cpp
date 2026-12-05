@@ -6,7 +6,7 @@
 #include "ClosureSourceCodeNodeSlang.h"
 
 #include <MaterialXGenShader/GenContext.h>
-#include <MaterialXGenShader/HwShaderGenerator.h>
+#include <MaterialXGenHw/HwShaderGenerator.h>
 #include <MaterialXGenShader/ShaderGenerator.h>
 
 MATERIALX_NAMESPACE_BEGIN

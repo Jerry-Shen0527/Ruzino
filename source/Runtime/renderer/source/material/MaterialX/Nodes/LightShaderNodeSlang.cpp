@@ -19,11 +19,6 @@ ShaderNodeImplPtr LightShaderNodeSlang::create()
     return std::make_shared<LightShaderNodeSlang>();
 }
 
-const string& LightShaderNodeSlang::getTarget() const
-{
-    return SlangShaderGenerator::TARGET;
-}
-
 void LightShaderNodeSlang::initialize(
     const InterfaceElement& element,
     GenContext& context)
@@ -67,8 +62,8 @@ void LightShaderNodeSlang::createVariables(
         lightData.add(u->getType(), u->getName());
     }
 
-    const SlangShaderGenerator& shadergen =
-        static_cast<const SlangShaderGenerator&>(context.getShaderGenerator());
+    const RuzinoSlangShaderGenerator& shadergen =
+        static_cast<const RuzinoSlangShaderGenerator&>(context.getShaderGenerator());
     shadergen.addStageLightingUniforms(context, ps);
 }
 

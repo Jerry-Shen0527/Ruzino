@@ -201,31 +201,45 @@ size_t calculate_bytes_per_pixel(nvrhi::Format format)
     return formatInfo.bytesPerBlock * formatInfo.blockSize;
 }
 
-void write_texture(
+static bool fill_staging_texture(
     nvrhi::ITexture* texture,
     nvrhi::IStagingTexture* staging,
-    const void* data,
-    nvrhi::ICommandList* command_list)
+    const void* data)
 {
     nvrhi::IDevice* device = get_device();
     size_t rowPitch;
     void* mappedData = device->mapStagingTexture(
         staging, {}, nvrhi::CpuAccessMode::Write, &rowPitch);
-    if (mappedData) {
-        const uint8_t* srcData = static_cast<const uint8_t*>(data);
-        uint8_t* dstData = static_cast<uint8_t*>(mappedData);
-
-        for (uint32_t y = 0; y < texture->getDesc().height; ++y) {
-            auto bytesPerPixel =
-                calculate_bytes_per_pixel(texture->getDesc().format);
-            memcpy(dstData, srcData, texture->getDesc().width * bytesPerPixel);
-            srcData += texture->getDesc().width * bytesPerPixel;
-            dstData += rowPitch;
-        }
-
-        device->unmapStagingTexture(staging);
+    if (!mappedData) {
+        return false;
     }
 
+    auto* src = static_cast<const uint8_t*>(data);
+    auto* dst = static_cast<uint8_t*>(mappedData);
+    const auto& desc = texture->getDesc();
+    const size_t rowBytes =
+        size_t(desc.width) * calculate_bytes_per_pixel(desc.format);
+    if (rowPitch == rowBytes) {
+        memcpy(dst, src, rowBytes * desc.height);
+    }
+    else {
+        for (uint32_t y = 0; y < desc.height; ++y) {
+            memcpy(dst, src, rowBytes);
+            src += rowBytes;
+            dst += rowPitch;
+        }
+    }
+
+    device->unmapStagingTexture(staging);
+    return true;
+}
+
+void submit_texture_upload(
+    nvrhi::ITexture* texture,
+    nvrhi::IStagingTexture* staging,
+    nvrhi::ICommandList* command_list)
+{
+    nvrhi::IDevice* device = get_device();
     nvrhi::CommandListHandle command_list_handle = nullptr;
     if (!command_list) {
         command_list_handle = device->createCommandList();
@@ -237,13 +251,37 @@ void write_texture(
     device->executeCommandList(command_list);
 }
 
+void write_texture(
+    nvrhi::ITexture* texture,
+    nvrhi::IStagingTexture* staging,
+    const void* data,
+    nvrhi::ICommandList* command_list)
+{
+    if (fill_staging_texture(texture, staging, data)) {
+        submit_texture_upload(texture, staging, command_list);
+    }
+}
+
 std::tuple<nvrhi::TextureHandle, nvrhi::StagingTextureHandle> load_texture(
     const nvrhi::TextureDesc& desc,
     const void* data,
     nvrhi::ICommandList* command_list)
 {
+    auto [texture, staging] = prepare_texture_upload(desc, data);
+    if (texture) {
+        submit_texture_upload(texture, staging, command_list);
+    }
+    return { std::move(texture), std::move(staging) };
+}
+
+std::tuple<nvrhi::TextureHandle, nvrhi::StagingTextureHandle>
+prepare_texture_upload(const nvrhi::TextureDesc& desc, const void* data)
+{
     nvrhi::IDevice* device = get_device();
     auto texture = device->createTexture(desc);
+    if (!texture) {
+        return {};
+    }
     // Create a staging texture for uploading data
     nvrhi::TextureDesc stagingDesc = desc;
     stagingDesc.isRenderTarget = false;
@@ -254,10 +292,11 @@ std::tuple<nvrhi::TextureHandle, nvrhi::StagingTextureHandle> load_texture(
 
     auto stagingTexture =
         device->createStagingTexture(stagingDesc, nvrhi::CpuAccessMode::Write);
+    if (!stagingTexture || !fill_staging_texture(texture, stagingTexture, data)) {
+        return {};
+    }
 
-    write_texture(texture, stagingTexture, data, command_list);
-    assert(texture);
-    return std::make_tuple(texture, stagingTexture);
+    return { std::move(texture), std::move(stagingTexture) };
 }
 
 void copy_from_texture(

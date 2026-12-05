@@ -92,11 +92,6 @@ NODE_EXECUTION_FUNCTION(rasterize)
     // the DXR fetch callables at runtime; the raster pipeline cannot CallShader
     // so it uploads a parallel LUT here instead.
     //
-    // The enum is detected by scanning the MaterialX-generated fetch shader
-    // source, which the generator emits as a literal
-    //   "shader_type_id = 0;"  (standard_surface)
-    //   "shader_type_id = 1;"  (UsdPreviewSurface)
-    // (ClosureCompoundNodeSlang.cpp:222, 352, 403).
     // ----------------------------------------------------------------------
     auto& storage = params.get_storage<RasterizeStorage&>();
     uint32_t mat_version = instance_collection->get_material_version();
@@ -107,7 +102,8 @@ NODE_EXECUTION_FUNCTION(rasterize)
     if (mat_version != storage.cached_material_version ||
         !storage.materialTypeLUT || lut_capacity == 0) {
         std::vector<uint32_t> cpu_lut(
-            std::max<size_t>(lut_capacity, 1), 2u /* fallback */);
+            std::max<size_t>(lut_capacity, 1),
+            static_cast<uint32_t>(MaterialKind::Fallback));
 
         auto& materials = global_payload.get_materials();
         for (auto& [path, mat] : materials) {
@@ -117,29 +113,7 @@ NODE_EXECUTION_FUNCTION(rasterize)
             if (location == (unsigned)-1 || location >= cpu_lut.size())
                 continue;
 
-            // Custom callable materials are not decodeable by the raster path's
-            // shared functions; treat them as fallback for now.
-            if (mat->HasValidShader()) {
-                cpu_lut[location] = 2u;
-                continue;
-            }
-
-            std::string src = mat->GetShader(shader_factory);
-            if (src.find("shader_type_id = 1") != std::string::npos)
-                cpu_lut[location] = 1u;  // UsdPreviewSurface
-            else if (src.find("shader_type_id = 0") != std::string::npos)
-                cpu_lut[location] = 0u;  // standard_surface
-            else
-                cpu_lut[location] = 2u;  // fallback
-            spdlog::info(
-                "[rasterize LUT] mat='{}' location={} -> type={} "
-                "(pool_size={}, src_has_t1={} src_has_t0={})",
-                path.GetText(),
-                location,
-                cpu_lut[location],
-                lut_capacity,
-                src.find("shader_type_id = 1") != std::string::npos,
-                src.find("shader_type_id = 0") != std::string::npos);
+            cpu_lut[location] = static_cast<uint32_t>(mat->GetMaterialKind());
         }
 
         nvrhi::BufferDesc lut_desc;

@@ -20,8 +20,8 @@ void UnlitSurfaceNodeSlang::emitFunctionCall(
     GenContext& context,
     ShaderStage& stage) const
 {
-    const SlangShaderGenerator& shadergen =
-        static_cast<const SlangShaderGenerator&>(context.getShaderGenerator());
+    const RuzinoSlangShaderGenerator& shadergen =
+        static_cast<const RuzinoSlangShaderGenerator&>(context.getShaderGenerator());
 
     DEFINE_SHADER_STAGE(stage, Stage::PIXEL)
     {

@@ -2,6 +2,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cstdlib>
+#include <unordered_set>
+
 #include "RHI/grid_field_desc.hpp"         // kGridFieldKeyPrefix
 #include "RHI/shared_buffer_registry.hpp"  // zero-copy sim buffer version poll
 #include "camera.h"
@@ -10,6 +13,7 @@
 #include "node_exec_eager_render.hpp"
 #include "nodes/core/api.hpp"
 #include "nodes/system/node_system.hpp"
+#include "path_tracing_pipeline.h"
 #include "pxr/imaging/hd/renderBuffer.h"
 #include "pxr/imaging/hd/tokens.h"
 #include "renderBuffer.h"
@@ -28,6 +32,75 @@ Hd_RUZINO_Renderer::~Hd_RUZINO_Renderer()
 {
     auto executor = dynamic_cast<EagerNodeTreeExecutorRender*>(
         render_param->node_system->get_node_tree_executor());
+}
+
+static Node* find_render_output(const NodeTree& tree)
+{
+    for (const auto& node : tree.nodes) {
+        const auto& id = node->typeinfo->id_name;
+        if (id == "present_color" || id == "present_depth") {
+            return node.get();
+        }
+    }
+    return nullptr;
+}
+
+void Hd_RUZINO_Renderer::PrewarmPathTracing()
+{
+    if (path_tracing_prewarm_checked_ ||
+        RHI::get_backend() != nvrhi::GraphicsAPI::D3D12) {
+        return;
+    }
+    const char* enabled = std::getenv("RZ_DXR_PREWARM");
+    if (enabled && std::string_view(enabled) == "0") {
+        return;
+    }
+    auto* system = render_param->node_system;
+    auto* tree = system->get_node_tree();
+    if (!tree) {
+        return;
+    }
+    auto* output = find_render_output(*tree);
+    if (!output) {
+        return;
+    }
+    path_tracing_prewarm_checked_ = true;
+
+    // Hydra has synced materials and lights. Meshes and texture uploads may
+    // still be pending. Inspect the graph with its renderer callback stopped.
+    render_param->_renderThread->StopRender();
+    tree->ensure_topology_cache();
+    std::unordered_set<Node*> visited;
+    std::vector<Node*> remaining{ output };
+    while (!remaining.empty()) {
+        auto* node = remaining.back();
+        remaining.pop_back();
+        if (!visited.insert(node).second) {
+            continue;
+        }
+        if (node->typeinfo->id_name == "path_tracing") {
+            auto* socket = node->get_input_socket("Use Sampled Spectrum");
+            if (socket && socket->directly_linked_links.empty()) {
+                if (const auto* sampled = socket->dataField.value.try_cast<bool>()) {
+                    auto& scene = system->get_node_tree_executor()
+                                      ->get_global_payload<RenderGlobalPayload&>();
+                    auto& collection = *render_param->InstanceCollection;
+                    try {
+                        collection.prewarmed_path_tracing =
+                            std::make_unique<PathTracingPipeline>(
+                                scene, collection, *sampled,
+                                path_tracing_dome_shader(scene), true);
+                    }
+                    catch (const std::exception& error) {
+                        spdlog::warn("DXR prewarm skipped: {}", error.what());
+                    }
+                    return;
+                }
+            }
+        }
+        auto parents = node->getInputConnections();
+        remaining.insert(remaining.end(), parents.begin(), parents.end());
+    }
 }
 
 static TextureHandle create_empty_texture(
@@ -63,16 +136,6 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
     render_param->default_texture_name.clear();
     render_param->presented_textures.clear();
 
-    for (auto& material_thread : render_param->material_loading_threads) {
-        material_thread.join();
-    }
-    render_param->material_loading_threads.clear();
-
-    for (auto& texture_thread : render_param->texture_loading_threads) {
-        texture_thread.join();
-    }
-    render_param->texture_loading_threads.clear();
-
     // Upload material data to GPU after all textures are loaded
     for (auto& material : *render_param->material_map) {
         if (!material.second) {
@@ -100,30 +163,10 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
         global_payload.InstanceCollection =
             render_param->InstanceCollection.get();
 
-        // Ensure all materials have their shaders compiled
-        {
-            std::vector<std::future<void>> futures;
-
-            for (auto& material : *render_param->material_map) {
-                if (!material.second) {
-                    continue;
-                }
-
-                auto material_path = material.first;
-
-                futures.push_back(
-                    std::async(std::launch::async, [&, material_path]() {
-                        auto mat = (*render_param->material_map)[material_path];
-                        if (!mat)
-                            return;
-
-                        mat->ensure_shader_ready(global_payload.shader_factory);
-                    }));
-            }
-
-            // Wait for all shader compilations to complete
-            for (auto& future : futures) {
-                future.wait();
+        // Most frames have no new callables and only need the readiness check.
+        for (const auto& entry : *render_param->material_map) {
+            if (const auto material = entry.second) {
+                material->ensure_shader_ready(global_payload.shader_factory);
             }
         }
 
@@ -205,14 +248,7 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
         // Find a present node to use as required_node so the tree actually
         // executes. Without this, execute() calls compile(tree, nullptr) which
         // only marks ALWAYS_REQUIRED nodes.
-        Node* required_node = nullptr;
-        for (auto&& node : node_system->get_node_tree()->nodes) {
-            std::string id(node->typeinfo->id_name);
-            if (id == "present_color" || id == "present_depth") {
-                required_node = node.get();
-                break;
-            }
-        }
+        auto* required_node = find_render_output(*node_system->get_node_tree());
 
         node_system->execute(false, required_node);
 
@@ -262,7 +298,7 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
             // produced by a different render-node DLL (e.g. path_tracing.dll),
             // that lookup fails even though data holds a valid texture of the
             // exact concrete type. The present node's single input is declared
-            // as TextureHandle, so extract it directly via data() after
+            // as TextureHandle, so extract it directly via base().data() after
             // confirming the held type's RTTI name matches
             // RefCountPtr<ITexture>.
             nvrhi::TextureHandle texture;
@@ -272,7 +308,8 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
                 if (tname.find("RefCountPtr") != std::string::npos &&
                     tname.find("ITexture") != std::string::npos) {
                     texture =
-                        *static_cast<const nvrhi::TextureHandle*>(data.data());
+                        *static_cast<const nvrhi::TextureHandle*>(
+                            data.base().data());
                     extracted = true;
                 }
             }

@@ -18,7 +18,7 @@ struct Storage {
         for (const auto& [key, value] : storage) {
             // Assuming value can be cast to a type that nlohmann::json can
             // handle
-            switch (value.type().id()) {
+            switch (value.type().alias()) {
                 case entt::type_hash<int>().value():
                     j[key] = value.cast<int>();
                     break;
@@ -30,7 +30,7 @@ struct Storage {
                     break;
                 default:
                     // Do nothing
-                    std::cout << "Type " << value.type().id()
+                    std::cout << "Type " << value.type().alias()
                               << " not supported" << std::endl;
                     break;
             }

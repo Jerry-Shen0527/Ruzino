@@ -55,6 +55,8 @@ class Hd_RUZINO_RenderPass final : public HdRenderPass {
     ~Hd_RUZINO_RenderPass() override;
 
    protected:
+    void _Sync() override;
+
     /// Draw the scene with the bound renderpass state.
     ///   \param renderPassState Input parameters (including viewer parameters)
     ///                          for this renderpass.

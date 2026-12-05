@@ -117,7 +117,8 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
     const size_t lut_capacity =
         instance_collection->material_header_pool.pool_size();
     std::vector<uint32_t> cpu_lut(
-        std::max<size_t>(lut_capacity, 1), 2u /* fallback */);
+        std::max<size_t>(lut_capacity, 1),
+        static_cast<uint32_t>(MaterialKind::Fallback));
     auto& materials = global_payload.get_materials();
     for (auto& [path, mat] : materials) {
         if (!mat)
@@ -125,17 +126,7 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
         unsigned location = mat->GetMaterialLocation();
         if (location == (unsigned)-1 || location >= cpu_lut.size())
             continue;
-        if (mat->HasValidShader()) {
-            cpu_lut[location] = 2u;
-            continue;
-        }
-        std::string src = mat->GetShader(shader_factory);
-        if (src.find("shader_type_id = 1") != std::string::npos)
-            cpu_lut[location] = 1u;
-        else if (src.find("shader_type_id = 0") != std::string::npos)
-            cpu_lut[location] = 0u;
-        else
-            cpu_lut[location] = 2u;
+        cpu_lut[location] = static_cast<uint32_t>(mat->GetMaterialKind());
     }
     nvrhi::BufferDesc lut_desc;
     lut_desc.byteSize = cpu_lut.size() * sizeof(uint32_t);

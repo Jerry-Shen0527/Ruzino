@@ -88,11 +88,12 @@ void eval_standard_surface(inout EvalCallableData data)
             evalIOR = 1.0 / evalIOR;
     LayeredBsdfContext lctx = build_layered_bsdf_context(
         data.V, params.normal, params.tangent, params.specular_roughness,
-        params.specular_anisotropy, params.specular_rotation, evalIOR,
-        params.coat, params.coat_normal, params.coat_roughness,
-        params.coat_anisotropy, params.coat_rotation, params.coat_IOR,
-        params.base, params.base_color, params.metalness, params.specular,
-        params.transmission, params.transmission_color);
+        params.specular_anisotropy, params.transmission_extra_roughness,
+        params.specular_rotation, evalIOR, params.coat, params.coat_normal,
+        params.coat_roughness, params.coat_affect_roughness,
+        params.coat_anisotropy, params.coat_rotation, params.coat_IOR, params.base,
+        params.base_color, params.metalness, params.specular, params.transmission,
+        params.transmission_color, params.thin_walled != 0);
     float3 L_local = lctx.sf.toLocal(data.L);
     data.bsdfPdfForLightDir = _layered_pdf(lctx, L_local);
 
@@ -150,7 +151,13 @@ void eval_standard_surface(inout EvalCallableData data)
         params.tangent,
         data.eta_flipped,
         data.seed,
-        data.pdf);
+        data.pdf,
+        data.sampledDelta);
+    if (data.sampledDelta) {
+        data.throughput = Spectrum(standard_surface_delta_transmittance(
+            lctx, params.transmission, params.transmission_color));
+        return;
+    }
 
     // Evaluate BSDF with sampled direction to get throughput (only once)
     surfaceshader weight_result = surfaceshader(float3(0.0), float3(0.0));

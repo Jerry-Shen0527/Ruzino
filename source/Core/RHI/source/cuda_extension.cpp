@@ -13,19 +13,20 @@ typedef int RhiSharedHandle;
 #endif
 
 #include <RHI/internal/cuda_extension.hpp>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <optix.h>
+#include <optix_function_table_definition.h>
+#include <optix_stack_size.h>
+#include <optix_stubs.h>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
 
 #include "RHI/internal/cuda_extension_utils.h"
-#include "RHI/internal/optix/optix.h"
-#include "RHI/internal/optix/optix_function_table_definition.h"
-#include "RHI/internal/optix/optix_stack_size.h"
-#include "RHI/internal/optix/optix_stubs.h"
 #include "nvrhi/nvrhi.h"
 #include "nvrtc_config.h"
 
@@ -162,7 +163,7 @@ void add_extra_relative_include_dir_for_optix(const std::string& dir)
     extra_relative_include_dirs.push_back(dir);
 }
 
-static bool getPtxFromCuString(
+static void getPtxFromCuString(
     std::string& ptx,
     const char* sample_name,
     const char* cu_source,
@@ -188,6 +189,10 @@ static bool getPtxFromCuString(
 
     // Collect include dirs
     std::vector<std::string> include_dirs;
+    if (const char* optix_root = std::getenv("OptiX_ROOT")) {
+        include_dirs.push_back(
+            "-I" + (std::filesystem::path(optix_root) / "include").string());
+    }
     const char* abs_dirs[] = { OptiX_ABSOLUTE_INCLUDE_DIRS };
     const char* rel_dirs[] = { OptiX_RELATIVE_INCLUDE_DIRS };
 
@@ -227,11 +232,10 @@ static bool getPtxFromCuString(
             *log_string = g_nvrtcLog.c_str();
     }
     if (compileRes != NVRTC_SUCCESS) {
-        std::cout << g_nvrtcLog << std::endl
-                  << std::endl
-                  << std::endl
-                  << std::endl;
-        return false;
+        nvrtcDestroyProgram(&prog);
+        throw std::runtime_error(
+            std::string("NVRTC compilation failed for ") + name + ": " +
+            nvrtcGetErrorString(compileRes) + "\n" + g_nvrtcLog);
     }
 
     // Retrieve PTX code
@@ -242,49 +246,26 @@ static bool getPtxFromCuString(
 
     // Cleanup
     NVRTC_CHECK_ERROR(nvrtcDestroyProgram(&prog));
-    return true;
 }
 
-struct PtxSourceCache {
-    std::map<std::string, std::string*> map;
-    ~PtxSourceCache()
-    {
-        for (std::map<std::string, std::string*>::const_iterator it =
-                 map.begin();
-             it != map.end();
-             ++it)
-            delete it->second;
-    }
-};
-static PtxSourceCache g_ptxSourceCache;
+static std::map<std::string, std::string> g_ptxSourceCache;
 
 const char* get_ptx_string_from_cu(const char* filename, const char** log)
 {
     if (log)
         *log = NULL;
 
-    std::string *ptx, cu;
-    std::string key = std::string(filename) + ";";
-    std::map<std::string, std::string*>::iterator elem =
-        g_ptxSourceCache.map.find(key);
-
-    if (elem == g_ptxSourceCache.map.end()) {
-        ptx = new std::string();
-        std::string location;
-        bool compiled = false;
-        while (!compiled) {
-            getCuStringFromFile(cu, location, "", filename);
-
-            compiled =
-                getPtxFromCuString(*ptx, "", cu.c_str(), location.c_str(), log);
-        }
-        g_ptxSourceCache.map[key] = ptx;
-    }
-    else {
-        ptx = elem->second;
+    if (auto elem = g_ptxSourceCache.find(filename);
+        elem != g_ptxSourceCache.end()) {
+        return elem->second.c_str();
     }
 
-    return ptx->c_str();
+    std::string cu;
+    std::string location;
+    std::string ptx;
+    getCuStringFromFile(cu, location, "", filename);
+    getPtxFromCuString(ptx, "", cu.c_str(), location.c_str(), log);
+    return g_ptxSourceCache.emplace(filename, std::move(ptx)).first->second.c_str();
 }
 
 struct CUDASurfaceObjectDesc {

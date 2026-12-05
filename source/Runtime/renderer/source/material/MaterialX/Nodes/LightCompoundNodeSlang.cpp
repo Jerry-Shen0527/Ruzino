@@ -21,11 +21,6 @@ ShaderNodeImplPtr LightCompoundNodeSlang::create()
     return std::make_shared<LightCompoundNodeSlang>();
 }
 
-const string& LightCompoundNodeSlang::getTarget() const
-{
-    return SlangShaderGenerator::TARGET;
-}
-
 void LightCompoundNodeSlang::initialize(
     const InterfaceElement& element,
     GenContext& context)
@@ -60,10 +55,10 @@ void LightCompoundNodeSlang::createVariables(
         ShaderPort* u = const_cast<ShaderPort*>(_lightUniforms[i]);
         lightData.add(u->getSelf());
     }
-    const SlangShaderGenerator& shadergen =
-        static_cast<const SlangShaderGenerator&>(context.getShaderGenerator());
+    const RuzinoSlangShaderGenerator& shadergen =
+        static_cast<const RuzinoSlangShaderGenerator&>(context.getShaderGenerator());
     // Note: addStageLightingUniforms method might not exist in
-    // SlangShaderGenerator If this causes compilation errors, remove this line
+    // RuzinoSlangShaderGenerator If this causes compilation errors, remove this line
     // as it's GLSL-specific shadergen.addStageLightingUniforms(context, ps);
 }
 
@@ -74,8 +69,8 @@ void LightCompoundNodeSlang::emitFunctionDefinition(
 {
     DEFINE_SHADER_STAGE(stage, Stage::PIXEL)
     {
-        const SlangShaderGenerator& shadergen =
-            static_cast<const SlangShaderGenerator&>(
+        const RuzinoSlangShaderGenerator& shadergen =
+            static_cast<const RuzinoSlangShaderGenerator&>(
                 context.getShaderGenerator());
 
         // Emit functions for all child nodes

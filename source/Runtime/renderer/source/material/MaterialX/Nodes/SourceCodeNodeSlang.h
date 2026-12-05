@@ -6,8 +6,7 @@
 #ifndef MATERIALX_SOURCECODENODESLANG_H
 #define MATERIALX_SOURCECODENODESLANG_H
 
-#include <MaterialXFormat/File.h>
-#include <MaterialXGenShader/ShaderNodeImpl.h>
+#include <MaterialXGenShader/Nodes/SourceCodeNode.h>
 
 #include "api.h"
 
@@ -17,26 +16,18 @@ MATERIALX_NAMESPACE_BEGIN
 /// Implemention for a node using data-driven static source code.
 /// This is the default implementation used for all nodes that
 /// do not have a custom ShaderNodeImpl class.
-class HD_RUZINO_API SourceCodeNodeSlang : public ShaderNodeImpl {
+class HD_RUZINO_API SourceCodeNodeSlang : public SourceCodeNode {
    public:
     static ShaderNodeImplPtr create();
 
-    void initialize(const InterfaceElement& element, GenContext& context)
-        override;
     void emitFunctionDefinition(
         const ShaderNode& node,
         GenContext& context,
         ShaderStage& stage) const override;
-    void emitFunctionCall(
-        const ShaderNode& node,
-        GenContext& context,
-        ShaderStage& stage) const override;
-
    protected:
-    bool _inlined = false;
-    string _functionName;
-    string _functionSource;
-    FilePath _sourceFilename;
+    void resolveSourceCode(
+        const InterfaceElement& element,
+        GenContext& context) override;
 };
 
 MATERIALX_NAMESPACE_END

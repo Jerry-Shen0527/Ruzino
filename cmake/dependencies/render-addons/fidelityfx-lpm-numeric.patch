@@ -1,0 +1,37 @@
+--- a/gpu/lpm/ffx_lpm.h
++++ b/gpu/lpm/ffx_lpm.h
+@@ -814,20 +814,20 @@
+     FfxFloat32 lumaAdd = ffxSaturate((-colorB) * FfxFloat32(lumaT.b) + ((-colorR) * FfxFloat32(lumaT.r) + ((-colorG) * FfxFloat32(lumaT.g) + luma)));
+ 
+     // Amount to increase keeping over-exposure ratios constant and possibly exceeding clipping point (4x MAD, 1 RCP).
+-    FfxFloat32 t = lumaAdd * ffxReciprocal(capG * FfxFloat32(lumaT.g) + (capR * FfxFloat32(lumaT.r) + (capB * FfxFloat32(lumaT.b))));
+-
+-    // Add amounts to base color but clip (3x MAD).
+-    colorR = ffxSaturate(t * capR + colorR);
+-    colorG = ffxSaturate(t * capG + colorG);
+-    colorB = ffxSaturate(t * capB + colorB);
+-
+-    // Compute amount of luma needed to add to non-clipped channel to make up for clipping (3x MAD).
+-    lumaAdd = ffxSaturate((-colorB) * FfxFloat32(lumaT.b) + ((-colorR) * FfxFloat32(lumaT.r) + ((-colorG) * FfxFloat32(lumaT.g) + luma)));
+-
+-    // Add to last channel (3x MAD).
+-    colorR = ffxSaturate(lumaAdd * FfxFloat32(rcpLumaT.r) + colorR);
+-    colorG = ffxSaturate(lumaAdd * FfxFloat32(rcpLumaT.g) + colorG);
+-    colorB = ffxSaturate(lumaAdd * FfxFloat32(rcpLumaT.b) + colorB);
++    // A saved Ruzino graph can disable crosstalk, leaving no capacity.
++    FfxFloat32 capacity = capG * FfxFloat32(lumaT.g) +
++                         (capR * FfxFloat32(lumaT.r) + (capB * FfxFloat32(lumaT.b)));
++    if (capacity > FfxFloat32(0.0))
++    {
++        FfxFloat32 t = lumaAdd * ffxReciprocal(capacity);
++        colorR = ffxSaturate(t * capR + colorR);
++        colorG = ffxSaturate(t * capG + colorG);
++        colorB = ffxSaturate(t * capB + colorB);
++        lumaAdd = ffxSaturate((-colorB) * FfxFloat32(lumaT.b) + ((-colorR) * FfxFloat32(lumaT.r) + ((-colorG) * FfxFloat32(lumaT.g) + luma)));
++        colorR = ffxSaturate(lumaAdd * FfxFloat32(rcpLumaT.r) + colorR);
++        colorG = ffxSaturate(lumaAdd * FfxFloat32(rcpLumaT.g) + colorG);
++        colorB = ffxSaturate(lumaAdd * FfxFloat32(rcpLumaT.b) + colorB);
++    }
+ 
+     // The 'con2' should be a compile-time immediate so branch will not exist.
+     // Last optional place to convert from smaller to larger gamut (or do clipped conversion).

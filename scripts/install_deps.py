@@ -226,10 +226,6 @@ def install_dependencies(
     print("\n4. Installing DXC...")
     copy_sdk_to_install("dxc/bin/x64")
 
-    # Copy Embree
-    print("\n5. Installing Embree...")
-    copy_sdk_to_install("embree/bin")
-
     # Copy Python runtime
     print("\n6. Installing Python runtime...")
     project_root = Path(__file__).parent.parent
@@ -346,8 +342,10 @@ def install_dependencies(
         copied_count = 0
         for dll_name in important_dlls:
             src_dll = binaries_dir / dll_name
+            dst_dll = bin_dir / dll_name
+            if dst_dll.is_file() and not force:
+                continue
             if src_dll.exists():
-                dst_dll = bin_dir / dll_name
                 if dry_run:
                     print(f"  [DRY RUN] Would copy {dll_name}")
                 else:

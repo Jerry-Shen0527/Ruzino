@@ -13,7 +13,6 @@
 #include "pxr/usd/sdr/registry.h"
 RUZINO_NAMESPACE_OPEN_SCOPE
 
-std::mutex Hd_RUZINO_Material::texture_mutex;
 std::mutex Hd_RUZINO_Material::material_data_handle_mutex;
 
 Hd_RUZINO_Material::Hd_RUZINO_Material(SdfPath const& id) : HdMaterial(id)
@@ -81,11 +80,25 @@ void Hd_RUZINO_Material::ensure_material_data_handle(
         material_data_handle =
             render_param->InstanceCollection->material_pool.allocate(1);
 
-        MaterialHeader header;
-        header.material_blob_id = material_data_handle->index();
-        header.material_type_id = material_header_handle->index();
-        material_header_handle->write_data(&header);
+        write_material_header();
     }
+}
+
+void Hd_RUZINO_Material::set_material_flags(uint32_t flags)
+{
+    if (material_flags_ != flags) {
+        material_flags_ = flags;
+        write_material_header();
+    }
+}
+
+void Hd_RUZINO_Material::write_material_header()
+{
+    MaterialHeader header{};
+    header.material_blob_id = material_data_handle->index();
+    header.material_type_id = material_header_handle->index();
+    header.flags = material_flags_;
+    material_header_handle->write_data(&header);
 }
 
 unsigned Hd_RUZINO_Material::GetMaterialLocation() const
@@ -114,6 +127,7 @@ void fetch_shader_opacity(
     inout uint material_params_index,
     inout uint shader_type_id,
     inout float3 opacityColor,
+    inout float shadowOpacity,
     in MaterialDataBlob data,
     in VertexInfo vertexInfo
     )
@@ -122,25 +136,22 @@ void fetch_shader_opacity(
     // Fallback: fully opaque
     material_params_index = asuint(1.0f);
     opacityColor = float3(1.0, 1.0, 1.0);
+    shadowOpacity = 1.0;
 }
 )";
 
-std::string Hd_RUZINO_Material::slang_source_code_template = R"(
+static std::string make_fetch_callables(const std::string& material_name)
+{
+    return R"(
 import Scene.VertexInfo;
 import Scene.BindlessMaterial;
 import Scene.MaterialParams;
 import utils.Math.ShadingFrame;
 
-struct FetchCallableData {
-    uint materialBlobID;
-    uint material_params_index; // Index into material parameters buffer, set by data fetch callable. Or you can reinterpret it as opacity.
-    uint shader_type_id;
-    VertexInfo vertexInfo;
-    float3 opacityColor; // Color3 opacity for tinted presence pass-through (set by opacity fetch callable)
-};
+import callable_data;
 
 [shader("callable")]
-void $getColor(inout FetchCallableData data)
+void )" + material_name + R"((inout FetchCallableData data)
 {
     float4 placeholder_color = float4(1.0);
     MaterialDataBlob blob_data = materialBlobBuffer[data.materialBlobID];
@@ -148,13 +159,14 @@ void $getColor(inout FetchCallableData data)
 }
 
 [shader("callable")]
-void $getOpacity(inout FetchCallableData data)
+void )" + material_name + R"(_opacity(inout FetchCallableData data)
 {
     MaterialDataBlob blob_data = materialBlobBuffer[data.materialBlobID];
-    fetch_shader_opacity(data.material_params_index, data.shader_type_id, data.opacityColor, blob_data, data.vertexInfo);
+    fetch_shader_opacity(data.material_params_index, data.shader_type_id, data.opacityColor, data.shadowOpacity, blob_data, data.vertexInfo);
 }
 
-)";
+ )";
+}
 
 void Hd_RUZINO_Material::ensure_shader_ready(const ShaderFactory& factory)
 {
@@ -171,25 +183,7 @@ void Hd_RUZINO_Material::ensure_shader_ready(const ShaderFactory& factory)
     }
 
     slang_source_code_main =
-        local_slang_source_code + slang_source_code_template;
-
-    // Replace the callable function name with the material name in all code
-    constexpr char FUNC_PLACEHOLDER[] = "$getColor";
-    constexpr char OPACITY_PLACEHOLDER[] = "$getOpacity";
-
-    // Replace $getColor with material_name
-    auto pos = slang_source_code_main.find(FUNC_PLACEHOLDER);
-    if (pos != std::string::npos) {
-        slang_source_code_main.replace(
-            pos, strlen(FUNC_PLACEHOLDER), material_name);
-    }
-
-    // Replace $getOpacity with material_name_opacity
-    pos = slang_source_code_main.find(OPACITY_PLACEHOLDER);
-    if (pos != std::string::npos) {
-        slang_source_code_main.replace(
-            pos, strlen(OPACITY_PLACEHOLDER), material_name + "_opacity");
-    }
+        local_slang_source_code + make_fetch_callables(material_name);
 
     // No longer appending eval code - that's in shared callables
     final_shader_source = slang_source_code_main;

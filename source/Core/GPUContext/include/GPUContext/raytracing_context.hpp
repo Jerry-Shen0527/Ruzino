@@ -43,6 +43,8 @@ class GPUCONTEXT_API RaytracingContext : public GPUContext {
         ProgramVarHandle handle = nullptr);
 
     void finish_announcing_shader_names();
+    nvrhi::rt::PipelineDesc describe_pipeline();
+    void set_pipeline(nvrhi::rt::PipelineHandle pipeline);
 
    private:
     // Shader names

@@ -18,7 +18,8 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 // We have _uniqueSocketType in the MaterialXNodeTree class
 Ruzino::SocketType MaterialXNodeTree::get_unique_socket_type(const char* name)
 {
-    auto type = entt::resolve(get_entt_ctx(), entt::hashed_string{ name });
+    auto type =
+        entt::resolve(get_entt_ctx(), entt::hashed_string{ name }.value());
     if (type) {
         return type;
     }
@@ -27,10 +28,10 @@ Ruzino::SocketType MaterialXNodeTree::get_unique_socket_type(const char* name)
     SocketType result;
 
     switch (_uniqueSocketType++) {
-#define CASE(N)                                              \
-    case N:                                                  \
-        entt::meta<SocketTypePlaceHolder<N>>(get_entt_ctx()) \
-            .type(entt::hashed_string(name));                \
+#define CASE(N)                                                       \
+    case N:                                                           \
+        entt::meta_factory<SocketTypePlaceHolder<N>>{ get_entt_ctx() } \
+            .type(entt::hashed_string{ name }.value());                \
         break;
 
         MACRO_MAP(CASE, INTEGER_LIST)
@@ -42,7 +43,7 @@ Ruzino::SocketType MaterialXNodeTree::get_unique_socket_type(const char* name)
             result = {};  // Return empty/invalid socket type
     }
 
-    return get_socket_type(entt::hashed_string{ name });
+    return get_socket_type(name);
 }
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

@@ -62,14 +62,27 @@ static void LpmSetupOut(uint32_t i, uint32_t* v)
 }
 
 #include "hd_RUZINO/render_node_base.h"
-#include "lpm/ffx_common_types.h"
-#include "lpm/ffx_core_cpu.h"
-#include "lpm/ffx_lpm.h"
-#include "lpm/ffx_lpm_host.h"
-#include "lpm/ffx_lpm_private.h"
 #include "nodes/core/def/node_def.hpp"
 
+#include <FidelityFX/host/ffx_lpm.h>
+#include <FidelityFX/gpu/ffx_core.h>
+#include <FidelityFX/gpu/lpm/ffx_lpm.h>
+
 NODE_DEF_OPEN_SCOPE
+
+// Matches the SDK shader's cbLPM layout.
+struct LpmConstants {
+    uint32_t ctl[24 * 4];
+    uint32_t shoulder;
+    uint32_t con;
+    uint32_t soft;
+    uint32_t con2;
+    uint32_t clip;
+    uint32_t scaleOnly;
+    uint32_t displayMode;
+    uint32_t pad;
+};
+static_assert(sizeof(LpmConstants) == 26 * 16);
 
 struct LPMStorage {
     constexpr static bool has_storage = false;
@@ -238,6 +251,34 @@ LpmConstants fill_lpm_constants(
     // Clear the control array before calculation
     memset(ctl, 0, sizeof(ctl));
 
+    const auto cook_preset = [&](bool con,
+                                 bool soft,
+                                 bool con2,
+                                 bool clip,
+                                 bool scale_only,
+                                 auto... colors) {
+        lpmConstants.con = con;
+        lpmConstants.soft = soft;
+        lpmConstants.con2 = con2;
+        lpmConstants.clip = clip;
+        lpmConstants.scaleOnly = scale_only;
+        FfxCalculateLpmConsts(
+            shoulder != 1.0f,
+            con,
+            soft,
+            con2,
+            clip,
+            scale_only,
+            colors...,
+            softGap,
+            hdrMax,
+            lpmExposure,
+            contrast,
+            shoulderContrast,
+            ffxSaturation,
+            ffxCrosstalk);
+    };
+
     // Calculate LPM constants based on color space and display mode
     FfxLpmColorSpace ffxColorSpace = static_cast<FfxLpmColorSpace>(colorSpace);
     FfxLpmDisplayMode ffxDisplayMode =
@@ -247,207 +288,57 @@ LpmConstants fill_lpm_constants(
         case FfxLpmColorSpace::FFX_LPM_ColorSpace_REC709: {
             switch (ffxDisplayMode) {
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_LDR: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_709_709,
-                        LPM_COLORS_709_709,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_709_709, LPM_COLORS_709_709);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_2084: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_FS2RAWPQ_709,
-                        LPM_COLORS_FS2RAWPQ_709,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_FS2RAWPQ_709, LPM_COLORS_FS2RAWPQ_709);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_SCRGB: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_FS2SCRGB_709,
-                        LPM_COLORS_FS2SCRGB_709,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_FS2SCRGB_709, LPM_COLORS_FS2SCRGB_709);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_2084: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_HDR10RAW_709,
-                        LPM_COLORS_HDR10RAW_709,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_HDR10RAW_709, LPM_COLORS_HDR10RAW_709);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_SCRGB: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_HDR10SCRGB_709,
-                        LPM_COLORS_HDR10SCRGB_709,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_HDR10SCRGB_709, LPM_COLORS_HDR10SCRGB_709);
                 } break;
             }
         } break;
         case FfxLpmColorSpace::FFX_LPM_ColorSpace_P3: {
             switch (ffxDisplayMode) {
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_LDR: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_709_P3,
-                        LPM_COLORS_709_P3,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_709_P3, LPM_COLORS_709_P3);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_2084: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_FS2RAWPQ_P3,
-                        LPM_COLORS_FS2RAWPQ_P3,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_FS2RAWPQ_P3, LPM_COLORS_FS2RAWPQ_P3);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_SCRGB: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_FS2SCRGB_P3,
-                        LPM_COLORS_FS2SCRGB_P3,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_FS2SCRGB_P3, LPM_COLORS_FS2SCRGB_P3);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_2084: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_HDR10RAW_P3,
-                        LPM_COLORS_HDR10RAW_P3,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_HDR10RAW_P3, LPM_COLORS_HDR10RAW_P3);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_SCRGB: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_HDR10SCRGB_P3,
-                        LPM_COLORS_HDR10SCRGB_P3,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_HDR10SCRGB_P3, LPM_COLORS_HDR10SCRGB_P3);
                 } break;
             }
         } break;
         case FfxLpmColorSpace::FFX_LPM_ColorSpace_REC2020: {
             switch (ffxDisplayMode) {
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_LDR: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_709_2020,
-                        LPM_COLORS_709_2020,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_709_2020, LPM_COLORS_709_2020);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_2084: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_FS2RAWPQ_2020,
-                        LPM_COLORS_FS2RAWPQ_2020,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_FS2RAWPQ_2020, LPM_COLORS_FS2RAWPQ_2020);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_SCRGB: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_FS2SCRGB_2020,
-                        LPM_COLORS_FS2SCRGB_2020,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_FS2SCRGB_2020, LPM_COLORS_FS2SCRGB_2020);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_2084: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_HDR10RAW_2020,
-                        LPM_COLORS_HDR10RAW_2020,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_HDR10RAW_2020, LPM_COLORS_HDR10RAW_2020);
                 } break;
                 case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_SCRGB: {
-                    FfxCalculateLpmConsts(
-                        shoulder != 1.0f,
-                        LPM_CONFIG_HDR10SCRGB_2020,
-                        LPM_COLORS_HDR10SCRGB_2020,
-                        softGap,
-                        hdrMax,
-                        lpmExposure,
-                        contrast,
-                        shoulderContrast,
-                        ffxSaturation,
-                        ffxCrosstalk);
+                    cook_preset(LPM_CONFIG_HDR10SCRGB_2020, LPM_COLORS_HDR10SCRGB_2020);
                 } break;
             }
         } break;
@@ -460,122 +351,7 @@ LpmConstants fill_lpm_constants(
     // Set display mode
     lpmConstants.displayMode = static_cast<uint32_t>(displayMode);
 
-    // Populate LPM constants with configuration flags
-    uint32_t outCon, outSoft, outCon2, outClip, outScaleOnly;
-
-    // Determine configuration based on color space and display mode
-    bool con = false, soft = false, con2 = false, clip = false,
-         scaleOnly = false;
-
-    switch (ffxColorSpace) {
-        case FfxLpmColorSpace::FFX_LPM_ColorSpace_REC709:
-            switch (ffxDisplayMode) {
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_LDR:
-                    // LPM_CONFIG_709_709: false, false, false, false, false
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_2084:
-                    // LPM_CONFIG_FS2RAWPQ_709: false, false, true, true, false
-                    con2 = true;
-                    clip = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_SCRGB:
-                    // LPM_CONFIG_FS2SCRGB_709: false, false, false, false, true
-                    scaleOnly = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_2084:
-                    // LPM_CONFIG_HDR10RAW_709: false, false, true, true, false
-                    con2 = true;
-                    clip = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_SCRGB:
-                    // LPM_CONFIG_HDR10SCRGB_709: false, false, false, false,
-                    // true
-                    scaleOnly = true;
-                    break;
-            }
-            break;
-        case FfxLpmColorSpace::FFX_LPM_ColorSpace_P3:
-            switch (ffxDisplayMode) {
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_LDR:
-                    // LPM_CONFIG_709_P3: true, true, false, false, false
-                    con = true;
-                    soft = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_2084:
-                    // LPM_CONFIG_FS2RAWPQ_P3: true, true, true, false, false
-                    con = true;
-                    soft = true;
-                    con2 = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_SCRGB:
-                    // LPM_CONFIG_FS2SCRGB_P3: true, true, true, false, false
-                    con = true;
-                    soft = true;
-                    con2 = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_2084:
-                    // LPM_CONFIG_HDR10RAW_P3: false, false, true, true, false
-                    con2 = true;
-                    clip = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_SCRGB:
-                    // LPM_CONFIG_HDR10SCRGB_P3: false, false, true, false,
-                    // false
-                    con2 = true;
-                    break;
-            }
-            break;
-        case FfxLpmColorSpace::FFX_LPM_ColorSpace_REC2020:
-            switch (ffxDisplayMode) {
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_LDR:
-                    // LPM_CONFIG_709_2020: true, true, false, false, false
-                    con = true;
-                    soft = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_2084:
-                    // LPM_CONFIG_FS2RAWPQ_2020: true, true, true, false, false
-                    con = true;
-                    soft = true;
-                    con2 = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_FSHDR_SCRGB:
-                    // LPM_CONFIG_FS2SCRGB_2020: true, true, true, false, false
-                    con = true;
-                    soft = true;
-                    con2 = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_2084:
-                    // LPM_CONFIG_HDR10RAW_2020: false, false, false, false,
-                    // true
-                    scaleOnly = true;
-                    break;
-                case FfxLpmDisplayMode::FFX_LPM_DISPLAYMODE_HDR10_SCRGB:
-                    // LPM_CONFIG_HDR10SCRGB_2020: false, false, true, false,
-                    // false
-                    con2 = true;
-                    break;
-            }
-            break;
-    }
-
-    FfxPopulateLpmConsts(
-        con,
-        soft,
-        con2,
-        clip,
-        scaleOnly,
-        outCon,
-        outSoft,
-        outCon2,
-        outClip,
-        outScaleOnly);
-
     lpmConstants.shoulder = (shoulderContrast != 1.0f) ? 1 : 0;
-    lpmConstants.con = outCon;
-    lpmConstants.soft = outSoft;
-    lpmConstants.con2 = outCon2;
-    lpmConstants.clip = outClip;
-    lpmConstants.scaleOnly = outScaleOnly;
     lpmConstants.pad = 0;
     return lpmConstants;
 }
@@ -635,8 +411,7 @@ NODE_EXECUTION_FUNCTION(lpm)
     if (!storage.cached_program) {
         ProgramDesc cs_program_desc;
         cs_program_desc.shaderType = nvrhi::ShaderType::Compute;
-        cs_program_desc.set_path("../lpm/ffx_lpm_filter_pass.slang")
-            .set_entry_name("main");
+        cs_program_desc.set_path("lpm.slang").set_entry_name("main");
 
         std::vector<ShaderMacro> macros;
         macros.push_back({ "FFX_HALF", "0" });

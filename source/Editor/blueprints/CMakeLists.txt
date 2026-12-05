@@ -11,4 +11,7 @@ RUZINO_ADD_LIB(
 )
 
 set_target_properties(blueprints PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(nodes_ui_imgui PUBLIC ${CMAKE_CURRENT_LIST_DIR}/imgui/imgui-node-editor)
+target_include_directories(blueprints PUBLIC
+    "$<BUILD_INTERFACE:${RUZINO_THIRD_PARTY_SDK_DIR}/include>")
+target_link_libraries(blueprints PRIVATE
+    "$<LINK_LIBRARY:WHOLE_ARCHIVE,RuzinoDeps::ImGuiNodeEditor>")

@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifndef MATERIALX_GENSLANG_EXPORT_H
-#define MATERIALX_GENSLANG_EXPORT_H
+#ifndef RUZINO_MATERIALX_EXPORT_H
+#define RUZINO_MATERIALX_EXPORT_H
 
 #include "../../api.h"
 

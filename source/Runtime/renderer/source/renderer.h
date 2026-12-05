@@ -15,6 +15,7 @@ class Hd_RUZINO_Renderer {
     virtual ~Hd_RUZINO_Renderer();
     void SetAovBindings(const HdRenderPassAovBindingVector& aovBindings);
     virtual void Render(HdRenderThread* render_thread);
+    void PrewarmPathTracing();
     void Clear();
 
     void MarkAovBuffersUnconverged();
@@ -35,8 +36,6 @@ class Hd_RUZINO_Renderer {
     std::atomic<int> _completedSamples;
 
     int _ambientOcclusionSamples = 16;
-    // A callback that interprets embree error codes and injects them into
-    // the hydra logging system.
 
     // The bound aovs for this renderer.
     HdRenderPassAovBindingVector _aovBindings;
@@ -49,6 +48,7 @@ class Hd_RUZINO_Renderer {
 
     const Hd_RUZINO_Camera* camera_ = nullptr;
     Hd_RUZINO_RenderParam* render_param;
+    bool path_tracing_prewarm_checked_ = false;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

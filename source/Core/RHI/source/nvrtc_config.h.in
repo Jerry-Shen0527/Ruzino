@@ -6,7 +6,7 @@
 
 // Include directories
 #define OptiX_RELATIVE_INCLUDE_DIRS @OptiX_RELATIVE_INCLUDE_DIRS@ "@OptiX_DIR@/include",
-#define OptiX_ABSOLUTE_INCLUDE_DIRS @OptiX_ABSOLUTE_INCLUDE_DIRS@ "@GLM_INCLUDE_DIR@"
+#define OptiX_ABSOLUTE_INCLUDE_DIRS @OptiX_ABSOLUTE_INCLUDE_DIRS@
 
 // Signal whether to use NVRTC or not
 #cmakedefine01 CUDA_NVRTC_ENABLED

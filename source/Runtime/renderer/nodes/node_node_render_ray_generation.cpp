@@ -6,7 +6,6 @@
 #include "shaders/utils/CameraParameters.h"
 #include "shaders/utils/ray.slang"
 #include "shaders/utils/view_cb.h"
-#include "spdlog/spdlog.h"
 #include "utils/cam_to_view_contants.h"
 #include "utils/math.h"
 #include "utils/resource_cleaner.hpp"
@@ -130,10 +129,6 @@ NODE_EXECUTION_FUNCTION(node_render_ray_generation)
             params, image_size[0] * image_size[1], false, true);
 
     if (any_change) {
-        // spdlog::info(
-        //     "Ray Generation Node: view changed: {}, size changed: {}, camera
-        //     " "param changed: {}", view_changed, size_changed,
-        //     camera_param_changed);
         auto random_seeds =
             params.get_input<nvrhi::TextureHandle>("random seeds");
         auto constant_buffer = get_free_camera_planarview_cb(params);
@@ -164,12 +159,10 @@ NODE_EXECUTION_FUNCTION(node_render_ray_generation)
         ComputeContext& context = *storage.cached_compute_context;
         context.finish_setting_pso();
     }
-    spdlog::info("[hangprobe] raygen exec begin");
     storage.cached_compute_context->begin();
     storage.cached_compute_context->dispatch(
         {}, *storage.cached_program_vars, image_size[0], 32, image_size[1], 32);
     storage.cached_compute_context->finish();
-    spdlog::info("[hangprobe] raygen exec done");
 
     params.set_output("Rays", storage.ray_buffer);
     params.set_output("Pixel Target", storage.pixel_target_buffer);

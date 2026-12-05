@@ -135,7 +135,10 @@ class HD_RUZINO_API Hd_RUZINO_Mesh final : public HdMesh {
     struct PrimvarSource {
         VtValue data;
         HdInterpolation interpolation;
+        TfToken role;
     };
+
+    const PrimvarSource* _FindTextureCoordinates() const;
 
     TfHashMap<TfToken, PrimvarSource, TfToken::HashFunctor> _primvarSourceMap;
 };

@@ -30,6 +30,7 @@
 #include <spdlog/spdlog.h>
 
 #include <iostream>
+#include <mutex>
 
 #include "RHI/Hgi/desc_conversion.hpp"
 #include "RHI/rhi.hpp"
@@ -41,12 +42,14 @@
 #include "gpu_compute.h"
 #include "hd_RUZINO/render_global_payload.hpp"
 #include "instancer.h"
+#include "internal/memory/DeviceMemoryPool.hpp"
 #include "light.h"
 #include "material/material.h"
 #include "material/materialX.h"
 #include "node_exec_eager_render.hpp"
 #include "nodes/system/node_system.hpp"
 #include "nvrhi/nvrhi.h"
+#include "path_tracing_pipeline.h"
 #include "pxr/imaging/hd/extComputation.h"
 #include "renderBuffer.h"
 #include "renderParam.h"
@@ -267,6 +270,8 @@ HdAovDescriptor Hd_RUZINO_RenderDelegate::GetDefaultAovDescriptor(
 Hd_RUZINO_RenderDelegate::~Hd_RUZINO_RenderDelegate()
 {
     _renderThread.StopThread();
+    _renderParam->texture_loads.Wait();
+    _renderParam->InstanceCollection->prewarmed_path_tracing.reset();
 
     // Clean up GPU Scene Assembler before destroying other resources
     GPUSceneAssember::destroy_instance();
@@ -318,6 +323,13 @@ HdResourceRegistrySharedPtr Hd_RUZINO_RenderDelegate::GetResourceRegistry()
 
 void Hd_RUZINO_RenderDelegate::CommitResources(HdChangeTracker* tracker)
 {
+    // All Sync tasks are complete. Finish uploads before the render pass
+    // consumes geometry or material texture descriptors.
+    _renderParam->texture_loads.Wait();
+    if (_renderParam->mesh_uploads_pending.exchange(false)) {
+        std::lock_guard lock(execution_launch_mutex);
+        RHI::get_device()->waitForIdle();
+    }
 }
 
 HdRenderPassSharedPtr Hd_RUZINO_RenderDelegate::CreateRenderPass(
@@ -521,6 +533,7 @@ void Hd_RUZINO_RenderDelegate::DestroySprim(HdSprim* sPrim)
 
     auto material = dynamic_cast<Hd_RUZINO_Material*>(sPrim);
     if (material) {
+        _renderParam->texture_loads.Wait();
         materials.erase(material->GetId());
     }
     delete sPrim;

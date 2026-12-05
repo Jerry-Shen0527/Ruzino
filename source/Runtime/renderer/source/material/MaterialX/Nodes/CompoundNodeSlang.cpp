@@ -5,51 +5,16 @@
 
 #include "CompoundNodeSlang.h"
 
-#include <MaterialXCore/Definition.h>
-#include <MaterialXCore/Document.h>
-#include <MaterialXCore/Library.h>
-#include <MaterialXGenShader/HwShaderGenerator.h>
+#include <MaterialXGenShader/GenContext.h>
+#include <MaterialXGenHw/HwShaderGenerator.h>
 #include <MaterialXGenShader/ShaderGenerator.h>
-#include <MaterialXGenShader/Util.h>
-#include <assert.h>
 
-#include <iostream>
+#include <cassert>
 
 MATERIALX_NAMESPACE_BEGIN
 ShaderNodeImplPtr CompoundNodeSlang::create()
 {
     return std::make_shared<CompoundNodeSlang>();
-}
-
-void CompoundNodeSlang::initialize(
-    const InterfaceElement& element,
-    GenContext& context)
-{
-    ShaderNodeImpl::initialize(element, context);
-
-    if (!element.isA<NodeGraph>()) {
-        throw ExceptionShaderGenError(
-            "Element '" + element.getName() +
-            "' is not a node graph implementation");
-    }
-
-    const NodeGraph& graph = static_cast<const NodeGraph&>(element);
-
-    _functionName = graph.getName();
-    context.getShaderGenerator().getSyntax().makeValidName(_functionName);
-
-    // For compounds we do not want to publish all internal inputs
-    // so always use the reduced interface for this graph.
-    const ShaderInterfaceType oldShaderInterfaceType =
-        context.getOptions().shaderInterfaceType;
-    context.getOptions().shaderInterfaceType = SHADER_INTERFACE_REDUCED;
-
-    _rootGraph = ShaderGraph::create(nullptr, graph, context);
-    context.getOptions().shaderInterfaceType = oldShaderInterfaceType;
-
-    // Set hash using the function name.
-    // TODO: Could be improved to include the full function signature.
-    _hash = std::hash<string>{}(_functionName);
 }
 
 void CompoundNodeSlang::setValues(
@@ -75,18 +40,6 @@ void CompoundNodeSlang::setValues(
     }
 
     ShaderNodeImpl::setValues(node, shaderNode, context);
-}
-
-void CompoundNodeSlang::createVariables(
-    const ShaderNode&,
-    GenContext& context,
-    Shader& shader) const
-{
-    // Gather shader inputs from all child nodes
-    for (const ShaderNode* childNode : _rootGraph->getNodes()) {
-        childNode->getImplementation().createVariables(
-            *childNode, context, shader);
-    }
 }
 
 void CompoundNodeSlang::emitFunctionDefinition(

@@ -1,22 +1,25 @@
 set(CUDA_NVRTC_ENABLED 1)
-set(OptiX_INCLUDE ${CMAKE_CURRENT_LIST_DIR}/include/RHI/internal/optix)
-# Merge $ENV{INCLUDE} with current include directories
-string(REPLACE "\\" "/" ENV_INCLUDE_LIST "$ENV{INCLUDE}")
-string(REPLACE ";" "\", \\\n  \"" ENV_INCLUDE_LIST "${ENV_INCLUDE_LIST}")
-
-set(OptiX_ABSOLUTE_INCLUDE_DIRS "\\
-  \"${OptiX_INCLUDE}\", \\
-  \"${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}/cuda/std\", \\
-  \"${GLM_INCLUDE_DIR}\", \\
-  \"${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}\", \\
-  \"${OptiX_ABSOLUTE_INCLUDE_DIRS}\", ")
+set(nvrtc_include_dirs
+    "${RUZINO_OPTIX_INCLUDE_DIR}"
+    "${CMAKE_CURRENT_LIST_DIR}/include/RHI/internal/optix"
+    "${GLM_INCLUDE_DIR}"
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+)
+foreach(dir IN LISTS CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES)
+    if(IS_DIRECTORY "${dir}/cuda/std")
+        list(APPEND nvrtc_include_dirs "${dir}/cuda/std")
+    endif()
+endforeach()
+list(REMOVE_ITEM nvrtc_include_dirs "")
+list(JOIN nvrtc_include_dirs "\", \\\n  \"" nvrtc_include_entries)
+set(OptiX_ABSOLUTE_INCLUDE_DIRS "\\\n  \"${nvrtc_include_entries}\"")
 
   # NVRTC include paths relative to the sample path
 set(OptiX_RELATIVE_INCLUDE_DIRS "\\
   \"include\", \\
   \".\", ")
 
-set(CUDA_NVRTC_FLAGS -std=c++20 -arch compute_70 -lineinfo -use_fast_math -default-device -rdc true -D__x86_64 -D__CUDACC_RTC__ CACHE STRING "Semi-colon delimit multiple arguments." FORCE)
+set(CUDA_NVRTC_FLAGS -std=c++20 -arch compute_75 -lineinfo -use_fast_math -default-device -rdc true -D__x86_64 -D__CUDACC_RTC__ CACHE STRING "Semi-colon delimit multiple arguments." FORCE)
 mark_as_advanced(CUDA_NVRTC_FLAGS)
 
 # Build a null-terminated option list for NVRTC

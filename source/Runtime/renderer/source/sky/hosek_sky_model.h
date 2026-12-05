@@ -7,15 +7,8 @@
 // Reference implementation: ArHosekSkyModel v1.4a (BSD-3-Clause) by
 // Lukas Hosek and Alexander Wilkie, Charles University, Prague.
 //
-// This file ports ONLY the RGB cooking math (the CPU-side
-// CookConfiguration/CookRadianceConfiguration that turn the precomputed
-// dataset tables into a compact per-channel state) — enough to fill a tiny
-// constant buffer each frame. The per-pixel radiance evaluation itself runs
-// in the dome-light callable shader (eval_dome_light_hosek_wilkie.slang).
-//
-// The RGB dataset tables live in ArHosekSkyModelData_RGB.h (verbatim from the
-// official 1.4a distribution, BSD-3-Clause) — using RGB avoids an XYZ->RGB
-// matrix in the shader.
+// The CPU converts the reference library's RGB state to the compact layout
+// read by the dome-light callable (eval_dome_light_hosek_wilkie.slang).
 #pragma once
 
 #include <cstdint>

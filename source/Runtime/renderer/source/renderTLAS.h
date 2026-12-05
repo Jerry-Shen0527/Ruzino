@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+
 #include "Lights/EmissiveMeshRegistry.h"
 #include "api.h"
 #include "geometries/mesh.h"
@@ -13,6 +15,7 @@
 #include "internal/memory/SceneArray.hpp"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
+class PathTracingPipeline;
 
 class HD_RUZINO_API Hd_RUZINO_RenderInstanceCollection {
    public:
@@ -91,19 +94,30 @@ class HD_RUZINO_API Hd_RUZINO_RenderInstanceCollection {
         return require_rebuild_tlas;
     }
 
-    // Track material changes
-    uint32_t material_version = 0;
+    // Program changes also invalidate consumers of the material data.
     void mark_materials_dirty()
     {
-        material_version++;
+        ++material_version;
+        ++material_shader_version;
+    }
+    void mark_material_parameters_dirty()
+    {
+        ++material_version;
     }
     uint32_t get_material_version() const
     {
-        return material_version;
+        return material_version.load();
+    }
+    uint32_t get_material_shader_version() const
+    {
+        return material_shader_version.load();
     }
 
+    std::atomic<uint32_t> material_version{ 0 };
+    std::atomic<uint32_t> material_shader_version{ 0 };
+
     // Track geometry/buffer changes
-    uint32_t geometry_version = 0;
+    std::atomic<uint32_t> geometry_version{ 0 };
     void mark_geometry_dirty()
     {
         geometry_version++;
@@ -114,7 +128,7 @@ class HD_RUZINO_API Hd_RUZINO_RenderInstanceCollection {
     }
 
     // track light changes
-    uint32_t light_version = 0;
+    std::atomic<uint32_t> light_version{ 0 };
     void mark_lights_dirty()
     {
         light_version++;
@@ -130,8 +144,11 @@ class HD_RUZINO_API Hd_RUZINO_RenderInstanceCollection {
     // descs; see rebuild_tlas).
     nvrhi::BufferHandle tlas_instance_staging;
 
-    bool require_rebuild_tlas = true;
+    std::atomic<bool> require_rebuild_tlas{ true };
     void rebuild_tlas();
+
+   public:
+    std::unique_ptr<PathTracingPipeline> prewarmed_path_tracing;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE
