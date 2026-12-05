@@ -610,17 +610,20 @@ def download_with_progress(url, zip_path, dry_run=False):
         print(f"[DRY RUN] Would download from {url} to {zip_path}")
         return
 
-    # Ensure the directory exists
-    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
-
-    response = requests.get(url, stream=True)
-    file_size = int(response.headers.get("Content-Length", 0))
-    with tqdm(total=file_size, unit="B", unit_scale=True, desc=zip_path) as pbar:
-        with open(zip_path, "wb") as file_handle:
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    file_handle.write(chunk)
-                    pbar.update(len(chunk))
+    destination = Path(zip_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as staging_dir:
+        staged = Path(staging_dir) / destination.name
+        with requests.get(url, stream=True, timeout=(20, 120)) as response:
+            response.raise_for_status()
+            file_size = int(response.headers.get("Content-Length", 0))
+            with tqdm(total=file_size, unit="B", unit_scale=True, desc=str(destination)) as pbar:
+                with staged.open("wb") as file_handle:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            file_handle.write(chunk)
+                            pbar.update(len(chunk))
+        staged.replace(destination)
 
 
 openusd_version = "26.08"
