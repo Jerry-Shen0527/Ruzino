@@ -29,9 +29,6 @@
 // USD Hio for HDR/EXR support
 #include "pxr/imaging/hio/image.h"
 
-RUZINO_NAMESPACE_OPEN_SCOPE
-class DescriptorTableManager;
-RUZINO_NAMESPACE_CLOSE_SCOPE
 #include "pxr/imaging/hio/types.h"
 
 // NVRHI includes
@@ -378,19 +375,22 @@ inline bool ReadTextureDirectly(
     int height,
     std::vector<uint8_t>& texture_data)
 {
-    auto hacked_handle =
+    auto aov_texture =
         renderer->GetRendererSetting(pxr::TfToken("VulkanColorAov"));
-    if (!hacked_handle.IsHolding<const void*>()) {
+    if (!aov_texture.IsHolding<const void*>()) {
+        return false;
+    }
+    // The render delegate exposes the ITexture* itself through the VtValue.
+    auto* texture = static_cast<nvrhi::ITexture*>(
+        const_cast<void*>(aov_texture.Get<const void*>()));
+    if (!texture) {
         return false;
     }
 
     spdlog::info("Using direct texture copy method...");
 
-    auto bare_pointer = hacked_handle.Get<const void*>();
-    auto texture =
-        *static_cast<nvrhi::ITexture**>(const_cast<void*>(bare_pointer));
-
-    texture_data.resize(width * height * 4 * sizeof(float));
+    const size_t row_size = static_cast<size_t>(width) * 4 * sizeof(float);
+    texture_data.resize(height * row_size);
 
     // Create staging texture once and reuse command list
     static nvrhi::StagingTextureHandle staging_texture;
@@ -400,17 +400,22 @@ inline bool ReadTextureDirectly(
         command_list = Ruzino::RHI::get_device()->createCommandList();
     }
 
+    const auto format = texture->getDesc().format;
     if (!staging_texture || staging_texture->getDesc().width != width ||
-        staging_texture->getDesc().height != height) {
+        staging_texture->getDesc().height != height ||
+        staging_texture->getDesc().format != format) {
         nvrhi::TextureDesc staging_desc;
         staging_desc.debugName = "headless_staging";
         staging_desc.width = width;
         staging_desc.height = height;
-        staging_desc.format = texture->getDesc().format;
+        staging_desc.format = format;
         staging_desc.initialState = nvrhi::ResourceStates::CopyDest;
 
         staging_texture = Ruzino::RHI::get_device()->createStagingTexture(
             staging_desc, nvrhi::CpuAccessMode::Read);
+    }
+    if (!command_list || !staging_texture) {
+        return false;
     }
 
     // Single command list operation
@@ -424,8 +429,14 @@ inline bool ReadTextureDirectly(
     size_t pitch;
     auto mapped = Ruzino::RHI::get_device()->mapStagingTexture(
         staging_texture, {}, nvrhi::CpuAccessMode::Read, &pitch);
+    if (!mapped) {
+        return false;
+    }
+    if (pitch < row_size) {
+        Ruzino::RHI::get_device()->unmapStagingTexture(staging_texture);
+        return false;
+    }
 
-    size_t row_size = width * 4 * sizeof(float);
     if (pitch == row_size) {
         // Contiguous memory - single memcpy
         memcpy(texture_data.data(), mapped, height * row_size);
@@ -451,7 +462,8 @@ inline bool ReadTextureCPU(
     HgiUniquePtr& hgi,
     int width,
     int height,
-    std::vector<uint8_t>& texture_data)
+    std::vector<uint8_t>& texture_data,
+    HgiFormat& texture_format)
 {
     spdlog::info("Using CPU readback method...");
 
@@ -461,13 +473,13 @@ inline bool ReadTextureCPU(
         return false;
     }
 
-    auto tex_desc = hgi_texture->GetDescriptor();
-    size_t bytes_per_pixel = GetBytesPerPixel(tex_desc.format);
+    texture_format = hgi_texture->GetDescriptor().format;
+    size_t bytes_per_pixel = GetBytesPerPixel(texture_format);
     size_t buffer_size = width * height * bytes_per_pixel;
 
     spdlog::info(
         "Texture format: {}, bytes per pixel: {}, buffer size: {}",
-        static_cast<int>(tex_desc.format),
+        static_cast<int>(texture_format),
         bytes_per_pixel,
         buffer_size);
 
@@ -498,78 +510,6 @@ inline std::string LoadJSONScript(const std::string& filename)
         content += line + "\n";
     }
     return content;
-}
-
-inline nvrhi::rt::IAccelStruct* GetTLAS(UsdImagingGLEngine* renderer)
-{
-    auto tlas_handle = renderer->GetRendererSetting(pxr::TfToken("VulkanTLAS"));
-    if (!tlas_handle.IsHolding<const void*>()) {
-        spdlog::warn("Failed to get TLAS from renderer");
-        return nullptr;
-    }
-
-    spdlog::info("Successfully retrieved TLAS handle from renderer");
-
-    auto bare_pointer = tlas_handle.Get<const void*>();
-    auto tlas_ptr =
-        static_cast<nvrhi::rt::IAccelStruct*>(const_cast<void*>(bare_pointer));
-
-    return tlas_ptr;
-}
-
-inline nvrhi::IBuffer* GetInstanceDescBuffer(UsdImagingGLEngine* renderer)
-{
-    auto handle =
-        renderer->GetRendererSetting(pxr::TfToken("VulkanInstanceDescBuffer"));
-    if (!handle.IsHolding<const void*>()) {
-        spdlog::warn("Failed to get InstanceDescBuffer from renderer");
-        return nullptr;
-    }
-
-    auto bare_pointer = handle.Get<const void*>();
-    return static_cast<nvrhi::IBuffer*>(const_cast<void*>(bare_pointer));
-}
-
-inline nvrhi::IBuffer* GetMeshDescBuffer(UsdImagingGLEngine* renderer)
-{
-    auto handle =
-        renderer->GetRendererSetting(pxr::TfToken("VulkanMeshDescBuffer"));
-    if (!handle.IsHolding<const void*>()) {
-        spdlog::warn("Failed to get MeshDescBuffer from renderer");
-        return nullptr;
-    }
-
-    auto bare_pointer = handle.Get<const void*>();
-    return static_cast<nvrhi::IBuffer*>(const_cast<void*>(bare_pointer));
-}
-
-inline Ruzino::DescriptorTableManager* GetBindlessBufferTable(
-    UsdImagingGLEngine* renderer)
-{
-    auto handle =
-        renderer->GetRendererSetting(pxr::TfToken("VulkanBindlessBufferTable"));
-    if (!handle.IsHolding<const void*>()) {
-        spdlog::warn("Failed to get BindlessBufferTable from renderer");
-        return nullptr;
-    }
-
-    auto bare_pointer = handle.Get<const void*>();
-    return static_cast<Ruzino::DescriptorTableManager*>(
-        const_cast<void*>(bare_pointer));
-}
-
-inline nvrhi::IBindingLayout* GetBindlessBufferLayout(
-    UsdImagingGLEngine* renderer)
-{
-    auto handle = renderer->GetRendererSetting(
-        pxr::TfToken("VulkanBindlessBufferLayout"));
-    if (!handle.IsHolding<const void*>()) {
-        spdlog::warn("Failed to get BindlessBufferLayout from renderer");
-        return nullptr;
-    }
-
-    auto bare_pointer = handle.Get<const void*>();
-    return static_cast<nvrhi::IBindingLayout*>(const_cast<void*>(bare_pointer));
 }
 
 }  // namespace RenderUtil
