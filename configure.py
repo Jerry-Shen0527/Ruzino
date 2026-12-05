@@ -1045,6 +1045,13 @@ def checkout_sdk_source(sdk_dir, name, url, revision, dry_run):
     if not (source / ".git").is_dir():
         subprocess.run(["git", "clone", "--no-checkout", url, str(source)], check=True)
     git = ["git", "-C", str(source)]
+    # A pinned revision can outlive the upstream branch that advertised it.
+    revision_tree = subprocess.run(
+        [*git, "cat-file", "-e", f"{revision}^{{tree}}"],
+        stderr=subprocess.DEVNULL,
+    )
+    if revision_tree.returncode != 0:
+        subprocess.run([*git, "fetch", "--no-tags", "origin", revision], check=True)
     subprocess.run([*git, "checkout", "--detach", revision], check=True)
     if (source / ".gitmodules").is_file():
         subprocess.run([*git, "submodule", "update", "--init", "--recursive"], check=True)
