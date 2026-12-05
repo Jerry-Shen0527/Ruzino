@@ -27,16 +27,23 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 BINARY_DIR = PROJECT_ROOT / "Binaries" / "Release"
 
 
-def _build_rig(path, yup_identity=True, sun_dir=(0.5, 0.7, 0.5)):
+def _build_rig(path, yup_identity=True, sun_dir=(0.5, 0.7, 0.5), up_axis=None):
     """Author a HosekWilkieSky + DistantLight child directly with pxr.
 
     yup_identity: dome without a transform (attribute is world-space).
-    Otherwise a Z-up stage: dome carries RotX(-90) so its local +Y zenith
-    points at world +Z and the attribute is dome-local.
+    Otherwise a dome carrying RotX(-90) so its local +Y zenith points at
+    world +Z and the attribute is dome-local.
+    up_axis: optionally author the stage upAxis metadata ("Z"). This is the
+    Ruzino.exe convention — the dome prim itself stays at identity and the
+    RENDERER folds the stage→Y-up rotation into the dome's world→local
+    matrix (renderer sky/up_axis.h), so world_sun_direction must compose
+    the inverse of that same rotation.
     """
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux
 
     stage = Usd.Stage.CreateNew(str(path))
+    if up_axis is not None:
+        UsdGeom.SetStageUpAxis(stage, up_axis)
     sky = stage.DefinePrim("/Sky", "HosekWilkieSky")
     assert sky, "HosekWilkieSky prim definition not registered"
     if not yup_identity:
@@ -50,15 +57,14 @@ def _build_rig(path, yup_identity=True, sun_dir=(0.5, 0.7, 0.5)):
     return stage
 
 
-def _child_row2(pxr_stage):
-    """Row 2 (light travel direction) of the child light's transform."""
+def _child_travel_direction(pxr_stage):
+    """The child light's local -Z axis expressed in world space."""
     from pxr import Gf, UsdGeom
 
     sun = pxr_stage.GetPrimAtPath("/Sky/Sun")
     xform = UsdGeom.Xformable(sun)
     mat = xform.ComputeLocalToWorldTransform(0.0)
-    row2 = mat.GetRow(2)
-    return Gf.Vec3d(row2[0], row2[1], row2[2])
+    return mat.TransformDir(Gf.Vec3d(0.0, 0.0, -1.0))
 
 
 def test_schema_registration(tmp_path):
@@ -91,7 +97,7 @@ def test_sync_helper_both_conventions(tmp_path):
     world = stage_py.world_sun_direction(pxr_stage, "/Sky")
     assert world == pytest.approx((1.0, 0.0, 0.0), abs=1e-5)
     stage_py.sync_sun_light(pxr_stage, "/Sky", pxr_stage.GetRootLayer())
-    assert _child_row2(pxr_stage) == pytest.approx(
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
         Gf.Vec3d(-1.0, 0.0, 0.0), abs=1e-5)
 
     # Z-up stage: dome RotX(-90); the local +Y zenith maps to world +Z.
@@ -103,7 +109,31 @@ def test_sync_helper_both_conventions(tmp_path):
     world2 = stage_py.world_sun_direction(pxr_stage2, "/Sky")
     assert world2 == pytest.approx((0.0, 0.0, 1.0), abs=1e-5)
     stage_py.sync_sun_light(pxr_stage2, "/Sky", pxr_stage2.GetRootLayer())
-    assert _child_row2(pxr_stage2) == pytest.approx(
+    assert _child_travel_direction(pxr_stage2) == pytest.approx(
+        Gf.Vec3d(0.0, 0.0, -1.0), abs=1e-5)
+
+
+def test_sync_helper_zup_stage_metadata(tmp_path):
+    """The Ruzino.exe convention: upAxis=Z in the stage metadata, dome prim
+    at identity. The renderer folds the stage→Y-up rotation into the dome's
+    world→local matrix (renderer sky/up_axis.h), so the local +Y zenith sun
+    must land at world +Z — and the synced child must point back at it.
+    Pins the sign of the twin rotation in hosek_sky.cpp; drifting from the
+    renderer twin shows up as test_sky_zenith_follows_stage_up_axis."""
+    import stage_py
+    from pxr import Gf
+
+    p = tmp_path / "rig_zup_metadata.usda"
+    _build_rig(p, yup_identity=True, sun_dir=(0.0, 1.0, 0.0), up_axis="Z")
+    stage = stage_py.Stage(str(p))
+    pxr_stage = stage.get_pxr_stage()
+
+    world = stage_py.world_sun_direction(pxr_stage, "/Sky")
+    assert world == pytest.approx((0.0, 0.0, 1.0), abs=1e-5), (
+        "the dome-local +Y (zenith) sun must map to stage +Z on an "
+        "upAxis=Z stage")
+    stage_py.sync_sun_light(pxr_stage, "/Sky", pxr_stage.GetRootLayer())
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
         Gf.Vec3d(0.0, 0.0, -1.0), abs=1e-5)
 
 
@@ -117,25 +147,24 @@ def test_live_linkage_on_edit(tmp_path):
     _build_rig(p, yup_identity=True, sun_dir=(1.0, 0.0, 0.0))
     stage = stage_py.Stage(str(p))
     pxr_stage = stage.get_pxr_stage()
-    # Untouched so far: the child has no transform, so row 2 is the identity
-    # convention's local +Z.
-    assert _child_row2(pxr_stage) == pytest.approx(
-        Gf.Vec3d(0.0, 0.0, 1.0), abs=1e-5)
+    # Before the first sync, the child emits along world -Z.
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
+        Gf.Vec3d(0.0, 0.0, -1.0), abs=1e-5)
 
     sky = pxr_stage.GetPrimAtPath("/Sky")
-    sky.GetAttribute("inputs:sunDirection").Set(Gf.Vec3f(0.0, 0.0, 1.0))
+    sky.GetAttribute("inputs:sunDirection").Set(Gf.Vec3f(0.0, 0.0, -1.0))
 
     # The sync is deferred to the next tick (mutating the stage inside its
     # own UsdNotice dispatch aborts USD); the app frame loop does this at
     # 60 Hz.
     stage.tick(1.0 / 60.0)
-    assert _child_row2(pxr_stage) == pytest.approx(
-        Gf.Vec3d(0.0, 0.0, -1.0), abs=1e-4)
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
+        Gf.Vec3d(0.0, 0.0, 1.0), abs=1e-4)
 
     # A no-op second edit (unrelated attribute) must not corrupt the child.
     sky.CreateAttribute("inputs:turbidity", Sdf.ValueTypeNames.Float).Set(4.0)
-    assert _child_row2(pxr_stage) == pytest.approx(
-        Gf.Vec3d(0.0, 0.0, -1.0), abs=1e-4)
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
+        Gf.Vec3d(0.0, 0.0, 1.0), abs=1e-4)
 
 
 def test_persistence_via_modifier_sidecar(tmp_path):
@@ -152,12 +181,12 @@ def test_persistence_via_modifier_sidecar(tmp_path):
     sky = pxr_stage.GetPrimAtPath("/Sky")
     sky.GetAttribute("inputs:sunDirection").Set(Gf.Vec3f(1.0, 0.0, 0.0))
     stage.tick(1.0 / 60.0)
-    assert _child_row2(pxr_stage) == pytest.approx(
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
         Gf.Vec3d(-1.0, 0.0, 0.0), abs=1e-4)
     assert stage.save()
 
     reloaded = stage_py.Stage(str(p))
-    assert _child_row2(reloaded.get_pxr_stage()) == pytest.approx(
+    assert _child_travel_direction(reloaded.get_pxr_stage()) == pytest.approx(
         Gf.Vec3d(-1.0, 0.0, 0.0), abs=1e-4)
 
 
@@ -177,6 +206,56 @@ def test_rig_without_sun_child_is_valid(tmp_path):
     sky.GetAttribute("inputs:sunDirection").Set(Gf.Vec3f(1.0, 0.0, 0.0))
     # No exception: the emit fires, tick applies the sync, finds no child
     # and returns success.
+
+
+
+def test_keyed_sun_follows_render_time(tmp_path):
+    """A KEYED sunDirection drives the child light through tick: moving the
+    render time (playback/scrub) re-syncs the rig at the evaluated time.
+    The atmosphere counterpart of the camera lock's "view follows
+    animation" — the dome already evaluates samples via Hydra, this pins
+    the child DistantLight following the same samples."""
+    import math
+
+    import stage_py
+    from pxr import Gf, Usd
+
+    p = tmp_path / "rig_keyed.usda"
+    _build_rig(p, yup_identity=True, sun_dir=(1.0, 0.0, 0.0))
+    stage = stage_py.Stage(str(p))
+    pxr_stage = stage.get_pxr_stage()
+
+    # Two keys: t=0 -> +X (horizon), t=10 -> +Y (zenith).
+    attr = pxr_stage.GetPrimAtPath("/Sky").GetAttribute("inputs:sunDirection")
+    attr.Set(Gf.Vec3f(1.0, 0.0, 0.0), 0.0)
+    attr.Set(Gf.Vec3f(0.0, 1.0, 0.0), 10.0)
+
+    stage.set_render_time(0.0)
+    stage.tick(1.0 / 60.0)
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
+        Gf.Vec3d(-1.0, 0.0, 0.0), abs=1e-4)
+
+    stage.set_render_time(10.0)
+    stage.tick(1.0 / 60.0)
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
+        Gf.Vec3d(0.0, -1.0, 0.0), abs=1e-4)
+
+    # Midway: USD linearly interpolates the samples; normalized (0.5,0.5,0).
+    stage.set_render_time(5.0)
+    stage.tick(1.0 / 60.0)
+    s = math.sqrt(0.5)
+    assert _child_travel_direction(pxr_stage) == pytest.approx(
+        Gf.Vec3d(-s, -s, 0.0), abs=1e-3)
+
+    # A static (unkeyed) rig is untouched by the time-follow: its child
+    # keeps pointing away from the authored default sun.
+    p2 = tmp_path / "rig_static_follow.usda"
+    _build_rig(p2, yup_identity=True, sun_dir=(0.0, 1.0, 0.0))
+    stage2 = stage_py.Stage(str(p2))
+    stage2.set_render_time(7.0)
+    stage2.tick(1.0 / 60.0)
+    assert _child_travel_direction(stage2.get_pxr_stage()) == pytest.approx(
+        Gf.Vec3d(0.0, -1.0, 0.0), abs=1e-4)
 
 
 if __name__ == "__main__":

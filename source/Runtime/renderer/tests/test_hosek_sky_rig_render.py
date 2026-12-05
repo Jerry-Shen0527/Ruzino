@@ -215,7 +215,7 @@ def _rig_scene(up_axis, ground_points, ground_normal, pole_points):
 def _mismatch_scene(up_axis, ground_points, ground_normal, pole_points):
     # Plain (non-rig) dome + a DistantLight pointing the OTHER way: the
     # scene renders exactly as authored — shadow follows the LIGHT.
-    dirw = "(%.4f, %.4f, %.4f, 0)" % _wrong_sun_dirw(up_axis)
+    toward_sun = "(%.4f, %.4f, %.4f, 0)" % tuple(-x for x in _wrong_sun_dirw(up_axis))
     return _base_scene(up_axis, ground_points, ground_normal, pole_points, """
 
     def DistantLight "WrongSun"
@@ -230,7 +230,7 @@ def _mismatch_scene(up_axis, ground_points, ground_normal, pole_points):
     {
         float inputs:intensity = 1.0
     }
-""" % dirw)
+""" % toward_sun)
 
 
 def _sync_rig(stage_path):
@@ -242,6 +242,46 @@ def _sync_rig(stage_path):
     st = Usd.Stage.Open(str(stage_path))
     stage_py.sync_sun_light(st, "/World/Sky", st.GetRootLayer())
     st.GetRootLayer().Save()
+
+
+def _sky_only_scene(up_axis):
+    """Camera at the origin looking toward +X, tilted slightly up along the
+    STAGE's up axis (so the frame spans zenith-at-top to horizon-at-bottom),
+    plus the Hosek dome. No geometry: a pure sky frame.
+
+    Uses a plain DomeLight with an explicit inputs:shader_path — the same
+    authoring pattern as the demo scripts (render_hosek_sky.py etc.).
+    HosekWilkieSky-typed prims currently do not produce dome light sprims
+    under the Hydra 2 scene-index stack (schema fallback alone never
+    reaches the renderer); separate issue, not what this test pins."""
+    if up_axis == "Y":
+        eye, target, up = (0, 0, 0), (1, 0.15, 0), (0, 1, 0)
+    else:
+        eye, target, up = (0, 0, 0), (1, 0, 0.15), (0, 0, 1)
+    cam = _camera_matrix(eye, target, up)
+    return """#usda 1.0
+(
+    metersPerUnit = 1
+    upAxis = "%s"
+)
+
+def Camera "Camera"
+{
+    float2 clippingRange = (0.05, 1e5)
+    float focalLength = 35.0
+    float horizontalAperture = 36.0
+    float verticalAperture = 20.25
+    matrix4d xformOp:transform = ( %s )
+    uniform token[] xformOpOrder = ["xformOp:transform"]
+}
+
+def DomeLight "Sky"
+{
+    float inputs:intensity = 1.0
+    string inputs:shader_path = "callables/eval_dome_light_hosek_wilkie.slang"
+    custom float3 inputs:sunDirection = (0.5, 0.7, 0.5)
+}
+""" % (up_axis, cam)
 
 
 def _render(binary_dir, stage_path, tmp_path, name, size=128, frames=8):
@@ -278,7 +318,8 @@ def _shadow_sides(img):
 )
 def test_rig_shadow_follows_sky_sun(tmp_path):
     """Rig scenes: shadow falls along the sky's sun (screen left), for both
-    the Y-up identity convention and the Z-up RotX(-90) dome transform."""
+    the Y-up and the Z-up stage (the dome prim stays at identity; the
+    renderer folds the stage→Y-up rotation — sky/up_axis.h)."""
     workspace_root, binary_dir = ab.prepare_env()
 
     for name, up_axis in [("yup", "Y"), ("zup", "Z")]:
@@ -297,6 +338,48 @@ def test_rig_shadow_follows_sky_sun(tmp_path):
             f"(left={left:.4f} < right={right:.4f}) — schema fallback "
             "sunDirection did not reach the renderer or the synced child "
             "direction is wrong")
+
+
+@pytest.mark.skipif(
+    not ab.hydra_py_available(ab.prepare_env()[1]),
+    reason="hd_RUZINO_py not built",
+)
+def test_sky_zenith_follows_stage_up_axis(tmp_path):
+    """The sky dome honors the stage's upAxis metadata for BOTH Y-up and
+    Z-up stages (Ruzino.exe authors Z on every new stage): the zenith —
+    the bluest sky — must sit at the TOP of frame and no half of the frame
+    may be black.
+
+    Regression for the "up on its side" bug: the dome used to evaluate in
+    raw stage space, so on a Z-up stage the zenith landed on a horizontal
+    axis and the below-horizon hemisphere painted half the frame black
+    (sky/up_axis.h documents the protocol)."""
+    workspace_root, binary_dir = ab.prepare_env()
+
+    for name, up_axis in [("yup", "Y"), ("zup", "Z")]:
+        stage = tmp_path / f"sky_zenith_{name}.usda"
+        stage.write_text(_sky_only_scene(up_axis))
+
+        img = _render(binary_dir, stage, tmp_path, f"zenith_{name}")
+        img = np.flipud(img)  # row 0 of the texture is the frame bottom
+        rgb = img[:, :, :3]
+        lum = rgb.mean(axis=2)
+        blue = rgb[:, :, 2] - lum
+
+        h, w = rgb.shape[:2]
+        top_mean = float(lum[: h // 2].mean())
+        bot_mean = float(lum[h // 2:].mean())
+        top_blue = float(blue[: h // 2].mean())
+        bot_blue = float(blue[h // 2:].mean())
+
+        assert top_mean > 1e-3 and bot_mean > 1e-3, (
+            f"{name}: half the frame is black (top={top_mean:.4f}, "
+            f"bottom={bot_mean:.4f}) — the below-horizon hemisphere covers "
+            "half the sky, the dome is being evaluated in the wrong frame")
+        assert top_blue > bot_blue + 0.01, (
+            f"{name}: zenith not at the top of frame (top_blue="
+            f"{top_blue:.4f} vs bot_blue={bot_blue:.4f}) — the sky is "
+            "rotated; the stage up-axis is not reaching the dome light")
 
 
 @pytest.mark.skipif(

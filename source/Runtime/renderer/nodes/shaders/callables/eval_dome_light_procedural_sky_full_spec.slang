@@ -73,18 +73,20 @@ float atmosphericTransmittance(float lambda, float zenithAngle, float altitude)
     return exp(-opticalDepth);
 }
 
-// Sky radiance for a given wavelength
+// Sky radiance for a given wavelength. viewDir/sunDir are DOME-LOCAL with
+// +Y up (the convention shared by every dome callable — see
+// eval_dome_light_procedural_sky.slang and HosekSkyEval.slang).
 float skyRadianceAtWavelength(float lambda, float3 viewDir, float3 sunDir)
 {
     float cosGamma = dot(viewDir, sunDir);
     float gamma = acos(clamp(cosGamma, -1.0, 1.0));  // Scattering angle
 
     // Zenith angle
-    float zenithAngle = acos(clamp(viewDir.z, -1.0, 1.0));
-    float sunZenith = acos(clamp(sunDir.z, -1.0, 1.0));
+    float zenithAngle = acos(clamp(viewDir.y, -1.0, 1.0));
+    float sunZenith = acos(clamp(sunDir.y, -1.0, 1.0));
 
-    // For directions below horizon (viewDir.z < 0), provide ambient ground radiance
-    if (viewDir.z < 0.0) {
+    // For directions below horizon (viewDir.y < 0), provide ambient ground radiance
+    if (viewDir.y < 0.0) {
         // Ground ambient: reflected skylight (simplified as wavelength-dependent diffuse)
         float groundAlbedo = 0.5;  // Typical ground albedo
         // Use solar spectrum attenuated by atmosphere as indirect illumination
@@ -136,8 +138,9 @@ void eval_dome_light_procedural_sky_full_spec(inout DomeLightCallableData data)
 {
     float3 rayDir = data.localDirection;
 
-    // Sun direction (can be parameterized)
-    float3 sunDir = normalize(float3(0.5, 0.5, 0.7));
+    // Sun direction in dome-local space (+Y up), matching the shared
+    // convention: y = sin(elevation).
+    float3 sunDir = normalize(float3(0.5, 0.7, 0.5));
 
     // Create spectral sky by computing radiance at each wavelength
     SampledSpectrum skySpectrum = SampledSpectrum(0.0);

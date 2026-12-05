@@ -5,6 +5,7 @@
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/usd/sdf/layer.h>
 #include <pxr/usd/usd/editTarget.h>
+#include <pxr/usd/usdGeom/metrics.h>
 #include <pxr/usd/usdGeom/xformable.h>
 #include <spdlog/spdlog.h>
 
@@ -15,13 +16,31 @@ namespace {
 inline const pxr::TfToken hosek_type_token{ "HosekWilkieSky" };
 inline const pxr::TfToken sun_direction_attr{ "inputs:sunDirection" };
 
+// Twin of ruzino::stage_to_yup_rotation
+// (source/Runtime/renderer/source/sky/up_axis.h) — the stage module cannot
+// include renderer headers (no shared library between them). The renderer
+// folds this rotation into the dome light's world->local matrix (light.cpp
+// dome Sync), so mapping the dome-local sun back to WORLD space below
+// requires composing its inverse. Keep the twins in sync;
+// renderer/tests/test_hosek_sky_rig_render.py fails if they drift.
+pxr::GfMatrix4d _StageToYupRotation(const pxr::UsdStageRefPtr& stage)
+{
+    if (pxr::UsdGeomGetStageUpAxis(stage) == pxr::TfToken("Z")) {
+        // Row-vector +Z -> +Y, matching the renderer twin.
+        return pxr::GfMatrix4d(1.0)
+            .SetRotate(pxr::GfRotation(pxr::GfVec3d::XAxis(), -90.0));
+    }
+    return pxr::GfMatrix4d(1.0);
+}
+
 }  // namespace
 
 bool world_sun_direction(
     const pxr::UsdStageRefPtr& stage,
     const pxr::SdfPath& sky_path,
     pxr::GfVec3f& out_dir,
-    std::string* err)
+    std::string* err,
+    pxr::UsdTimeCode time)
 {
     auto set_err = [&](const std::string& msg) {
         if (err)
@@ -45,16 +64,22 @@ bool world_sun_direction(
     pxr::UsdAttribute attr = sky.GetAttribute(sun_direction_attr);
     pxr::GfVec3f sun_local(0.5f, 0.7f, 0.5f);
     if (attr && attr.HasAuthoredValue()) {
-        attr.Get<pxr::GfVec3f>(&sun_local, pxr::UsdTimeCode::Default());
+        // Evaluated at `time`: a keyed attribute interpolates between its
+        // samples (playback follow); an unkeyed one reads its default, so
+        // static rigs behave identically whatever time is passed.
+        attr.Get<pxr::GfVec3f>(&sun_local, time);
     }
 
-    // The dome evaluates in its LOCAL frame; the same world->local mapping
-    // the sky shader applies means the inverse maps the local sun back to
-    // world space.
+    // The dome evaluates in its LOCAL frame (+Y up by convention); the
+    // renderer's world->local matrix additionally carries the stage→Y-up
+    // rotation (sky/up_axis.h protocol), so mapping the local sun back to
+    // world space requires that rotation's inverse BEFORE the prim
+    // transform's.
     pxr::UsdGeomXformable xform(sky);
     pxr::GfMatrix4d world_xf =
         xform.ComputeLocalToWorldTransform(pxr::UsdTimeCode::Default());
     pxr::GfVec3d world(sun_local[0], sun_local[1], sun_local[2]);
+    world = _StageToYupRotation(stage).GetInverse().TransformDir(world);
     world = world_xf.GetInverse().TransformDir(world);
 
     pxr::GfVec3f dir(
@@ -73,7 +98,8 @@ bool sync_sun_light(
     const pxr::UsdStageRefPtr& stage,
     const pxr::SdfPath& sky_path,
     std::string* err,
-    const pxr::SdfLayerHandle& layer)
+    const pxr::SdfLayerHandle& layer,
+    pxr::UsdTimeCode time)
 {
     auto set_err = [&](const std::string& msg) {
         if (err)
@@ -109,34 +135,30 @@ bool sync_sun_light(
     }
 
     pxr::GfVec3f world_sun;
-    if (!world_sun_direction(stage, sky_path, world_sun, err)) {
+    if (!world_sun_direction(stage, sky_path, world_sun, err, time)) {
         return false;
     }
 
-    // The renderer reads the DistantLight's travel direction from row 2 of
-    // its WORLD transform (= away from the sun). Hydra hands the delegate
-    // the composed local-to-world matrix, so the child's LOCAL rotation must
-    // cancel its parent chain: express -world_sun in the light's parent
-    // frame and rotate local +Z onto that. For a light directly under the
-    // sky this is simply the dome-local -sunDirection.
+    // USD distant lights emit along local -Z. Express the direction toward
+    // the sun in the child's parent frame and align its local +Z with it.
     pxr::UsdGeomXformable sun_xform(sun);
     pxr::GfMatrix4d parent_xf =
         sun_xform.ComputeParentToWorldTransform(pxr::UsdTimeCode::Default());
-    pxr::GfVec3d local_travel = parent_xf.GetInverse().TransformDir(
-        pxr::GfVec3d(-world_sun[0], -world_sun[1], -world_sun[2]));
+    pxr::GfVec3d local_sun =
+        parent_xf.GetInverse().TransformDir(pxr::GfVec3d(world_sun));
     {
-        double len = local_travel.GetLength();
+        double len = local_sun.GetLength();
         if (len < 1e-9) {
             return set_err(
                 "sun direction degenerate in the light's parent frame");
         }
-        local_travel /= len;
+        local_sun /= len;
     }
 
     // Row-vector convention: (0,0,1) * M picks row 2 of M.
     pxr::GfMatrix4d light_xf(1.0);
     light_xf.SetRotate(
-        pxr::GfRotation(pxr::GfVec3d(0.0, 0.0, 1.0), local_travel));
+        pxr::GfRotation(pxr::GfVec3d(0.0, 0.0, 1.0), local_sun));
 
     // Single matrix xformOp into the session (modifier) layer — same
     // non-destructive convention as every editor-side transform authoring.

@@ -124,20 +124,6 @@ Stage::~Stage()
 
 void Stage::tick(float ellapsed_time)
 {
-    // HosekWilkieSky sun-rig: apply pending syncs. The sync is deferred out
-    // of the UsdNotice dispatch (see hosek_sky_maybe_emit) because mutating
-    // the stage inside its own change notification aborts USD; at frame
-    // rate the one-tick delay is imperceptible.
-    if (!pending_sun_syncs_.empty()) {
-        for (const pxr::SdfPath& sky_path : pending_sun_syncs_) {
-            std::string err;
-            if (!sync_sun_light(stage, sky_path, &err)) {
-                spdlog::warn("[hosek_sky] sun sync failed: {}", err);
-            }
-        }
-        pending_sun_syncs_.clear();
-    }
-
     // NOTE: ecs::AnimationSystem is intentionally not ticked here — its
     // AnimationComponent was never populated in production. The live
     // per-prim driver is DynamicLogicComponent (view loop below);
@@ -149,6 +135,32 @@ void Stage::tick(float ellapsed_time)
     // from the widgets through set_render_time / set_playing.
     if (playing_) {
         advance_playback(ellapsed_time);
+    }
+
+    // HosekWilkieSky sun-rig sync. Two triggers share one pass: edits
+    // (queued into pending_sun_syncs_ DEFERRED out of the UsdNotice
+    // dispatch, because mutating the stage inside its own change
+    // notification aborts USD) and the render time moving (playback or
+    // scrubbing), which re-syncs so a KEYED sunDirection drives the child
+    // light at the evaluated time — the same "view follows animation"
+    // contract as the camera lock. Static rigs early out inside
+    // sync_sun_light without authoring anything.
+    bool sky_time_moved = !last_sky_sync_time_valid_ ||
+                          render_time_code != last_sky_sync_time_;
+    if (!pending_sun_syncs_.empty() ||
+        (sky_time_moved && !sky_rigs_.empty())) {
+        last_sky_sync_time_ = render_time_code;
+        last_sky_sync_time_valid_ = true;
+        // maybe_emit inserts into sky_rigs_ on every sky edit, so the
+        // discovered set is a superset of the pending queue.
+        for (const pxr::SdfPath& sky_path : sky_rigs_) {
+            std::string err;
+            if (!sync_sun_light(
+                    stage, sky_path, &err, nullptr, render_time_code)) {
+                spdlog::warn("[hosek_sky] sun sync failed: {}", err);
+            }
+        }
+        pending_sun_syncs_.clear();
     }
 
     // Update physics system
@@ -380,6 +392,40 @@ pxr::UsdLuxDomeLight Stage::create_dome_light(const pxr::SdfPath& path) const
     shader_path_attr.Set(std::string(""));  // Empty by default
 
     return light;
+}
+
+pxr::UsdPrim Stage::create_sky_rig(const pxr::SdfPath& path) const
+{
+    int id = 0;
+    pxr::SdfPath sky_path;
+    do {
+        sky_path =
+            path.AppendPath(pxr::SdfPath("sky_" + std::to_string(id)));
+        ++id;
+    } while (stage->GetPrimAtPath(sky_path));
+
+    // Codeless schema (RuzinoSky plugInfo): no generated C++ class, so the
+    // rig is defined by type name. turbidity / groundAlbedo / shader_path
+    // resolve from the schema fallbacks — authoring shader_path would
+    // shadow the fallback that ACTIVATES the Hosek sky.
+    pxr::UsdPrim sky =
+        stage->DefinePrim(sky_path, pxr::TfToken("HosekWilkieSky"));
+
+    // Author the sun direction explicitly (same value as the fallback):
+    // the resulting notice seeds the rig's first sync on the next tick.
+    sky.CreateAttribute(
+           pxr::TfToken("inputs:sunDirection"), pxr::SdfValueTypeNames->Float3)
+        .Set(pxr::GfVec3f(0.5f, 0.7f, 0.5f));
+
+    // The rig's sun. Its direction is owned by stage/hosek_sky.cpp from
+    // here on; only intensity/aperture are prim defaults (intensity 8
+    // matches the sun-binding render tests' convention).
+    pxr::UsdLuxDistantLight sun = pxr::UsdLuxDistantLight::Define(
+        stage, sky_path.AppendChild(pxr::TfToken("Sun")));
+    sun.GetIntensityAttr().Set(8.0f);
+    sun.GetAngleAttr().Set(0.5f);
+
+    return sky;
 }
 
 void Stage::remove_prim(const pxr::SdfPath& path)
@@ -808,6 +854,7 @@ bool Stage::OpenStage(const std::string& path)
     // entities (the legacy per-frame Traverse used to mask this).
     install_stage_listener();
     seed_dynamic_logic_entities();
+    seed_sky_rigs();
 
     // View rig: rebind to the new stage's /metadata prim (the previous
     // stage's rig state does not carry over) and stop playback.
@@ -947,6 +994,7 @@ void Stage::initialize_ecs_systems()
     // Discovery seeding: marked prims loaded from file predate the listener
     // and would otherwise never be picked up.
     seed_dynamic_logic_entities();
+    seed_sky_rigs();
 
     // HosekWilkieSky sun-rig linkage: notice -> bus -> deferred sync. The
     // subscriber only QUEUES the sky here — mutating the stage inside its
@@ -990,6 +1038,21 @@ void Stage::install_stage_listener()
     // Don't call CapturePrimSnapshot - fully depend on USD notice mechanism.
     // Prims that already exist are picked up by seed_dynamic_logic_entities()
     // instead.
+}
+
+void Stage::seed_sky_rigs()
+{
+    sky_rigs_.clear();
+    if (!stage) {
+        return;
+    }
+    // One-time catch-up for rigs that predate the listener (loaded from
+    // file); rigs created later arrive through hosek_sky_maybe_emit.
+    for (const auto& prim : stage->Traverse()) {
+        if (prim.GetTypeName() == pxr::TfToken("HosekWilkieSky")) {
+            sky_rigs_.insert(prim.GetPath());
+        }
+    }
 }
 
 void Stage::seed_dynamic_logic_entities()
@@ -1240,6 +1303,9 @@ void Stage::hosek_sky_maybe_emit(const pxr::SdfPath& path)
     }
     pxr::UsdPrim prim = stage->GetPrimAtPath(path.GetPrimPath());
     if (prim && prim.GetTypeName() == pxr::TfToken("HosekWilkieSky")) {
+        // Any change touching the sky proves the rig exists — keep the
+        // discovered set (tick's playback follow) current as a side effect.
+        sky_rigs_.insert(prim.GetPath());
         events_.emit_any(HOSEK_SKY_SUN_EDITED, std::any(path.GetPrimPath()));
     }
 }
@@ -1263,6 +1329,10 @@ void Stage::on_prim_added(const pxr::UsdPrim& prim)
 
 void Stage::on_prim_removed(const pxr::SdfPath& path)
 {
+    // A removed sky prim leaves the discovered rig set (its child light is
+    // removed with it).
+    sky_rigs_.erase(path.GetPrimPath());
+
     // Delete corresponding entity
     auto entity = find_entity_by_path(path);
     if (entity != entt::null) {

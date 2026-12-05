@@ -5,6 +5,7 @@
 #include "internal/memory/SceneArray.hpp"
 #include "nvrhi/nvrhi.h"
 #include "pxr/base/gf/vec3f.h"
+#include "pxr/base/tf/token.h"
 #include "pxr/imaging/garch/glApi.h"
 #include "pxr/imaging/hd/light.h"
 #include "pxr/imaging/hd/material.h"
@@ -281,6 +282,12 @@ class HD_RUZINO_API Hd_RUZINO_Dome_Light : public Hd_RUZINO_Light {
     std::string shader_path;
     bool has_valid_shader =
         false;  // True only if shader_path points to a valid file
+
+    // Stage up-axis from the scene-index root's __usdUpAxis data source,
+    // cached after the first dome Sync (sky/up_axis.h owns the protocol).
+    pxr::TfToken _QueryStageUpAxis(HdSceneDelegate* sceneDelegate);
+    bool stage_up_axis_queried = false;
+    pxr::TfToken stage_up_axis;
 
     // Hosek-Wilkie analytic sky: cooked polynomial state, uploaded once per
     // (turbidity, albedo, sun direction) change. hosek_state_index is the row

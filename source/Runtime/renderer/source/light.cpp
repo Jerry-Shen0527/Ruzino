@@ -16,11 +16,15 @@
 #include "pxr/imaging/hd/changeTracker.h"
 #include "pxr/imaging/hd/rprimCollection.h"
 #include "pxr/imaging/hd/sceneDelegate.h"
+#include "pxr/imaging/hd/sceneIndex.h"
+#include "pxr/imaging/hd/dataSourceTypeDefs.h"
 #include "pxr/imaging/hio/image.h"
 #include "pxr/usd/sdr/shaderNode.h"
 #include "pxr/usd/usd/tokens.h"
 #include "pxr/usdImaging/usdImaging/tokens.h"
+#include "pxr/usdImaging/usdImaging/usdUpAxisSchema.h"
 #include "renderParam.h"
+#include "sky/up_axis.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 using namespace pxr;
@@ -301,9 +305,9 @@ void Hd_RUZINO_Distant_Light::Sync(
         auto transform =
             this->Get(HdTokens->transform).GetWithDefault<GfMatrix4d>();
 
-        // Extract direction from transform
+        // USD emits along local -Z, and LightData stores the travel direction.
         GfVec4d zDir = GfVec4f(transform.GetRow(2));
-        _direction = GfVec3f(zDir[0], zDir[1], zDir[2]);
+        _direction = -GfVec3f(zDir[0], zDir[1], zDir[2]).GetNormalized();
 
         // Get angle parameter if available
         VtValue angleValue =
@@ -888,6 +892,42 @@ void Hd_RUZINO_Dome_Light::_PrepareDomeLight(
     radiance *= finalIntensity;
 }
 
+pxr::TfToken Hd_RUZINO_Dome_Light::_QueryStageUpAxis(
+    HdSceneDelegate* sceneDelegate)
+{
+    if (stage_up_axis_queried) {
+        return stage_up_axis;
+    }
+    stage_up_axis_queried = true;
+    stage_up_axis = pxr::TfToken("Y");
+
+    // The stage's upAxis, as published by UsdImaging on the scene index
+    // root prim's __usdUpAxis data source. Works for every engine driving
+    // this delegate (editor RuzinoEngine, offline HydraRenderer); falls
+    // back to Y-up (USD's own fallback) when the source is absent.
+    HdSceneIndexBaseRefPtr terminal =
+        sceneDelegate ? sceneDelegate->GetRenderIndex()
+                            .GetTerminalSceneIndex()
+                      : HdSceneIndexBaseRefPtr();
+    if (!terminal) {
+        return stage_up_axis;
+    }
+    HdSceneIndexPrim root =
+        terminal->GetPrim(pxr::SdfPath::AbsoluteRootPath());
+    pxr::UsdImagingUsdUpAxisSchema schema =
+        pxr::UsdImagingUsdUpAxisSchema::GetFromParent(root.dataSource);
+    if (schema.IsDefined()) {
+        pxr::HdTokenDataSourceHandle ds = schema.GetUpAxis();
+        if (ds) {
+            pxr::TfToken token = ds->GetTypedValue(0.0f);
+            if (!token.IsEmpty()) {
+                stage_up_axis = token;
+            }
+        }
+    }
+    return stage_up_axis;
+}
+
 void Hd_RUZINO_Dome_Light::Sync(
     HdSceneDelegate* sceneDelegate,
     HdRenderParam* renderParam,
@@ -1073,6 +1113,16 @@ void Hd_RUZINO_Dome_Light::Sync(
         if (domeOffset.IsHolding<GfMatrix4d>()) {
             transform = domeOffset.UncheckedGet<GfMatrix4d>() * transform;
         }
+
+        // Up-axis protocol (sky/up_axis.h): fold the stage→Y-up rotation in
+        // so the frame the shaders evaluate in matches the documented
+        // dome-local +Y-up convention whatever the stage declares
+        // (Ruzino.exe stages are Z-up). inputs:sunDirection and the Hosek
+        // cook are authored in that same frame and pass through unchanged;
+        // stage-side, hosek_sky.cpp composes the inverse.
+        transform =
+            transform *
+            ruzino::stage_to_yup_rotation(_QueryStageUpAxis(sceneDelegate));
 
         // Store transformation matrix for dome light rotation
         for (int i = 0; i < 4; ++i) {

@@ -3,6 +3,7 @@
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdLux/sphereLight.h>
 
+#include <unordered_set>
 #include <vector>
 
 #include "camera/camera_lock.hpp"
@@ -70,6 +71,15 @@ class STAGE_API Stage {
         const pxr::SdfPath& path = pxr::SdfPath::EmptyPath()) const;
 
     pxr::UsdLuxDomeLight create_dome_light(
+        const pxr::SdfPath& path = pxr::SdfPath::EmptyPath()) const;
+
+    // Hosek-Wilkie sky rig (the editor's atmosphere entry): a
+    // HosekWilkieSky dome — RuzinoSky codeless schema, no generated C++
+    // class — carrying an authored inputs:sunDirection, plus a "Sun"
+    // DistantLight child whose direction the tick loop keeps synced to it
+    // (stage/hosek_sky.cpp). turbidity / groundAlbedo / shader_path come
+    // from the schema fallbacks until edited.
+    pxr::UsdPrim create_sky_rig(
         const pxr::SdfPath& path = pxr::SdfPath::EmptyPath()) const;
 
     pxr::UsdLuxSphereLight create_sphere_light(const pxr::SdfPath& path) const
@@ -319,6 +329,17 @@ class STAGE_API Stage {
     EventBus events_;
     bool sun_link_subscribed_ = false;
     std::vector<pxr::SdfPath> pending_sun_syncs_;
+
+    // Discovered HosekWilkieSky rigs (seeded at open, kept current by the
+    // prim-changed notice). tick() re-syncs each rig's child light at the
+    // render time when that time moves, so a KEYED sunDirection drives the
+    // sun through playback — the dome itself already evaluates time samples
+    // through Hydra; the child DistantLight does not, hence this follow.
+    // Unkeyed rigs early out inside sync_sun_light without authoring.
+    std::unordered_set<pxr::SdfPath, pxr::SdfPath::Hash> sky_rigs_;
+    pxr::UsdTimeCode last_sky_sync_time_;
+    bool last_sky_sync_time_valid_ = false;
+    void seed_sky_rigs();
 
     // Persistent modifier layer (sidecar file)
     pxr::SdfLayerHandle modifier_layer_;
