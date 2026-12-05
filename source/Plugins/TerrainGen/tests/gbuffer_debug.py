@@ -122,7 +122,7 @@ sun = UsdLux.DistantLight.Define(rstage, "/Sun")
 sun.CreateIntensityAttr().Set(6.0)
 sun_xf = Gf.Matrix4d()
 sun_xf.SetIdentity()
-sun_xf.SetRow(2, Gf.Vec4d(-0.3, -0.75, -0.5, 0.0))
+sun_xf.SetRow(2, Gf.Vec4d(0.3, 0.75, 0.5, 0.0))
 UsdGeom.Xformable(sun).AddTransformOp().Set(sun_xf)
 rstage.GetRootLayer().Save()
 

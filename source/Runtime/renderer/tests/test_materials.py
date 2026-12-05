@@ -1,94 +1,92 @@
 """Material rendering tests — verify materials render correctly."""
 
-import os
-import sys
-from pathlib import Path
 import numpy as np
 import pytest
 
-
-def _prepare_env():
-    script_dir = Path(__file__).parent.resolve()
-    workspace_root = script_dir.parent.parent.parent.parent
-    binary_dir = workspace_root / "Binaries" / "Release"
-
-    os.environ.setdefault('PXR_USD_WINDOWS_DLL_PATH', str(binary_dir))
-    mtlx_stdlib = binary_dir / "libraries"
-    if mtlx_stdlib.exists():
-        os.environ.setdefault('PXR_MTLX_STDLIB_SEARCH_PATHS', str(mtlx_stdlib))
-
-    os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ.get('PATH', '')
-    if hasattr(os, 'add_dll_directory'):
-        try:
-            os.add_dll_directory(str(binary_dir))
-        except Exception:
-            pass
-
-    if str(binary_dir) not in sys.path:
-        sys.path.insert(0, str(binary_dir))
-
-    return workspace_root, binary_dir
+from renderer_test_support import (
+    _build_render_graph,
+    _find_test_scene,
+    _prepare_env,
+)
 
 
-def _find_test_scene(workspace_root):
-    script_dir = Path(__file__).parent.resolve()
-    builtin = script_dir / "test_scene.usda"
-    if builtin.exists():
-        return builtin
-    for candidate in ["shader_ball.usdc", "cornell_box_stage.usdc"]:
-        path = workspace_root / "Assets" / candidate
-        if path.exists():
-            return path
-    pytest.skip("No test USD scene found")
+def test_usd_uv_texture_source_color_space():
+    _, binary_dir = _prepare_env()
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
+    import hd_RUZINO_py as renderer
 
+    image_io = pytest.importorskip("PIL.Image")
+    output = binary_dir / "test_output" / "usd_uv_texture_color_space"
+    output.mkdir(parents=True, exist_ok=True)
+    image_io.new("RGB", (4, 4), (128, 128, 255)).save(output / "sample.png")
+    scene = output / "scene.usda"
+    stage = Usd.Stage.CreateNew(str(scene))
 
-def _locate_config(binary_dir: Path) -> Path:
-    primary = binary_dir / "render_nodes.json"
-    fallback = binary_dir.parent.parent / "Assets" / "Hd_RUZINO_RendererPlugin" / "render_nodes_save.json"
-    if primary.exists():
-        return primary
-    if fallback.exists():
-        return fallback
-    pytest.skip("No render node configuration found")
+    camera = UsdGeom.Camera.Define(stage, "/Camera")
+    camera.AddTranslateOp().Set(Gf.Vec3d(0, 0, 3))
+    camera.GetClippingRangeAttr().Set((0.1, 100))
+    camera.GetFocalLengthAttr().Set(50)
+    camera.GetHorizontalApertureAttr().Set(50)
+    camera.GetVerticalApertureAttr().Set(50)
+    UsdLux.DistantLight.Define(stage, "/Sun").GetIntensityAttr().Set(1)
 
+    for name, left, right, color_space in (
+        ("Raw", -2.5, -0.05, "raw"),
+        ("SRGB", 0.05, 2.5, "sRGB"),
+    ):
+        mesh = UsdGeom.Mesh.Define(stage, f"/{name}")
+        mesh.CreateSubdivisionSchemeAttr("none")
+        mesh.CreatePointsAttr(
+            [(left, -2, 0), (right, -2, 0), (right, 2, 0), (left, 2, 0)]
+        )
+        mesh.CreateFaceVertexCountsAttr([4])
+        mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar(
+            "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex
+        ).Set([(0, 0), (1, 0), (1, 1), (0, 1)])
+        material = UsdShade.Material.Define(stage, f"/{name}/Material")
+        shader = UsdShade.Shader.Define(stage, f"/{name}/Material/Surface")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0))
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.6)
+        material.CreateSurfaceOutput().ConnectToSource(
+            shader.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+        )
+        reader = UsdShade.Shader.Define(stage, f"/{name}/Material/Coordinates")
+        reader.CreateIdAttr("UsdPrimvarReader_float2")
+        reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+        texture = UsdShade.Shader.Define(stage, f"/{name}/Material/Texture")
+        texture.CreateIdAttr("UsdUVTexture")
+        texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("./sample.png")
+        texture.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(
+            reader.CreateOutput("result", Sdf.ValueTypeNames.Float2)
+        )
+        texture.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(1))
+        texture.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0))
+        texture.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set(color_space)
+        shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+            texture.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+        )
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    stage.GetRootLayer().Save()
 
-def _build_render_graph(hydra, binary_dir: Path, samples: int = 4):
-    """Build the standard path tracing render graph."""
-    import nodes_core_py as core
-    node_system = hydra.get_node_system()
-    node_system.load_configuration(str(_locate_config(binary_dir)))
-    node_system.init()
+    size, samples = 64, 8
+    hydra = renderer.HydraRenderer(str(scene), size, size)
+    try:
+        _build_render_graph(hydra, binary_dir, samples)
+        for _ in range(samples):
+            hydra.render()
+        rgb = np.asarray(hydra.get_output_texture()).reshape(size, size, 4)
+    finally:
+        hydra.stop()
 
-    tree = node_system.get_node_tree()
-    executor = node_system.get_node_tree_executor()
+    def red_to_blue(columns):
+        red, _, blue = np.median(rgb[24:40, columns, :3], axis=(0, 1))
+        assert blue > 0.1
+        return red / blue
 
-    rng = tree.add_node("rng_texture"); rng.ui_name = "RNG"
-    ray_gen = tree.add_node("node_render_ray_generation"); ray_gen.ui_name = "RayGen"
-    path_trace = tree.add_node("path_tracing"); path_trace.ui_name = "PathTracer"
-    accumulate = tree.add_node("accumulate"); accumulate.ui_name = "Accumulate"
-    rng_buffer = tree.add_node("rng_buffer"); rng_buffer.ui_name = "RNGBuffer"
-    present = tree.add_node("present_color"); present.ui_name = "Present"
-
-    tree.add_link(rng.get_output_socket("Random Number"), ray_gen.get_input_socket("random seeds"))
-    tree.add_link(ray_gen.get_output_socket("Pixel Target"), path_trace.get_input_socket("Pixel Target"))
-    tree.add_link(ray_gen.get_output_socket("Rays"), path_trace.get_input_socket("Rays"))
-    tree.add_link(rng_buffer.get_output_socket("Random Number"), path_trace.get_input_socket("Random Seeds"))
-    tree.add_link(path_trace.get_output_socket("Output"), accumulate.get_input_socket("Texture"))
-    tree.add_link(accumulate.get_output_socket("Accumulated"), present.get_input_socket("Color"))
-
-    executor.reset_allocator()
-    executor.prepare_tree(tree, present)
-
-    params = {
-        (ray_gen, "Aperture"): 0.0,
-        (ray_gen, "Focus Distance"): 2.0,
-        (ray_gen, "Scatter Rays"): False,
-        (accumulate, "Max Samples"): samples,
-    }
-    for (node, socket_name), value in params.items():
-        socket = node.get_input_socket(socket_name)
-        meta = core.to_meta_any(value)
-        executor.sync_node_from_external_storage(socket, meta)
+    assert red_to_blue(slice(12, 24)) == pytest.approx(128 / 255, abs=0.02)
+    assert red_to_blue(slice(40, 52)) == pytest.approx(0.216, abs=0.02)
 
 
 def test_render_default_materials():
@@ -120,6 +118,56 @@ def test_render_default_materials():
     rgb_mean = float(img[:, :, :3].mean())
 
     assert rgb_mean > 1e-3, f"Material render appears blank (mean={rgb_mean:.6f})"
+
+
+def test_preview_surface_opacity_modes():
+    workspace_root, binary_dir = _prepare_env()
+    import hd_RUZINO_py as renderer
+
+    scene_template = (
+        workspace_root / "source/tests/data/scenes/materials/mat_preview_surface.usda"
+    ).read_text(encoding="utf-8")
+    output = binary_dir / "test_output" / "preview_surface_opacity_modes"
+    output.mkdir(parents=True, exist_ok=True)
+    scene = output / "opacity_modes.usda"
+    source = "float inputs:opacity = 0.4"
+    assert scene_template.count(source) == 1
+    scene.write_text(
+        scene_template.replace(source, """
+        float inputs:opacity.timeSamples = { 0: 0.4, 1: 0.4, 2: 0.4, 3: 0, 4: 0.4, 5: 1, 6: 0.4, 7: 0.4, 8: 1, 9: 0.4 }
+        token inputs:opacityMode.timeSamples = { 0: "transparent", 1: "presence", 2: "transparent", 3: "presence", 4: "transparent", 5: "transparent", 6: "transparent", 7: "transparent" }
+        float inputs:opacityThreshold.timeSamples = { 0: 0, 1: 0, 2: 0.5, 3: 0, 4: 0.3, 5: 0, 6: 0, 7: 0, 8: 0.5, 9: 0.5 }
+        float inputs:ior.timeSamples = { 0: 1.5, 1: 1.5, 2: 1.5, 3: 1.5, 4: 1.5, 5: 1.5, 6: 1.01, 7: 1.8, 8: 1.5 }
+"""),
+        encoding="utf-8",
+    )
+
+    width, height, samples = 160, 120, 48
+    hydra = renderer.HydraRenderer(str(scene), width, height)
+    _build_render_graph(hydra, binary_dir, samples)
+    frames = []
+    try:
+        for time in range(10):
+            for _ in range(samples):
+                hydra.render(float(time))
+            image = np.asarray(hydra.get_output_texture(), dtype=np.float32)
+            image = image.reshape(height, width, 4)[:, :, :3]
+            assert np.isfinite(image).all()
+            frames.append(image)
+    finally:
+        hydra.stop()
+
+    def image_error(first, second):
+        return float(np.abs(frames[first] - frames[second]).mean())
+
+    # The hole matches zero presence, and the retained cutout matches an
+    # opaque surface. Their residual differences estimate Monte Carlo noise.
+    noise = max(image_error(2, 3), image_error(4, 5))
+    assert image_error(0, 1) > 1.3 * noise  # transparent versus presence
+    assert image_error(6, 7) > 1.3 * noise  # IOR bends transmitted rays
+    # The same live material goes from opaque to a cutout on the next sync.
+    resync_noise = max(image_error(8, 5), image_error(9, 2))
+    assert image_error(8, 9) > 1.3 * resync_noise
 
 
 def test_render_materialx_file():

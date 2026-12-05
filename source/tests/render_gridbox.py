@@ -176,19 +176,9 @@ m.SetRow(2, Gf.Vec4d(*(-_fwd).tolist(), 0.0))
 m.SetRow(3, Gf.Vec4d(*_eye.tolist(),    1.0))
 UsdGeom.Xformable(cam).AddTransformOp().Set(m)
 
-# DistantLight. Hd_RUZINO_Light (light.cpp:119,127) derives a distant light's
-# direction from the Z row of its world transform and treats it as a
-# directional vector (w=0). With NO transform, the Z row is the identity's
-# (0,0,1), so the light shines along +Z -- from BEHIND the box (whose visible
-# faces face the camera), leaving them unlit and the render black. We aim the
-# light from above-right, matching the camera's viewing side, so the three
-# visible faces are lit. The Z row of the light transform is the direction the
-# light SHINES TOWARD; we want it to point roughly toward (-0.4, -0.5, -0.8)
-# (down and toward the box from the camera side).
-light_xf = Gf.Matrix4d()
-light_xf.SetIdentity()
-# Z row = direction light shines toward (down-left-front, hitting visible faces)
-light_xf.SetRow(2, Gf.Vec4d(-0.4, -0.5, -0.8, 0.0))
+# Aim the light's local -Z from the camera side at the box's visible faces.
+light_xf = Gf.Matrix4d().SetRotate(
+    Gf.Rotation(Gf.Vec3d(0, 0, -1), Gf.Vec3d(-0.4, -0.5, -0.8)))
 UsdLux.DistantLight.Define(stage, "/Sun")
 sun = UsdLux.DistantLight.Get(stage, "/Sun")
 # Path tracer multiplies diffuseColor by intensity (light.cpp:247-249). An

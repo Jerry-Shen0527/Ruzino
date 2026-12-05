@@ -198,7 +198,7 @@ dome.CreateColorAttr().Set(Gf.Vec3f(0.55, 0.68, 0.95))
 
 sun_xf = Gf.Matrix4d()
 sun_xf.SetIdentity()
-sun_xf.SetRow(2, Gf.Vec4d(-0.35, -0.7, -0.45, 0.0))
+sun_xf.SetRow(2, Gf.Vec4d(0.35, 0.7, 0.45, 0.0))
 sun = UsdLux.DistantLight.Define(stage, "/World/Sun")
 sun.CreateIntensityAttr().Set(9.0)
 UsdGeom.Xformable(sun).AddTransformOp().Set(sun_xf)

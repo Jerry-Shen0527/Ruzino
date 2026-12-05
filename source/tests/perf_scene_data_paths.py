@@ -87,7 +87,6 @@ def scenario_light_churn(results, rounds):
 
     import numpy as np  # noqa: F401
     import pxr.Usd as Usd
-    import pxr.UsdGeom as UsdGeom
     from pxr import Gf, Sdf
     import hd_RUZINO_py as renderer
     from test_scene_mutation_consistency import (
@@ -103,8 +102,6 @@ def scenario_light_churn(results, rounds):
         prim.CreateAttribute("inputs:color", Sdf.ValueTypeNames.Color3f).Set(
             Gf.Vec3f(*color))
         prim.CreateAttribute("inputs:intensity", Sdf.ValueTypeNames.Float).Set(2.0)
-        UsdGeom.Xformable(prim).AddTransformOp().Set(Gf.Matrix4d(
-            1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1))
 
     hydra = renderer.HydraRenderer(str(scene), SIZE, SIZE)
     _build_render_graph(hydra, BIN, 4)

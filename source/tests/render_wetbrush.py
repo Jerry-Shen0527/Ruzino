@@ -362,7 +362,7 @@ def build_marker_scene(scene_path: Path):
     # diffuseColor (0.92,0.90,0.85) without saturating once the dome fill is
     # added underneath.
     light_xf = Gf.Matrix4d(); light_xf.SetIdentity()
-    light_xf.SetRow(2, Gf.Vec4d(-0.3, 0.4, -0.85, 0.0))
+    light_xf.SetRow(2, Gf.Vec4d(0.3, -0.4, 0.85, 0.0))
     UsdLux.DistantLight.Define(stage, "/Sun")
     sun = UsdLux.DistantLight.Get(stage, "/Sun")
     sun.CreateIntensityAttr().Set(3.0)

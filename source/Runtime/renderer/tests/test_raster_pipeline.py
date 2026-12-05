@@ -18,50 +18,14 @@ The default graph (render_nodes_save.json) is untouched; this test constructs
 the raster graph in-process with tree.add_node / tree.add_link.
 """
 
-import os
-import sys
 from pathlib import Path
 import numpy as np
 import pytest
 
-
-def _prepare_env():
-    import os
-    script_dir = Path(__file__).parent.resolve()
-    workspace_root = script_dir.parent.parent.parent.parent
-    build_type = os.environ.get("RZ_BUILD_TYPE", "Release")
-    binary_dir = workspace_root / "Binaries" / build_type
-    if not binary_dir.exists():
-        binary_dir = workspace_root / "Binaries" / "Release"
-
-    os.environ.setdefault('PXR_USD_WINDOWS_DLL_PATH', str(binary_dir))
-    mtlx_stdlib = binary_dir / "libraries"
-    if mtlx_stdlib.exists():
-        os.environ.setdefault('PXR_MTLX_STDLIB_SEARCH_PATHS', str(mtlx_stdlib))
-
-    os.environ['PATH'] = str(binary_dir) + os.pathsep + os.environ.get('PATH', '')
-    if hasattr(os, 'add_dll_directory'):
-        try:
-            os.add_dll_directory(str(binary_dir))
-        except Exception:
-            pass
-
-    if str(binary_dir) not in sys.path:
-        sys.path.insert(0, str(binary_dir))
-
-    return workspace_root, binary_dir
-
-
-def _find_test_scene(workspace_root):
-    script_dir = Path(__file__).parent.resolve()
-    builtin = script_dir / "test_scene.usda"
-    if builtin.exists():
-        return builtin
-    for candidate in ["shader_ball.usdc", "cornell_box_stage.usdc"]:
-        path = workspace_root / "Assets" / candidate
-        if path.exists():
-            return path
-    pytest.skip("No test USD scene found")
+from renderer_test_support import (
+    _find_test_scene,
+    _prepare_env,
+)
 
 
 def _locate_config(binary_dir: Path) -> Path:
@@ -163,17 +127,9 @@ def _build_instancer_scene(path: Path, cols: int = 5, rows: int = 4):
     instancer.CreatePositionsAttr().Set(positions)
     instancer.CreateProtoIndicesAttr().Set([0] * (cols * rows))
 
-    # Light from upper-right-front (dirW.Z < 0, see rasterization_pipeline.md)
+    # Aim the light's local -Z from upper-right-front toward the quads.
     target = Gf.Vec3d(-0.4, -0.5, -0.75).GetNormalized()
-    z_axis = Gf.Vec3d(0, 0, 1)
-    axis = Gf.Cross(z_axis, target)
-    if axis.GetLength() > 1e-9:
-        axis = axis / axis.GetLength()
-        angle = math.acos(max(-1.0, min(1.0, Gf.Dot(z_axis, target))))
-        m = Gf.Matrix4d().SetRotate(
-            Gf.Rotation(axis, math.degrees(angle)))
-    else:
-        m = Gf.Matrix4d().SetIdentity()
+    m = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, -1), target))
     light = UsdLux.DistantLight.Define(stage, '/Sun')
     light.GetIntensityAttr().Set(3.0)
     light.GetExposureAttr().Set(0.0)

@@ -136,14 +136,12 @@ def Xform "World"
 def DistantLight "Sun"
 {
     float inputs:intensity = 1.0
-    matrix4d xformOp:transform = ( (1,0,0,0), (0,-1,0,0), (0,0,-1,0), (0,0,0,1) )
-    uniform token[] xformOpOrder = ["xformOp:transform"]
 }
 
 def DistantLight "SunBack"
 {
     float inputs:intensity = 1.0
-    matrix4d xformOp:transform = ( (1,0,0,0), (0,1,0,0), (0,0,1,0), (0,0,0,1) )
+    matrix4d xformOp:transform = ( (1,0,0,0), (0,-1,0,0), (0,0,-1,0), (0,0,0,1) )
     uniform token[] xformOpOrder = ["xformOp:transform"]
 }
 
@@ -271,8 +269,6 @@ def SphereLight "Bulb"
 def DistantLight "Sun"
 {
     float inputs:intensity = 1.0
-    matrix4d xformOp:transform = ( (1,0,0,0), (0,-1,0,0), (0,0,-1,0), (0,0,0,1) )
-    uniform token[] xformOpOrder = ["xformOp:transform"]
 }
 """
 
@@ -350,8 +346,6 @@ def Xform "World"
 def DistantLight "Sun"
 {
     float inputs:intensity = 1.0
-    matrix4d xformOp:transform = ( (1,0,0,0), (0,-1,0,0), (0,0,-1,0), (0,0,0,1) )
-    uniform token[] xformOpOrder = ["xformOp:transform"]
 }
 """
 

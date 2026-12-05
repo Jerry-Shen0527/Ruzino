@@ -171,14 +171,14 @@ sun_xf = Gf.Matrix4d()
 sun_xf.SetIdentity()
 # Steeper sun arriving from the +x/+z side so the valley walls that face
 # the close-up camera are lit, not backlit.
-sun_xf.SetRow(2, Gf.Vec4d(-0.45, -0.85, -0.3, 0.0))
+sun_xf.SetRow(2, Gf.Vec4d(0.45, 0.85, 0.3, 0.0))
 UsdGeom.Xformable(sun).AddTransformOp().Set(sun_xf)
 
 fill = UsdLux.DistantLight.Define(rstage, "/Fill")
 fill.CreateIntensityAttr().Set(1.5)
 fill_xf = Gf.Matrix4d()
 fill_xf.SetIdentity()
-fill_xf.SetRow(2, Gf.Vec4d(0.6, -0.3, 0.55, 0.0))
+fill_xf.SetRow(2, Gf.Vec4d(-0.6, 0.3, -0.55, 0.0))
 UsdGeom.Xformable(fill).AddTransformOp().Set(fill_xf)
 
 # Procedural sky dome (plain DomeLight + shader_path callable is the dome

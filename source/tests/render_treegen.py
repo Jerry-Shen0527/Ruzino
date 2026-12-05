@@ -324,14 +324,14 @@ UsdGeom.Xformable(cam).AddTransformOp().Set(
 # Key light from the camera side + softer fill from the left
 light_xf = Gf.Matrix4d()
 light_xf.SetIdentity()
-light_xf.SetRow(2, Gf.Vec4d(-0.3, -0.75, -0.5, 0.0))
+light_xf.SetRow(2, Gf.Vec4d(0.3, 0.75, 0.5, 0.0))
 sun = UsdLux.DistantLight.Define(rstage, "/Sun")
 sun.CreateIntensityAttr().Set(9.0)
 UsdGeom.Xformable(sun).AddTransformOp().Set(light_xf)
 
 fill_xf = Gf.Matrix4d()
 fill_xf.SetIdentity()
-fill_xf.SetRow(2, Gf.Vec4d(0.6, -0.3, 0.55, 0.0))
+fill_xf.SetRow(2, Gf.Vec4d(-0.6, 0.3, -0.55, 0.0))
 fill = UsdLux.DistantLight.Define(rstage, "/Fill")
 fill.CreateIntensityAttr().Set(2.5)
 UsdGeom.Xformable(fill).AddTransformOp().Set(fill_xf)

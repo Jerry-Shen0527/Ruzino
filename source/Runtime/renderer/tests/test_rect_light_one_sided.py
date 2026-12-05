@@ -107,8 +107,6 @@ def DistantLight "Sun"
 {
     color3f inputs:color = (1, 1, 1)
     float inputs:intensity = 4
-    matrix4d xformOp:transform = ( (1,0,0,0), (0,-1,0,0), (0,0,-1,0), (0, 0, 0, 1) )
-    uniform token[] xformOpOrder = ["xformOp:transform"]
 }
 
 def Xform "World"

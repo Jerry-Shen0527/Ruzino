@@ -228,7 +228,7 @@ def build_marker_scene(scene_path: Path):
     UsdGeom.Xformable(cam).AddTransformOp().Set(m)
 
     light_xf = Gf.Matrix4d(); light_xf.SetIdentity()
-    light_xf.SetRow(2, Gf.Vec4d(-0.3, 0.4, -0.85, 0.0))
+    light_xf.SetRow(2, Gf.Vec4d(0.3, -0.4, 0.85, 0.0))
     UsdLux.DistantLight.Define(stage, "/Sun")
     sun = UsdLux.DistantLight.Get(stage, "/Sun")
     sun.CreateIntensityAttr().Set(3.0)

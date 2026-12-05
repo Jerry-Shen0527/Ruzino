@@ -48,8 +48,6 @@ def DistantLight "{name}"
 {{
     color3f inputs:color = {color}
     float inputs:intensity = {intensity}
-    matrix4d xformOp:transform = ( (1,0,0,0), (0,-1,0,0), (0,0,-1,0), (0,0,0,1) )
-    uniform token[] xformOpOrder = ["xformOp:transform"]
 }}
 '''
 
@@ -195,7 +193,6 @@ def test_incremental_mutation_equals_fresh_build(tmp_path):
     try:
         import hd_RUZINO_py as renderer  # type: ignore
         import pxr.Usd as Usd  # type: ignore
-        import pxr.UsdGeom as UsdGeom  # type: ignore
         from pxr import Gf, Sdf  # type: ignore
     except ImportError as e:
         pytest.skip(f"required module not available: {e}")
@@ -224,9 +221,6 @@ def test_incremental_mutation_equals_fresh_build(tmp_path):
         Gf.Vec3f(*color))
     prim.CreateAttribute("inputs:intensity", Sdf.ValueTypeNames.Float).Set(
         ADDED[2])
-    xf = UsdGeom.Xformable(prim)
-    xf.AddTransformOp().Set(Gf.Matrix4d(
-        1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1))
 
     img_incremental = _render(hydra, SPP)
     hydra.stop()

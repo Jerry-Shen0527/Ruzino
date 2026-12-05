@@ -16,11 +16,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
+from conftest import TEST_OUTPUT_DIR
 
 HERE = Path(__file__).parent.resolve()
-WORKSPACE = HERE.parent.parent
-BIN = WORKSPACE / "Binaries" / "Release"
+RENDERER_TESTS = HERE.parents[1] / "source" / "Runtime" / "renderer" / "tests"
+BIN = Path(TEST_OUTPUT_DIR).parent
 
 PROFILE_RE = re.compile(r"\[RZ_NODE_PROFILE\] (\{.*\})")
 
@@ -29,12 +29,21 @@ def test_node_profile_lines_emitted():
     """RZ_NODE_PROFILE=1 → one JSON line per render, path tracer drains GPU."""
     env = os.environ.copy()
     env["RZ_NODE_PROFILE"] = "1"
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from renderer_test_support import _build_render_graph, _prepare_env
+_, binary_dir = _prepare_env()
+from hd_RUZINO_py import HydraRenderer
+hydra = HydraRenderer(sys.argv[2], 128, 128)
+_build_render_graph(hydra, binary_dir, samples=3)
+for _ in range(3):
+    hydra.render()
+assert max(hydra.get_output_texture()) > 0.001
+"""
     proc = subprocess.run(
-        [sys.executable, "-u", str(HERE / "perf_render_nodes.py"),
-         "--child", "pathtrace", "--scene", "cornell",
-         "--width", "128", "--height", "128",
-         "--spp", "2", "--warmup", "1",
-         "--out-dir", str(BIN / "test_output" / "perf_nodes")],
+        [sys.executable, "-u", "-c", script, str(RENDERER_TESTS),
+         str(HERE / "data" / "scenes" / "cornell_box.usda")],
         cwd=str(BIN), env=env, capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
 
@@ -44,11 +53,8 @@ def test_node_profile_lines_emitted():
         if m:
             profiles.append(json.loads(m.group(1)))
 
-    # 1 warmup + 2 measured renders. Occasionally the Hydra render thread
-    # coalesces a render() call into the next one (pause race), so a strict
-    # == 3 flakes; anything below 2 means the profiler is broken.
-    assert 2 <= len(profiles) <= 3, (
-        f"expected 2-3 profile lines, got {len(profiles)}")
+    # Each call submits exactly one sample, including the warmup.
+    assert len(profiles) == 3, f"expected 3 profile lines, got {len(profiles)}"
     for frame in profiles:
         assert "frame" in frame and "nodes" in frame
         names = {s["node"] for s in frame["nodes"]}

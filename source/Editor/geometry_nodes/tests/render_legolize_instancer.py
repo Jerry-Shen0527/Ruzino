@@ -12,7 +12,6 @@ Run from Binaries/Release:
 
     python ../../source/Editor/geometry_nodes/tests/render_legolize_instancer.py
 """
-import math
 import os
 import sys
 from pathlib import Path
@@ -113,16 +112,9 @@ def compose_with_rig(stage_file: Path) -> Path:
         0.371, 0.557, 0.743, 0,
         6, 9, 12, 1))
 
-    # Light from upper-right-front (dirW.Z < 0, see rasterization docs).
+    # Aim the light's local -Z from upper-right-front toward the bricks.
     target = Gf.Vec3d(-0.4, -0.5, -0.75).GetNormalized()
-    z_axis = Gf.Vec3d(0, 0, 1)
-    axis = Gf.Cross(z_axis, target)
-    m = Gf.Matrix4d().SetIdentity()
-    if axis.GetLength() > 1e-9:
-        axis = axis / axis.GetLength()
-        angle = math.acos(max(-1.0, min(1.0, Gf.Dot(z_axis, target))))
-        m = Gf.Matrix4d().SetRotate(Gf.Rotation(
-            axis, math.degrees(angle)))
+    m = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, -1), target))
     light = UsdLux.DistantLight.Define(stage, "/Sun")
     light.GetIntensityAttr().Set(5.0)
     light.GetExposureAttr().Set(0.0)

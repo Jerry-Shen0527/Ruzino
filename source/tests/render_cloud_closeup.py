@@ -86,18 +86,16 @@ def _build_scene(path):
 
     # Sun — clear directional light from upper right.
     elev = math.radians(45.0)
-    sun_shine = Gf.Vec3f(-math.cos(elev), -math.sin(elev), -0.3)
-    sun_shine.Normalize()
+    sd = Gf.Vec3f(math.cos(elev), math.sin(elev), 0.3)
+    sd.Normalize()
     sun_xf = Gf.Matrix4d(); sun_xf.SetIdentity()
-    sun_xf.SetRow(2, Gf.Vec4d(sun_shine[0], sun_shine[1], sun_shine[2], 0.0))
+    sun_xf.SetRow(2, Gf.Vec4d(sd[0], sd[1], sd[2], 0.0))
     sun = UsdLux.DistantLight.Define(stage, "/Sun")
     sun.CreateIntensityAttr().Set(2.5)
     sun.CreateAngleAttr().Set(0.53)
     UsdGeom.Xformable(sun).AddTransformOp().Set(sun_xf)
 
     # Sky dome (Hosek) for ambient fill.
-    sd = Gf.Vec3f(math.cos(elev), math.sin(elev), 0.3)
-    sd.Normalize()
     dome = UsdLux.DomeLight.Define(stage, "/Sky")
     dome.CreateIntensityAttr().Set(1.0)
     dome.GetPrim().CreateAttribute(

@@ -146,10 +146,8 @@ def _build_scene(path, coverage=0.35, density=0.06, sun_elev_deg=45.0):
     # Sun (DistantLight): direction matches the sky sun (world space).
     # The sky's sunDirection was dome-local; for the DistantLight we shine
     # toward the scene from the same elevation/azimuth in world space.
-    sun_shine = Gf.Vec3f(-math.cos(elev), -math.sin(elev), -0.3)
-    sun_shine.Normalize()
     sun_xf = Gf.Matrix4d(); sun_xf.SetIdentity()
-    sun_xf.SetRow(2, Gf.Vec4d(sun_shine[0], sun_shine[1], sun_shine[2], 0.0))
+    sun_xf.SetRow(2, Gf.Vec4d(sd[0], sd[1], sd[2], 0.0))
     sun = UsdLux.DistantLight.Define(stage, "/Sun")
     sun.CreateIntensityAttr().Set(2.0)  # was 1.5 — brightens sky/ground/cloud rims without touching the tone mapper
     sun.CreateAngleAttr().Set(0.53)

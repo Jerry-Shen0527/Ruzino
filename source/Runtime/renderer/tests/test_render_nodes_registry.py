@@ -57,8 +57,8 @@ CONTRACT = {
     "material_brdf_analyzer": (
         {"Incident Direction X", "Incident Direction Y",
          "Incident Direction Z", "UV X", "UV Y", "Material ID", "Resolution",
-         "Num Samples"},
-        {"BRDF Eval", "PDF", "Sample Distribution", "Importance Test"}),
+         "Num Samples", "Transmission"},
+        {"BRDF Eval", "PDF", "Sample Distribution", "Importance Test", "Delta Events"}),
     "material_eval_sample_pdf": (
         {"PixelTarget", "HitInfo", "Random Seeds", "Buffer Size"},
         {"PixelTarget", "Eval", "Sample", "Weight", "Pdf"}),

@@ -21,40 +21,12 @@ A regression shows up as either a hang (suite timeout kills the test) or
 one prototype's color missing from the rendered frame.
 """
 
-import os
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-
-def _prepare_env():
-    script_dir = Path(__file__).parent.resolve()
-    workspace_root = script_dir.parent.parent.parent.parent
-    # Honor RZ_BUILD_TYPE like the sibling renderer tests (conftest chdirs
-    # to Binaries/<type>); fall back to Release when that dir is absent.
-    build_type = os.environ.get("RZ_BUILD_TYPE", "Release")
-    binary_dir = workspace_root / "Binaries" / build_type
-    if not binary_dir.exists():
-        binary_dir = workspace_root / "Binaries" / "Release"
-
-    os.environ.setdefault("PXR_USD_WINDOWS_DLL_PATH", str(binary_dir))
-    mtlx_stdlib = binary_dir / "libraries"
-    if mtlx_stdlib.exists():
-        os.environ.setdefault(
-            "PXR_MTLX_STDLIB_SEARCH_PATHS", str(mtlx_stdlib))
-    os.environ["PATH"] = (
-        str(binary_dir) + os.pathsep + os.environ.get("PATH", ""))
-    if hasattr(os, "add_dll_directory"):
-        try:
-            os.add_dll_directory(str(binary_dir))
-        except Exception:
-            pass
-    if str(binary_dir) not in sys.path:
-        sys.path.insert(0, str(binary_dir))
-
-    return workspace_root, binary_dir
+from renderer_test_support import _prepare_env
 
 
 BINARY_DIR = _prepare_env()[1]
