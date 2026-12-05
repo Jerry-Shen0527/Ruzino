@@ -1303,10 +1303,11 @@ def build_fidelityfx_lpm_sdk(sdk_dir, dry_run=False):
         (stage / "LICENSE.txt").write_bytes(package.read(f"{release}/sdk/LICENSE.txt"))
 
     patch = root / "cmake/dependencies/render-addons/fidelityfx-lpm-numeric.patch"
+    patch_data = patch.read_text(encoding="utf-8").encode("utf-8")
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(stage.parent)}
     apply = ["git", "apply", "--whitespace=nowarn"]
-    subprocess.run([*apply, "--check", str(patch)], cwd=stage, env=env, check=True)
-    subprocess.run([*apply, str(patch)], cwd=stage, env=env, check=True)
+    subprocess.run([*apply, "--check", "-"], input=patch_data, cwd=stage, env=env, check=True)
+    subprocess.run([*apply, "-"], input=patch_data, cwd=stage, env=env, check=True)
     shutil.copytree(stage, sdk_dir / "ShaderHeaders" / "FidelityFX", dirs_exist_ok=True)
 
 
