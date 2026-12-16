@@ -1,5 +1,7 @@
 add_nodes(
 	TARGET_NAME TerrainGen_geometry_nodes
+	PCH <geom_node_base.h>
+	NO_PCH node_terrain_population node_terrain_texture_bake
 	JSON_DIR Plugins
 	DEP_LIBS TerrainGen geometry usd_ms
 	COMPILE_DEFS NOMINMAX

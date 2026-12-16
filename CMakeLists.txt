@@ -259,6 +259,12 @@ endif()
 set(SLANG_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/SDK/slang)
 find_package(Slang REQUIRED COMPONENTS slang slang-rt gfx)
 
+# No C++20 module units in the framework. Avoid a separate compiler scan
+# and Ninja dyndep step per translation unit. Respect an explicit override.
+if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES)
+  set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+endif()
+option(RZNODE_SHARED_PCH "Share MSVC precompiled headers within node families" ON)
 add_subdirectory(external)
 
 option(USTC_HOMEWORK_PLUGINS "Enable USTC Homework Plugins" OFF)

@@ -9,6 +9,8 @@ list(APPEND GEOMETRY_NODES_COMPILE_DEFS GEOM_NODES_SHADER_DIR="${CMAKE_CURRENT_S
 
 add_nodes(
 	TARGET_NAME geometry_nodes
+	PCH geom_node_base.h
+	NO_PCH node_geometry_formula node_texture_io node_points_to_mesh node_noise_texture
 	SRC_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
 		${CMAKE_CURRENT_SOURCE_DIR}/BrushSimulation
 	DEP_LIBS stage nodes_system geometry Eigen3::Eigen igl::core igl_restricted::triangle RZFemBem usd_ms

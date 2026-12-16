@@ -93,6 +93,8 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/source/shaders/
 add_nodes(
 	TARGET_NAME render_nodes
 	SRC_DIRS nodes
+	PCH <hd_RUZINO/render_global_payload.hpp>
+	NO_PCH node_lpm node_render_ray_launch node_volumetric_fog_composite
 	CONVERSION_DIRS nodes/conversion
 	DEP_LIBS usd_ms RHI hd_RUZINO shaders_interface
 	COMPILE_DEFS NOMINMAX
