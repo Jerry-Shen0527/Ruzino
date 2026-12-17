@@ -1,4 +1,5 @@
 #include "stage/hosek_sky.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <pxr/base/gf/matrix4d.h>
 #include <pxr/base/gf/rotation.h>
@@ -174,6 +175,7 @@ bool sync_sun_light(
         xform_attr.Get<pxr::GfMatrix4d>(
             &current, pxr::UsdTimeCode::Default()) &&
         current == light_xf) {
+        RZ_UI_EVENT("sky.sun_unchanged", "{}", sky_path.GetText());
         return true;
     }
 
@@ -183,6 +185,8 @@ bool sync_sun_light(
     sun_xform.ClearXformOpOrder();
     pxr::UsdGeomXformOp op = sun_xform.MakeMatrixXform();
     bool ok = op.Set(light_xf, pxr::UsdTimeCode::Default());
+    RZ_UI_EVENT("sky.sun_write", "{} ok={} world=({:.4f},{:.4f},{:.4f})",
+                sky_path.GetText(), ok, world_sun[0], world_sun[1], world_sun[2]);
     stage->SetEditTarget(previous);
 
     if (!ok) {

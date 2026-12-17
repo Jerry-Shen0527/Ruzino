@@ -6,38 +6,20 @@
 // CloudShadowHit) live inside path_tracing.slang (same translation unit) so
 // they can see the file-level RayPayload and the global buffers.
 //
-// Cloud density model (Hillaire 2020 / Nubis family):
-//   - base      = low-frequency fbm — the large soft billows; the layer spans
-//                 ~noiseFreq cells per axis, so one clump is ~1/noiseFreq of
-//                 the layer width (a real cumulus-sized puff);
-//   - billow    = inverted Worley F1 at cell scale, MULTIPLIED with the fbm
-//                 so the field is low-mean and clumpy (distinct puffs with
-//                 gaps, not one connected mass);
-//   - profile   = vertical cumulus cross-section (flat base, wispy top),
-//                 0 -> 1 -> 0 across the layer;
-//   - coverage  = threshold on that shape remapped with a SOFT smoothstep
-//                 shoulder so puffs fade in/out instead of switching on;
-//   - detail    = higher-frequency Worley F1, subtracted proportionally to
-//                 carve the cauliflower lobes and separate puffs.
-//
-// Extinction is PHYSICAL: sigma_t = density * densityScale, with densityScale
-// interpreted as the extinction coefficient in 1/m (typical cumulus ~0.05/m,
-// i.e. a mean free path of ~20 m). The old arbitrary multiplier (~2.5/m,
-// MFP 0.4 m) made every ray-march step saturate exp(-sigma_t*step) to 0/1,
-// which quantized the transmittance into binary light/dark bands (the NPR
-// look) — with the physically-scaled coefficient and jittered marching the
-// Beer-Lambert integral stays smooth.
-//
-// All noise is sampled in NORMALIZED [0,1]^3 space over the volume AABB, so
-// cloud scale is independent of world size (a 1km and a 10m cloud read the
-// same noise as long as the AABB is set).
+// Shared by the quadrature and tracking paths. Noise coordinates span
+// the AABB. Density is bounded by one so densityScale (inverse metres)
+// remains a valid extinction majorant for delta tracking.
 import Scene.SceneTypes;
-import Scene.BindlessVertexBuffer;
 
 // Include the MaterialX stdlib noise library (OSL-derived, pure slang). It
 // lives under the MaterialX libraries search root, added to the slang
 // session in render_global_payload.cpp::resolve_mtlx_library_path().
 #include "stdlib/genslang/lib/mx_noise.slang"
+
+float weatherNoise(float3 p)
+{
+    return mx_perlin_noise_float(p) + 0.45 * mx_perlin_noise_float(p * 2.13);
+}
 
 // Henyey-Greenstein phase function (scalar asymmetry g). Inlined here rather
 // than imported from Rendering/Volumes/PhaseFunction.slang because that module
@@ -80,64 +62,109 @@ float3 cloudNormalizedPos(VolumeDesc vd, float3 p)
     return (p - vd.boundsMin) / max(vd.boundsMax - vd.boundsMin, float3(1e-6));
 }
 
-// Vertical cumulus cross-section: dense just above the base (the flat cloud
-// bottom), thinning to a wispy top (the anvil). Returns 0 outside the
-// [layerBottom, layerTop] band and 0 -> 1 -> 0 across it.
-float cloudHeightGradient(VolumeDesc vd, float h01)
+// Backtrace the wind in world units. The layer boundaries stay fixed.
+// The coarse field follows the bulk velocity. Larger structures turn
+// over slowly and small eddies rise through them at a different speed.
+float3 cloudCoordinates(VolumeDesc vd, float3 uv)
 {
-    // h01 is the normalized height fraction within the AABB (y / size).
-    float lo = vd.layerBottom;
-    float hi = vd.layerTop;
-    float t = (h01 - lo) / max(hi - lo, 1e-4);
-    if (t <= 0.0 || t >= 1.0)
-        return 0.0;
-    // Sharp lower ramp = flat base; long upper falloff = wispy top.
-    float bottom = smoothstep(0.0, 0.15, t);
-    float top = 1.0 - smoothstep(0.55, 1.0, t);
-    return bottom * top;
+    float2 extent = max(vd.boundsMax.xz - vd.boundsMin.xz, float2(1e-5));
+    uv.xz -= vd.windXZ * vd.weatherTime / extent;
+    return uv;
 }
 
-// Procedural cloud density at a world-space position, in [0,1].
-// Returns 0 outside the cloud layer / where coverage is not met.
+// Smooth value noise has a bounded slope: the corner values are in [0,1]
+// and the derivative of smoothstep is at most 1.5 along either axis.
+float cloudCeiling(VolumeDesc vd, float2 xz)
+{
+    float2 p = xz * vd.noiseFreq.xz * 0.65 + float2(2.37, 0.84);
+    float2 cell = floor(p);
+    float2 u = smoothstep(0.0, 1.0, frac(p));
+    float a = lerp(mx_cell_noise_float(cell), mx_cell_noise_float(cell + float2(1, 0)), u.x);
+    float b = lerp(mx_cell_noise_float(cell + float2(0, 1)), mx_cell_noise_float(cell + 1.0), u.x);
+    return saturate(1.8 * lerp(a, b, u.y) + 0.12 - vd.coverage);
+}
+
+// Distance guaranteed empty by the Lipschitz bound on ceiling - height.
+// The integrator advances by an integer number of strata so the surviving
+// density samples are identical with and without skipping.
+float cloudEmptyDistance(VolumeDesc vd, float3 p, float3 dir, float top)
+{
+    float3 uv = cloudNormalizedPos(vd, p);
+    float3 rate = dir / max(vd.boundsMax - vd.boundsMin, float3(1e-5));
+    float band = max(vd.layerTop - vd.layerBottom, 1e-5);
+    float h = (uv.y - vd.layerBottom) / band;
+    float dh = rate.y / band;
+    if (h < 0.0)
+        return dh > 0.0 ? -h / dh : 1e10;
+    if (h > 1.0)
+        return dh < 0.0 ? (1.0 - h) / dh : 1e10;
+    float speed = 1.8 * 1.5 * 0.65 * dot(abs(rate.xz * vd.noiseFreq.xz), float2(1.0));
+    return max(h - top - 1e-4, 0.0) / max(speed - dh, 1e-8);
+}
+
+float3 cloudScatteringLobes(float mu, float g)
+{
+    g = clamp(g, -0.99, 0.99);
+    return float3(
+        0.85 * evalHenyeyGreenstein(mu, g) + 0.15 * evalHenyeyGreenstein(mu, -0.25),
+        1.15 * evalHenyeyGreenstein(mu, g * 0.35),
+        0.90 * evalHenyeyGreenstein(mu, 0.0));
+}
+
+float cloudSunScattering(float3 lobes, float tau)
+{
+    return dot(lobes, exp(-tau * float3(1.0, 0.36, 0.095)));
+}
+
+// The weather field is constant along a column. It groups the 3D lobes
+// into banks and makes their tops vary in height without stacking a
+// different, unrelated set of clouds at each altitude.
+float cloudDensityUnderCeiling(VolumeDesc vd, float3 uv, float cap)
+{
+    float h = (uv.y - vd.layerBottom) / max(vd.layerTop - vd.layerBottom, 1e-5);
+    if (h <= 0.0 || h >= 1.0 || vd.layerTop <= vd.layerBottom)
+        return 0.0;
+
+    float3 advected = cloudCoordinates(vd, uv);
+    if (h >= cap)
+        return 0.0;
+
+    float phase = vd.weatherTime * vd.evolutionRate;
+    float3 q = advected * vd.noiseFreq;
+    q.y -= phase * 0.35;
+    float weather = mx_perlin_noise_float(q.xz * 0.47 + float2(3.1, 7.4));
+    float top = smoothstep(0.14, 1.0, h);
+    float base = 1.0 - smoothstep(0.0, 0.13, h);
+    float2 edge = min(uv.xz, 1.0 - uv.xz);
+    float side = 1.0 - smoothstep(0.0, 0.075, min(edge.x, edge.y));
+    float field = 0.19 + 0.51 * weather - vd.coverage
+                - 0.48 * top - 0.55 * base - 0.65 * side;
+
+    // Warp the cellular outline with a few octaves of turbulence. Reject
+    // empty regions before the 27-neighbour Worley search.
+    float turbulence = mx_fractal_noise_float(q, 4, 2.07, 0.53);
+    field += 0.24 * turbulence;
+    if (field <= -0.14)
+        return 0.0;
+
+    float3 w = advected * vd.worleyFreq;
+    w.y -= phase;
+    float cell = saturate(mx_worley_noise_float(w * 1.6, 1.0, 0));
+    field += 0.28 * (0.50 - cell);
+    if (field <= 0.0)
+        return 0.0;
+
+    // Subtract detail before remapping. A multiplicative erosion leaves
+    // the silhouette intact, particularly on kilometre-thick volumes.
+    float detail = mx_fractal_noise_float(w * 6.2 + float3(phase, -phase, 0.0), 3, 2.13, 0.55);
+    field -= saturate(vd.detailErosion) * 0.20 * saturate(0.5 + detail);
+    return smoothstep(0.0, 0.22, field) * smoothstep(0.0, 0.12, cap - h);
+}
+
 float cloudDensity(VolumeDesc vd, float3 p)
 {
-    float3 np = cloudNormalizedPos(vd, p);
-
-    // Base macro shape: low-frequency fbm. ~noiseFreq cells span the layer,
-    // so each clump is ~1/noiseFreq of the layer width — the large soft
-    // billows the cloud field is built from.
-    float3 q = np * vd.noiseFreq;
-    float base = mx_fractal_noise_float(q, 4, 2.0, 0.5);   // ~[-1,1]
-    base = base * 0.5 + 0.5;                               // -> [0,1]
-
-    // Inverted-Worley "billow" at cell scale: round cellular lobes. The
-    // PRODUCT with the fbm keeps the field low-mean and clumpy — distinct
-    // puffs with gaps between them. (The old max() combine biased the field
-    // high, so the coverage threshold left a uniform connected sheet with
-    // barely any structure.)
-    float3 qw = np * vd.worleyFreq;
-    float billow = 1.0 - saturate(mx_worley_noise_float(qw, 1.0, 0));
-
-    // Vertical cumulus profile (flat base, wispy top).
-    float profile = cloudHeightGradient(vd, np.y);
-
-    // Coverage: threshold with a SOFT shoulder. smoothstep turns the cutoff
-    // into a gradual 0->1 ramp so puffs fade in/out instead of switching on
-    // at full density — the old hard `shape -= coverage` clip made the field
-    // binary, which produced the uniform "white wall" and the stepwise
-    // light/dark shading bands. Lower coverage = more cloud.
-    float shape = base * billow * profile;
-    shape = smoothstep(vd.coverage, vd.coverage + 0.35, shape);
-
-    // Detail erosion: a higher-frequency Worley F1 carves the cauliflower
-    // lobes. F1 is the distance to the nearest cell feature, so it peaks at
-    // cell boundaries — eroding there separates puffs and ruffles the
-    // silhouette. Proportional erosion keeps the field in [0,1] and eats the
-    // soft rim rather than the dense core.
-    float2 detail = mx_worley_noise_vec2(qw * 3.0, 1.0, 0);  // (F1, F2)
-    float erode = saturate(detail.x * 1.4) * vd.detailErosion;
-    shape -= erode * shape;
-    return saturate(shape);
+    float3 uv = cloudNormalizedPos(vd, p);
+    return cloudDensityUnderCeiling(vd, uv, cloudCeiling(vd, cloudCoordinates(vd, uv).xz));
 }
 
 // Distance from p (inside the AABB) to the AABB exit along the normalized
@@ -161,68 +188,22 @@ float cloudExitDist(VolumeDesc vd, float3 p, float3 L)
     return max(min(max(t0.x, t1.x), min(max(t0.y, t1.y), max(t0.z, t1.z))), 0.0);
 }
 
-// Transmittance toward the sun along direction L from point p, integrated
-// through the SAME procedural density field (the "light march"). Returns the
-// Beer-Lambert transmittance [0,1] and the beer-powder term.
-//
-// The march has two regimes, because it must be cheap but resolve two very
-// different scales:
-//   - NEAR field (first ~320 m, or the whole distance for small clouds):
-//     fine steps ~MFP-scale so the LOCAL extinction — and therefore the
-//     shading gradient on the cloud surface — is smooth. With the physical
-//     sigma_t (~0.05-0.1/m) the mean free path is ~10-20 m, so ~40 m steps
-//     resolve it. This is what removes the old NPR banding.
-//   - FAR field: a few wide samples catch distant puffs that shadow this
-//     point. A puff is opaque, so one hit saturates the optical depth and the
-//     march stops — exactly the hard shadow a real cumulus casts.
-//
-// The whole pattern is JITTERED per ray via jitter0/jitter1 (computed by the
-// caller from its random seed — kept out of this module's signature because
-// slang ICEs on inout seed parameters crossing an import boundary): residual
-// stair-step noise decorrelates across samples and the frame accumulation
-// averages it out. Beer-powder is accumulated as powder = 1 - T^2 (the
-// fraction of light absorbed on the way in AND out again) — high deep inside
-// dense cloud (dark base), low on sunlit rims.
-float cloudLightMarch(VolumeDesc vd, float3 p, float3 L, float maxDist,
-                      float jitter0, float jitter1, out float powder)
+// Integrate optical depth once and reuse it for all scattering orders.
+// Quadratic spacing resolves the sunlit skin even on long grazing paths.
+// Each weight is the actual width of its stratum in scene units.
+float cloudSunDepth(VolumeDesc vd, float3 p, float3 L, float jitter, int count = 12)
 {
-    const float NEAR_STEP = 40.0;  // ~2-3 mean free paths at sigma_t=0.06
-    const int NEAR_N = 8;          // ~320 m of fine resolution
-    const int FAR_N = 3;           // distant shadow samples
-    float sigmaT = vd.densityScale;
-
-    float od = 0.0;  // accumulated optical depth along L
-
-    // Near field: adapt the step so small clouds (maxDist < NEAR_N*NEAR_STEP)
-    // still get the full sample count instead of one giant step.
-    float nearDist = min(maxDist, float(NEAR_N) * NEAR_STEP);
-    float nearStep = nearDist / float(NEAR_N);
-    float t = nearStep * jitter0;
-    for (int i = 0; i < NEAR_N; ++i) {
-        if (t >= nearDist)
+    float dist = cloudExitDist(vd, p, L);
+    float depth = 0.0;
+    float start = 0.0;
+    for (int i = 1; i <= count; ++i) {
+        float u = float(i) / float(count);
+        float end = dist * u * u;
+        float t = lerp(start, end, jitter);
+        depth += cloudDensity(vd, p + L * t) * (end - start) * vd.densityScale;
+        if (depth > 32.0)
             break;
-        float d = cloudDensity(vd, p + L * t);
-        od += d * sigmaT * nearStep;
-        if (od > 6.0)   // T < 0.0025: nothing visible left to lose
-            break;
-        t += nearStep;
+        start = end;
     }
-
-    // Far field: wide samples for shadows cast by distant puffs.
-    float farDist = maxDist - nearDist;
-    if (od <= 6.0 && farDist > 0.0) {
-        float farStep = farDist / float(FAR_N);
-        t = nearDist + farStep * jitter1;
-        for (int i = 0; i < FAR_N; ++i) {
-            float d = cloudDensity(vd, p + L * t);
-            od += d * sigmaT * farStep;
-            if (od > 6.0)
-                break;
-            t += farStep;
-        }
-    }
-
-    float T = exp(-od);
-    powder = 1.0 - T * T;
-    return T;
+    return depth;
 }

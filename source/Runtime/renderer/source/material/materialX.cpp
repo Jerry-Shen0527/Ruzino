@@ -1,4 +1,5 @@
 #include "materialX.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <pxr/base/tf/hash.h>
 #include <pxr/base/tf/stringUtils.h>
@@ -100,6 +101,8 @@ void Hd_RUZINO_MaterialX::Sync(
     ensure_material_data_handle(param);
 
     const SdfPath& id = GetId();
+    RZ_UI_EVENT("material.sync_begin", "{} bits={}", id.GetText(), *dirtyBits);
+    ui_trace::Scope sync("material.sync", 0, id.GetText());
 
     HdMaterialNetwork2 hdNetwork;
     SdfPath materialPath;
@@ -171,6 +174,7 @@ void Hd_RUZINO_MaterialX::Sync(
                     material_name.begin(), material_name.end(), '.', '_');
 
                 shader_ready = true;
+                RZ_UI_EVENT("material.custom_shader", "{}", id.GetText());
                 shader_generation++;
                 set_material_flags(0);
                 param->InstanceCollection->mark_materials_dirty();
@@ -186,6 +190,7 @@ void Hd_RUZINO_MaterialX::Sync(
         surfTerminalPath.GetText());
 
     if (!surfTerminal) {
+        RZ_UI_EVENT("material.no_surface", "{}", id.GetText());
         set_material_flags(0);
         param->InstanceCollection->mark_materials_dirty();
         spdlog::warn(
@@ -211,6 +216,7 @@ void Hd_RUZINO_MaterialX::Sync(
             "incremental update",
             GetId().GetText());
 
+        RZ_UI_EVENT("material.incremental", "{}", id.GetText());
         update_parameters_incremental(netInterface, surfaceNode);
         set_material_flags(is_fully_opaque() ? kMaterialFlagFullyOpaque : 0u);
         BuildGPUTextures(param);
@@ -225,6 +231,9 @@ void Hd_RUZINO_MaterialX::Sync(
     {
         // Keep the graph alive through generation even if another delegate
         // synchronizes the same path or resets the shared document.
+        RZ_UI_EVENT("material.regenerate", "{} structure_changed={}",
+                    id.GetText(), network_structure_changed);
+        ui_trace::Scope generation("material.generate", 0, id.GetText());
         std::lock_guard generation_lock(shadergen_mutex);
         auto mtlx_element = HdMtlxCreateMtlxDocumentFromHdNetworkFast(
             hdNetwork,
@@ -274,6 +283,7 @@ void Hd_RUZINO_MaterialX::ensure_shader_ready(const ShaderFactory& factory)
         return;
     }
 
+    ui_trace::Scope ready("material.prepare", 0, GetId().GetText());
     // If we have a custom shader path, mark as ready (path-based, not
     // source-based)
     if (has_valid_shader) {
@@ -746,6 +756,7 @@ bool Hd_RUZINO_MaterialX::MtlxGenerateShader(
 void Hd_RUZINO_MaterialX::upload_material_data()
 {
     if (material_data_dirty && material_data_handle) {
+        ui_trace::Scope upload("material.upload", 0, GetId().GetText());
         material_data_handle->write_data(&material_data);
         material_data_dirty = false;
     }

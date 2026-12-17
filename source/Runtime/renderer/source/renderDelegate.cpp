@@ -624,6 +624,9 @@ VtValue Hd_RUZINO_RenderDelegate::GetRenderSetting(TfToken const& key) const
     }
 
 #ifdef RUZINO_DIRECT_VK_DISPLAY
+    if (key == TfToken("VulkanColorAovTopLeft")) {
+        return VtValue(_renderer->ColorAovTopLeft());
+    }
     if (key == TfToken("VulkanColorAov")) {
         // Legacy: return default texture for backward compatibility
         if (!_renderParam->default_texture_name.empty()) {

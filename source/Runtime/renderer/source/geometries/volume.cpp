@@ -62,17 +62,23 @@ void Hd_RUZINO_Volume::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
     if (!copy_commandlist)
         copy_commandlist = device->createCommandList();
 
-    // --- Shared: AABB buffer + upload + BLAS (the helper dedupes the ~45
-    // lines that were duplicated between the old cloud and wetbrush branches).
-    buildSingleAabbBlas(
-        device,
-        impl_->boundsMin(),
-        impl_->boundsMax(),
-        aabbBuffer,
-        BLAS,
-        command_list,
-        copy_commandlist,
-        impl_->debugName());
+    // A BLAS bakes the bounds at build time. Only rebuild on a resize,
+    // independently of descriptor updates (e.g. animated cloud coverage).
+    const GfVec3f bmin = impl_->boundsMin();
+    const GfVec3f bmax = impl_->boundsMax();
+    if (!BLAS || bmin != blas_min || bmax != blas_max) {
+        buildSingleAabbBlas(
+            device,
+            bmin,
+            bmax,
+            aabbBuffer,
+            BLAS,
+            command_list,
+            copy_commandlist,
+            impl_->debugName());
+        blas_min = bmin;
+        blas_max = bmax;
+    }
 
     // --- Shared: VolumeDesc pool entry. The shell fills boundsMin/boundsMax
     // (common to all volume types); the impl fills the type-specific fields.
@@ -81,13 +87,26 @@ void Hd_RUZINO_Volume::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
             render_param->InstanceCollection->volume_pool.allocate(1);
 
     VolumeDesc vd{};
-    const GfVec3f bmin = impl_->boundsMin();
-    const GfVec3f bmax = impl_->boundsMax();
     vd.boundsMin = float3(bmin[0], bmin[1], bmin[2]);
     vd.boundsMax = float3(bmax[0], bmax[1], bmax[2]);
     impl_->fillVolumeDesc(vd);
     volume_desc_buffer->write_data(&vd);
-    {
+    auto& scene = *render_param->InstanceCollection;
+    if (impl_->kind() != VolumeKind::GridVolume) {
+        std::lock_guard lock(scene.cloud_mutex);
+        if (IsVisible()) {
+            scene.cloud_layers[GetId().GetString()] = {
+                static_cast<uint32_t>(volume_desc_buffer->index()),
+                vd,
+                impl_->precipitation(),
+                impl_->fog_optics()
+            };
+        }
+        else {
+            scene.cloud_layers.erase(GetId().GetString());
+        }
+    }
+    if (impl_->kind() == VolumeKind::GridVolume) {
         // Runtime truth of the volume mapping (alignment hunt): what the
         // ray-march will actually use this frame.
         spdlog::info(
@@ -207,7 +226,10 @@ void Hd_RUZINO_Volume::updateTLAS(
 
     nvrhi::rt::InstanceDesc rt_instance;
     rt_instance.blasDeviceAddress = BLAS->getDeviceAddress();
-    rt_instance.instanceMask = 1;
+    // Bit 2 isolates clouds from surface and shadow queries. The fast
+    // integrator traces this mask separately. Joint media use the slot list.
+    const uint32_t mask = impl_->kind() == VolumeKind::GridVolume ? 1u : 4u;
+    rt_instance.instanceMask = IsVisible() ? mask : 0;
     // Hit-group slot is the ONLY type-dependent field; read it from the impl.
     // (wetbrush=4 → VolumeClosestHit/VolumeShadowHit; cloud=6 → Cloud*.)
     rt_instance.instanceContributionToHitGroupIndex = impl_->hitGroupIndex();
@@ -252,6 +274,16 @@ void Hd_RUZINO_Volume::Sync(
         static_cast<Hd_RUZINO_RenderParam*>(renderParam);
 
     bool update_gpu_resources = false;
+    bool descriptor_only = false;
+    if (*dirtyBits & HdChangeTracker::DirtyVisibility) {
+        bool visible;
+        if (!Ruzino_Hydra2::ReadVisible(sceneDelegate, id, &visible))
+            visible = sceneDelegate->GetVisible(id);
+        _sharedData.visible = visible;
+        // Republish or withdraw the preview layer even on a visibility-only
+        // edit. Its existing BLAS and descriptor slot stay allocated.
+        update_gpu_resources = impl_ && impl_->kind() != VolumeKind::GridVolume;
+    }
 
     if (*dirtyBits & HdChangeTracker::DirtyTransform) {
         GfMatrix4d xform;
@@ -272,9 +304,29 @@ void Hd_RUZINO_Volume::Sync(
         // Select or keep the impl based on volumeType. On a type switch the old
         // impl is released; cached primvars/registry versions survive when the
         // type is unchanged.
+        const auto previous_kind =
+            impl_ ? impl_->kind() : VolumeKind::GridVolume;
         VolumeImpl::resolve(sceneDelegate, id, impl_);
+        if (previous_kind != VolumeKind::GridVolume &&
+            impl_->kind() == VolumeKind::GridVolume) {
+            auto& scene = *render_param->InstanceCollection;
+            std::lock_guard lock(scene.cloud_mutex);
+            scene.cloud_layers.erase(id.GetString());
+        }
         update_gpu_resources =
             impl_->parsePrimvars(sceneDelegate, id, dirtyBits);
+        // A cloud parameter edit leaves the instance, hit group and bounds
+        // intact. Avoid writing the RT instance pool, which forces a TLAS
+        // rebuild even if we skip set_require_rebuild_tlas().
+        constexpr auto instance_changes =
+            HdChangeTracker::InitRepr | HdChangeTracker::DirtyTransform |
+            HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyMaterialId |
+            HdChangeTracker::DirtyVisibility;
+        descriptor_only = _valid && previous_kind != VolumeKind::GridVolume &&
+                          impl_->kind() == previous_kind &&
+                          !(*dirtyBits & instance_changes) &&
+                          impl_->boundsMin() == blas_min &&
+                          impl_->boundsMax() == blas_max;
     }
 
     if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
@@ -302,7 +354,7 @@ void Hd_RUZINO_Volume::Sync(
             _valid = false;
     }
 
-    if (_valid && BLAS) {
+    if (_valid && BLAS && !descriptor_only) {
         updateTLAS(render_param, sceneDelegate, dirtyBits);
     }
     render_param->InstanceCollection->mark_geometry_dirty();
@@ -315,6 +367,12 @@ void Hd_RUZINO_Volume::Finalize(HdRenderParam* renderParam)
     Hd_RUZINO_RenderParam* render_param =
         static_cast<Hd_RUZINO_RenderParam*>(renderParam);
 
+    {
+        auto& scene = *render_param->InstanceCollection;
+        std::lock_guard lock(scene.cloud_mutex);
+        if (scene.cloud_layers.erase(GetId().GetString()))
+            scene.mark_geometry_dirty();
+    }
     if (instanceBuffer)
         instanceBuffer.reset();
     if (rt_instanceBuffer)

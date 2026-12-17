@@ -6,6 +6,11 @@ struct PathTracingConstants {
                                          // opacity callables
     uint emissiveTriangleCount;  // Total emissive triangles (0 = no emissive mesh)
     uint emissiveMeshCount;      // Number of emissive mesh lights
+    uint weatherSlot;
+    float pixelAngle;
+    float rainIntensity;
+    uint mediumCount;
+    uint2 padding;
 };
 
 ConstantBuffer<PathTracingConstants> ptConstants;

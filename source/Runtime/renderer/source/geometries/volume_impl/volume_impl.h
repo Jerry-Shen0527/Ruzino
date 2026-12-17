@@ -83,6 +83,15 @@ class VolumeImpl {
     /// (grid metadata for grid volumes, shaping params for cloud, etc.).
     virtual void fillVolumeDesc(VolumeDesc& vd) const = 0;
 
+    virtual GfVec4f precipitation() const
+    {
+        return GfVec4f(0.0f);
+    }
+    virtual GfVec4f fog_optics() const
+    {
+        return GfVec4f(0.0f);
+    }
+
     /// Factory: read the `volumeType` primvar and select/keep a concrete impl.
     /// `previous` is the owning unique_ptr (passed by reference so the factory
     /// can reuse-or-replace it in place): if the existing impl is already the
@@ -97,19 +106,8 @@ class VolumeImpl {
 
 /// Build a single-AABB procedural BLAS, shared by all volume types.
 ///
-/// Creates-or-reuses `aabbBuffer` (one nvrhi::rt::GeometryAABB), uploads the
-/// given bounds, and builds the BLAS once (on first call, when BLAS is null).
-/// On subsequent calls only the AABB buffer contents are refreshed; the accel
-/// struct is not rebuilt (matches the existing grid/cloud volume behaviour —
-/// the TLAS only needs the bounds at build time, and the buffer contents stay
-/// fresh).
-///
-/// This centralizes the ~45 lines that were duplicated between the cloud and
-/// volume branches of the old Hd_RUZINO_WetbrushVolume, and fixes an
-/// inconsistency: the old BLAS-build submission was NOT under
-/// execution_launch_mutex, unlike every other rprim (mesh/points/light). This
-/// helper holds the lock across the upload + the BLAS build, matching the
-/// points.cpp/mesh.cpp/light.cpp convention.
+/// Upload the bounds and build a replacement BLAS under execution_launch_mutex.
+/// The caller skips this operation when an existing BLAS covers the same box.
 void buildSingleAabbBlas(
     nvrhi::IDevice* device,
     GfVec3f boundsMin,

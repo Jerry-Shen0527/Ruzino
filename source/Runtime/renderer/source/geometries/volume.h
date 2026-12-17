@@ -81,6 +81,8 @@ class HD_RUZINO_API Hd_RUZINO_Volume final : public HdVolume {
     DeviceMemoryPool<VolumeDesc>::MemoryHandle volume_desc_buffer;
 
     GfMatrix4f transform;
+    GfVec3f blas_min{ 0.0f };
+    GfVec3f blas_max{ 0.0f };
     bool _valid = false;
 
     // --- pimpl: the type-specific strategy (wetbrush / cloud / ...) ---

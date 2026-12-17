@@ -6,6 +6,8 @@
 // buildDensityResource is a no-op that always succeeds.
 #include "cloud_volume_impl.h"
 
+#include <algorithm>
+
 #include <spdlog/spdlog.h>
 
 #include "../../hydra2Ingest.h"
@@ -18,8 +20,6 @@ bool CloudVolumeImpl::parsePrimvars(
     const SdfPath& id,
     HdDirtyBits* /*dirtyBits*/)
 {
-    bool update_gpu_resources = false;
-
     // Cloud params (all optional, with sensible defaults). Hydra 2.0 direct
     // read with legacy fallback (shared helper).
     auto readFloat = [&](const char* name, float def) -> float {
@@ -44,25 +44,34 @@ bool CloudVolumeImpl::parsePrimvars(
     };
     GfVec3f bm = readVec3f("boundsMin", GfVec3f(-50.0f, 0.0f, -50.0f));
     GfVec3f bM = readVec3f("boundsMax", GfVec3f(50.0f, 20.0f, 50.0f));
-    if (bm != cloud_bounds_min || bM != cloud_bounds_max) {
-        cloud_bounds_min = bm;
-        cloud_bounds_max = bM;
-        update_gpu_resources = true;
-    }
+    cloud_bounds_min = bm;
+    cloud_bounds_max = bM;
     cloud_coverage = readFloat("coverage", 0.35f);
     // densityScale is the PHYSICAL extinction coefficient sigma_t in 1/m
-    // (typical cumulus ~0.05/m, i.e. mean free path ~20 m). See
-    // cloud_intersection.slang for why the old arbitrary multiplier made the
-    // Beer-Lambert integral degenerate into binary light/dark bands.
-    cloud_densityScale = readFloat("densityScale", 0.06f);
-    cloud_phaseG = readFloat("phaseG", 0.7f);
+    // (typical cumulus ~0.05/m, i.e. mean free path ~20 m).
+    cloud_densityScale = std::max(0.0f, readFloat("densityScale", 0.06f));
+    cloud_phaseG = std::clamp(readFloat("phaseG", 0.7f), -0.99f, 0.99f);
     cloud_layerTop = readFloat("layerTop", 1.0f);
     cloud_layerBottom = readFloat("layerBottom", 0.0f);
     cloud_noiseFreq = readVec3f("noiseFreq", GfVec3f(4.0f));
     cloud_worleyFreq = readVec3f("worleyFreq", GfVec3f(4.0f));
     cloud_detailErosion = readFloat("detailErosion", 0.7f);
 
-    spdlog::info(
+    // Absolute time keeps scrubbing, reopening and offline samples deterministic.
+    weather_time = readFloat("weatherTime", 0.0f);
+    evolution_rate = readFloat("evolutionRate", 0.0f);
+    wind = readVec3f("windVelocity", GfVec3f(0.0f));
+    precipitation_ = GfVec4f(
+        std::clamp(readFloat("rainIntensity", 0.f), 0.f, 1.f),
+        std::max(readFloat("fogDensity", 0.f), 0.f),
+        std::max(readFloat("fogHeight", 12.f), 0.01f),
+        readFloat("fogBase", 0.f));
+    fog_optics_ = GfVec4f(
+        std::clamp(readFloat("fogAlbedo", 0.94f), 0.f, 1.f),
+        std::clamp(readFloat("fogPhaseG", 0.45f), -0.99f, 0.99f),
+        std::clamp(readFloat("fogVariation", 1.f), 0.f, 1.f),
+        0.f);
+    spdlog::debug(
         "CloudVolumeImpl {} [CLOUD]: bounds [({:.1f},{:.1f},{:.1f}).."
         "({:.1f},{:.1f},{:.1f})] coverage={:.2f} density={:.2f} g={:.2f}",
         id.GetText(),
@@ -76,7 +85,8 @@ bool CloudVolumeImpl::parsePrimvars(
         cloud_densityScale,
         cloud_phaseG);
 
-    return update_gpu_resources;
+    // Default bounds and parameter-only edits also require a GPU descriptor.
+    return true;
 }
 
 void CloudVolumeImpl::fillVolumeDesc(VolumeDesc& vd) const
@@ -90,7 +100,7 @@ void CloudVolumeImpl::fillVolumeDesc(VolumeDesc& vd) const
     vd.cellSize = float3(0.0f, 0.0f, 0.0f);
     vd.gridMin =
         float3(cloud_bounds_min[0], cloud_bounds_min[1], cloud_bounds_min[2]);
-    vd.volumeKind = uint32_t(VolumeKind::Cloud);
+    vd.volumeKind = uint32_t(kind());
     vd.coverage = cloud_coverage;
     vd.densityScale = cloud_densityScale;
     vd.phaseG = cloud_phaseG;
@@ -101,9 +111,9 @@ void CloudVolumeImpl::fillVolumeDesc(VolumeDesc& vd) const
     vd.worleyFreq =
         float3(cloud_worleyFreq[0], cloud_worleyFreq[1], cloud_worleyFreq[2]);
     vd.detailErosion = cloud_detailErosion;
-    vd._cloudPad0 = 0.0f;
-    vd._cloudPad1 = 0.0f;
-    vd._cloudPad2 = float2(0.0f, 0.0f);
+    vd.weatherTime = weather_time;
+    vd.evolutionRate = evolution_rate;
+    vd.windXZ = float2(wind[0], wind[2]);
 }
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

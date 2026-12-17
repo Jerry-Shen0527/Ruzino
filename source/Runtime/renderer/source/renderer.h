@@ -16,6 +16,7 @@ class Hd_RUZINO_Renderer {
     void SetAovBindings(const HdRenderPassAovBindingVector& aovBindings);
     virtual void Render(HdRenderThread* render_thread);
     void PrewarmPathTracing();
+    bool ColorAovTopLeft() const { return color_aov_top_left_; }
     void Clear();
 
     void MarkAovBuffersUnconverged();
@@ -49,6 +50,9 @@ class Hd_RUZINO_Renderer {
     const Hd_RUZINO_Camera* camera_ = nullptr;
     Hd_RUZINO_RenderParam* render_param;
     bool path_tracing_prewarm_checked_ = false;
+    bool color_aov_top_left_ = false;
+    uint64_t origin_revision_ = 0;
+    uint64_t origin_socket_ = 0;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

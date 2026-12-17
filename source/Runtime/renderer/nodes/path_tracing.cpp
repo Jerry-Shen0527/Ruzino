@@ -1,9 +1,11 @@
 
 #include <pxr/base/gf/vec2i.h>
+#include "RHI/interaction_trace.hpp"
 #include <spdlog/spdlog.h>
 
 #include <exception>
 #include <memory>
+#include <vector>
 
 #include "../source/renderTLAS.h"
 #include "GPUContext/program_vars.hpp"
@@ -16,6 +18,7 @@
 #include "nvrhi/nvrhi.h"
 #include "path_tracing_pipeline.h"
 #include "shaders/utils/HitObject.h"
+#include "utils/cam_to_view_contants.h"
 
 // A traditional path tracing node
 
@@ -38,13 +41,15 @@ struct PathTracingStorage {
 
     std::unique_ptr<PathTracingPipeline> pipeline;
     uint32_t material_shader_version = 0;
+    uint32_t last_emissive_version = 0;
+    float pixel_angle = 0.f;
     uint32_t light_count = 0;
-    ResourceAllocator* rc = nullptr;
 
     nvrhi::TextureHandle output;
 
     nvrhi::BufferHandle material_params_buffer;
     nvrhi::BufferHandle pathTracingConstantsBuffer;
+    nvrhi::BufferHandle weather_media;
 
     nvrhi::SamplerHandle sampler;
 
@@ -53,22 +58,6 @@ struct PathTracingStorage {
 
     // Spectrum type state
     bool use_sampled_spectrum = false;
-
-    ~PathTracingStorage()
-    {
-        if (material_params_buffer && rc) {
-            rc->destroy(material_params_buffer);
-            material_params_buffer = nullptr;
-        }
-        if (pathTracingConstantsBuffer && rc) {
-            rc->destroy(pathTracingConstantsBuffer);
-            pathTracingConstantsBuffer = nullptr;
-        }
-        if (sampler && rc) {
-            rc->destroy(sampler);
-            sampler = nullptr;
-        }
-    }
 };
 
 NODE_EXECUTION_FUNCTION(path_tracing)
@@ -90,7 +79,6 @@ NODE_EXECUTION_FUNCTION(path_tracing)
     bool material_shaders_dirty =
         material_shader_version != storage.material_shader_version;
     bool size_changed = (storage.old_size != size);
-    storage.old_size = size;
 
     // Geometry content changed (e.g. a grid-volume rprim picked up a new sim
     // frame via the zero-copy registry, or any mesh/points edit). The path
@@ -117,31 +105,42 @@ NODE_EXECUTION_FUNCTION(path_tracing)
             light_dirty,
             size_changed);
 
-    storage.rc = &(resource_allocator);
-
     // Build emissive mesh GPU buffers when geometry or material changes.
     // The registry collects emissive triangle entries from Hd_RUZINO_Mesh::Sync
     // (main thread); this call flattens them into the 4 StructuredBuffers the
     // path tracer binds for NEE sampling + BSDF-hit-emissive MIS.
-    static uint32_t last_emissive_version = 0;
     uint32_t emissive_version =
         instance_collection->emissive_registry.get_version();
     if ((geom_dirty || mat_dirty) &&
-        emissive_version != last_emissive_version) {
+        emissive_version != storage.last_emissive_version) {
         instance_collection->emissive_registry.build_gpu_buffers(
             instance_collection, &global_payload.get_materials());
-        last_emissive_version = emissive_version;
+        storage.last_emissive_version = emissive_version;
     }
 
     const auto dome_shader = path_tracing_dome_shader(g);
     const bool sampled_spectrum = params.get_input<bool>("Use Sampled Spectrum");
+    const bool dome_changed = dome_shader != storage.dome_light_shader_path;
     const bool rebuild_program = !storage.pipeline || material_shaders_dirty ||
-                                 dome_shader != storage.dome_light_shader_path ||
-                                 sampled_spectrum != storage.use_sampled_spectrum;
+                                 sampled_spectrum != storage.use_sampled_spectrum ||
+                                 (dome_changed &&
+                                  !storage.pipeline->select_dome_shader(dome_shader));
     if (rebuild_program) {
+        if (const auto* failed = PathTracingPipeline::compile_failure(
+                *instance_collection, sampled_spectrum, dome_shader)) {
+            params.set_error(failed->program->get_error_string().c_str());
+            return false;
+        }
+        RZ_UI_EVENT("pt.rebuild",
+                    "initial={} shader_changed={} version={} dome_changed={} spectrum_changed={}",
+                    !storage.pipeline, material_shaders_dirty, material_shader_version,
+                    dome_changed,
+                    sampled_spectrum != storage.use_sampled_spectrum);
+        ui_trace::Scope rebuild("pt.build", 0);
         try {
             auto& prepared = instance_collection->prewarmed_path_tracing;
             if (prepared && prepared->matches(g, sampled_spectrum, dome_shader)) {
+                ui_trace::emit("pt.reuse_prewarm");
                 storage.pipeline = std::move(prepared);
                 spdlog::info("Using prewarmed DXR pipeline");
             }
@@ -156,14 +155,20 @@ NODE_EXECUTION_FUNCTION(path_tracing)
             return false;
         }
         storage.material_shader_version = material_shader_version;
-        storage.dome_light_shader_path = dome_shader;
         storage.use_sampled_spectrum = sampled_spectrum;
     }
 
     auto& pipeline = *storage.pipeline;
-    if (size_changed || !storage.output)
-        storage.output =
-            create_default_render_target(params, nvrhi::Format::RGBA32_FLOAT);
+    if (dome_changed) {
+        storage.dome_light_shader_path = dome_shader;
+        RZ_UI_EVENT("pt.sky", "shader={} slot={} rebuild={}",
+                    dome_shader, pipeline.dome_slot(), rebuild_program);
+    }
+    if (size_changed || !storage.output) {
+        storage.output = create_default_render_target(
+            params, nvrhi::Format::RGBA32_FLOAT, OutputLifetime::Persistent);
+        storage.old_size = size;
+    }
 
     struct PathTracingConstants {
         uint32_t lightCount;
@@ -172,27 +177,96 @@ NODE_EXECUTION_FUNCTION(path_tracing)
         uint32_t materialOpacityCallableOffset;
         uint32_t emissiveTriangleCount;
         uint32_t emissiveMeshCount;
+        uint32_t weatherSlot;
+        float pixelAngle;
+        float rain_intensity;
+        uint32_t medium_count;
+        uint32_t padding[2];
     };
+    static_assert(sizeof(PathTracingConstants) == 48);
+    // Match WeatherMedium in pt_medium.slang. Never index the sparse
+    // volume pool by a dense layer ordinal.
+    struct WeatherMedium {
+        uint32_t slot;
+        float density, height, base;
+        pxr::GfVec4f optics;
+    };
+    static_assert(sizeof(WeatherMedium) == 32);
+    const auto view = camera_to_view_constants(get_free_camera(params));
+    const float pixel_angle =
+        2.f * std::abs(view.matClipToView[1][1]) / std::max(1, size[1]);
 
     auto bind_path_tracing_constants = [&](ProgramVars& program_vars) {
-        const PathTracingConstants constants{
+        PathTracingConstants constants{
             storage.light_count,
             pipeline.has_dome_shader() ? pipeline.dome_slot() : 0u,
             pipeline.fetch_base(),
             pipeline.material_count(),
             instance_collection->emissive_registry.get_triangle_count(),
             instance_collection->emissive_registry.get_mesh_count(),
+            ~0u, pixel_angle, 0.f, 0u, {}
         };
-        if (storage.pathTracingConstantsBuffer)
-            resource_allocator.destroy(storage.pathTracingConstantsBuffer);
+        std::vector<WeatherMedium> media;
+        bool stochastic = false;
+        {
+            std::lock_guard lock(instance_collection->cloud_mutex);
+            for (const auto& [path, layer] : instance_collection->cloud_layers) {
+                const auto& p = layer.precipitation;
+                if (constants.weatherSlot == ~0u || p[0] > constants.rain_intensity) {
+                    constants.weatherSlot = layer.slot;
+                    constants.rain_intensity = p[0];
+                }
+                stochastic |= p[1] > 0.f || layer.desc.volumeKind ==
+                    static_cast<uint32_t>(VolumeKind::CloudUnbiased);
+                media.push_back({ layer.slot, p[1], p[2], p[3], layer.fog_optics });
+            }
+        }
+        if (stochastic || media.size() > 1)
+            constants.medium_count = static_cast<uint32_t>(media.size());
+
+        // A valid SRV is required even for a dry scene. Upload only on
+        // scene changes, never per sample. Device handles own their storage.
+        if (media.empty())
+            media.emplace_back();
+        nvrhi::BufferDesc desc;
+        desc.byteSize = media.size() * sizeof(WeatherMedium);
+        desc.structStride = sizeof(WeatherMedium);
+        desc.initialState = nvrhi::ResourceStates::ShaderResource;
+        desc.keepInitialState = true;
+        desc.debugName = "Path tracing weather media";
+        auto device = resource_allocator.device;
+        storage.weather_media = device->createBuffer(desc);
+        auto commands = resource_allocator.create(CommandListDesc{});
+        commands->open();
+        commands->writeBuffer(storage.weather_media, media.data(), desc.byteSize);
+        commands->close();
+        device->executeCommandList(commands);
+        program_vars["weatherMedia"] = storage.weather_media;
+        storage.pixel_angle = pixel_angle;
         storage.pathTracingConstantsBuffer =
-            create_constant_buffer(params, constants);
+            create_constant_buffer(params, constants, OutputLifetime::Persistent);
         program_vars["ptConstants"] = storage.pathTracingConstantsBuffer;
     };
 
-    const bool is_any_dirty = rebuild_program || light_dirty || size_changed;
+    const bool full_bind = rebuild_program || size_changed ||
+                           pixel_angle != storage.pixel_angle;
+    const bool update_lights = light_dirty || dome_changed;
 
-    if (is_any_dirty) {
+    if (full_bind || update_lights || geom_dirty || mat_dirty)
+        RZ_UI_EVENT("pt.refresh",
+                    "geometry={} material={} light={} size_changed={} rebuild={} full_bind={} width={} height={}",
+                    geom_dirty, mat_dirty, light_dirty, size_changed, rebuild_program,
+                    full_bind, size[0], size[1]);
+    if (full_bind || update_lights) {
+        // A light edit needs fresh scene buffers and constants, but can
+        // preserve the per-pixel material scratch buffer and ray bindings.
+        auto& vars = pipeline.variables();
+        storage.light_count = instance_collection->scene_lights.flush();
+        vars["lightBuffer"] = instance_collection->scene_lights.get_slots_buffer();
+        vars["lightIndices"] = instance_collection->scene_lights.get_indices_buffer();
+        vars["hosekStateBuffer"] = instance_collection->hosek_state_pool.get_device_buffer();
+    }
+    if (full_bind) {
         g.reset_accumulation = true;
         auto& program_vars = pipeline.variables();
 
@@ -200,8 +274,6 @@ NODE_EXECUTION_FUNCTION(path_tracing)
         sampler_desc.addressU = nvrhi::SamplerAddressMode::Wrap;
         sampler_desc.addressV = nvrhi::SamplerAddressMode::Wrap;
 
-        if (storage.sampler)
-            resource_allocator.destroy(storage.sampler);
         storage.sampler = resource_allocator.create(sampler_desc);
 
         auto random_seeds =
@@ -232,10 +304,8 @@ NODE_EXECUTION_FUNCTION(path_tracing)
             nvrhi::ResourceStates::ShaderResource;
         material_params_desc.debugName = "materialParamsBuffer";
         material_params_desc.keepInitialState = true;
-        if (storage.material_params_buffer)
-            resource_allocator.destroy(storage.material_params_buffer);
         storage.material_params_buffer =
-            resource_allocator.create(material_params_desc);
+            resource_allocator.device->createBuffer(material_params_desc);
 
         //    program_vars["cb"] = create_constant_buffer(params, 1);
 
@@ -258,35 +328,6 @@ NODE_EXECUTION_FUNCTION(path_tracing)
         program_vars["materialHeaderBuffer"] =
             instance_collection->material_header_pool.get_device_buffer();
         program_vars["materialParamsBuffer"] = storage.material_params_buffer;
-
-        // Bind light buffer - only include lights with valid paths
-        auto& all_lights = global_payload.get_lights();
-        std::vector<Hd_RUZINO_Light*> valid_lights;
-
-        for (auto* light : all_lights) {
-            // Only include lights with non-empty paths (not fallback lights)
-            if (light && !light->GetId().IsEmpty()) {
-                valid_lights.push_back(light);
-            }
-        }
-
-        // SceneArray light table: flush pending CPU edits to the GPU
-        // mirrors, then bind. The shader iterates lightIndices[i]
-        // (hole-free dense list) and indexes lightBuffer by stable slot.
-        // flush() returns the count consistent with the uploaded mirrors,
-        // so a concurrent sync-worker add/remove can't desync them.
-        storage.light_count = instance_collection->scene_lights.flush();
-
-        program_vars["lightBuffer"] =
-            instance_collection->scene_lights.get_slots_buffer();
-        program_vars["lightIndices"] =
-            instance_collection->scene_lights.get_indices_buffer();
-        // hosekStateBuffer: per-Hosek-dome cooked sky state. Declared
-        // unconditionally in pt_sample_lights.slang (like lightBuffer), so it
-        // must always be bound; the pool always has a dummy zero row at index
-        // 0.
-        program_vars["hosekStateBuffer"] =
-            instance_collection->hosek_state_pool.get_device_buffer();
 
         // Bind emissive mesh light buffers (valid even when empty — the pool's
         // device buffer always exists; the shader checks emissiveTriangleCount
@@ -375,6 +416,11 @@ NODE_EXECUTION_FUNCTION(path_tracing)
         program_vars.finish_setting_vars();
 
         // Reset accumulation
+        g.reset_accumulation = true;
+    }
+    else if (update_lights) {
+        bind_path_tracing_constants(pipeline.variables());
+        pipeline.variables().finish_setting_vars();
         g.reset_accumulation = true;
     }
 

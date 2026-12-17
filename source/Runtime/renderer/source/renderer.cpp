@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -43,6 +44,30 @@ static Node* find_render_output(const NodeTree& tree)
         }
     }
     return nullptr;
+}
+
+// The raster and weather passes put row zero at the top. Ray generation
+// produces bottom-up rows. Follow only the presented branch through
+// postprocessing, so disconnected nodes can't change the viewport.
+static bool top_left_origin(Node* output)
+{
+    std::vector<Node*> pending{ output };
+    std::unordered_set<Node*> seen;
+    for (size_t i = 0; i < pending.size(); ++i) {
+        auto* node = pending[i];
+        if (!seen.insert(node).second)
+            continue;
+        const auto& id = node->typeinfo->id_name;
+        if (id == "weather_composite" || id == "rasterize")
+            return true;
+        if (id == "path_tracing" || id == "node_render_ray_generation")
+            return false;
+        for (auto* input : node->get_inputs()) {
+            for (auto* source : input->directly_linked_sockets)
+                pending.push_back(source->node);
+        }
+    }
+    return false;
 }
 
 void Hd_RUZINO_Renderer::PrewarmPathTracing()
@@ -131,6 +156,7 @@ static TextureHandle create_empty_texture(
 
 void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
 {
+    ui_trace::Scope render_time("renderer.render");
     _completedSamples.store(0);
 
     render_param->default_texture_name.clear();
@@ -162,6 +188,7 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
 
         global_payload.InstanceCollection =
             render_param->InstanceCollection.get();
+        global_payload.active_camera = camera_;
 
         // Most frames have no new callables and only need the readiness check.
         for (const auto& entry : *render_param->material_map) {
@@ -176,6 +203,8 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
         if (render_param->last_material_version != current_material_version) {
             global_payload.mark_dirty(
                 RenderGlobalPayload::SceneDirtyBits::DirtyMaterials);
+            RZ_UI_EVENT("scene.materials", "{} -> {}",
+                        render_param->last_material_version, current_material_version);
             render_param->last_material_version = current_material_version;
         }
 
@@ -185,6 +214,8 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
         if (render_param->last_geometry_version != current_geometry_version) {
             global_payload.mark_dirty(
                 RenderGlobalPayload::SceneDirtyBits::DirtyGeometry);
+            RZ_UI_EVENT("scene.geometry", "{} -> {}",
+                        render_param->last_geometry_version, current_geometry_version);
             render_param->last_geometry_version = current_geometry_version;
         }
 
@@ -225,10 +256,11 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
         if (render_param->last_light_version != current_light_version) {
             global_payload.mark_dirty(
                 RenderGlobalPayload::SceneDirtyBits::DirtyLights);
+            RZ_UI_EVENT("scene.lights", "{} -> {}",
+                        render_param->last_light_version, current_light_version);
             render_param->last_light_version = current_light_version;
         }
 
-        // global_payload.resource_allocator.gc();
         global_payload.resource_allocator.gc();
 
         global_payload.lens_system = render_param->lens_system;
@@ -250,7 +282,10 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
         // only marks ALWAYS_REQUIRED nodes.
         auto* required_node = find_render_output(*node_system->get_node_tree());
 
-        node_system->execute(false, required_node);
+        {
+            ui_trace::Scope execute("renderer.graph");
+            node_system->execute(false, required_node);
+        }
 
         // Consume the force-reset request now that the accumulate node has run.
         render_param->pending_force_reset_accumulation = false;
@@ -335,6 +370,14 @@ void Hd_RUZINO_Renderer::Render(HdRenderThread* renderThread)
             // Keep backward compatibility: first texture becomes default
             if (render_param->default_texture_name.empty()) {
                 render_param->default_texture_name = texture_name;
+                const auto revision =
+                    node_system->get_node_tree()->topology_revision();
+                if (!revision || origin_revision_ != revision ||
+                    origin_socket_ != output_socket->instance) {
+                    color_aov_top_left_ = top_left_origin(node.get());
+                    origin_revision_ = revision;
+                    origin_socket_ = output_socket->instance;
+                }
             }
 
             // Update render buffer

@@ -1,0 +1,130 @@
+// Shared by DXR and the compute preview. Each backend supplies its
+// weatherLight() accessor. All distances are in metres.
+float3 rainHash(int2 cell)
+{
+    uint h = uint(cell.x) * 1597334677u ^ uint(cell.y) * 3812015801u;
+    uint3 n = h + uint3(1013904223u, 747796405u, 2891336453u);
+    n = (n ^ (n >> 16u)) * 2246822519u;
+    n = (n ^ (n >> 13u)) * 3266489917u;
+    return float3((n ^ (n >> 16u)) >> 8u) / 16777216.0;
+}
+
+// Shear into coordinates where falling drops follow vertical lines.
+// Traverse the ray's XZ cells in order. A given column is seen by all
+// adjacent rays, so the streak has parallax even while the camera moves.
+float rainStreaks(float3 eye, float3 dir, float limit, float2 wind,
+                  float seconds, float amount, float pixelAngle, float fog,
+                  out float streakDepth)
+{
+    streakDepth = 0.0;
+    const float pitch = 0.42;
+    const float fallSpeed = 8.5;
+    const float shutter = 0.018;
+    float2 slope = wind / fallSpeed;
+    float2 origin = eye.xz + eye.y * slope;
+    float2 ray = dir.xz + dir.y * slope;
+    float raySq = dot(ray, ray);
+    if (raySq < 1e-6)
+        return 0.0;
+    float2 stepDir = sign(ray);
+    float2 delta = pitch / max(abs(ray), float2(1e-6));
+    float2 uv = origin / pitch;
+    int2 cell = int2(floor(uv));
+    float2 edge = lerp(frac(uv), 1.0 - frac(uv), stepDir * 0.5 + 0.5) * delta;
+    float sum = 0.0;
+    float end = min(limit, 22.0);
+    for (uint i = 0; i < 88; ++i) {
+        float3 rng = rainHash(cell);
+        float2 toDrop = (float2(cell) + 0.12 + 0.76 * rng.xy) * pitch - origin;
+        float t = dot(toDrop, ray) / raySq;
+        if (t > 0.35 && t < end && rng.z < amount) {
+            float footprint = max(t * pixelAngle, 0.0001);
+            float width = 0.0011 + 0.64 * footprint;
+            float lateral = length(toDrop - ray * t);
+            if (lateral < width) {
+                float spacing = 1.8 + 2.4 * rng.y;
+                float y = eye.y + t * dir.y + seconds * fallSpeed;
+                float offset = abs(frac(y / spacing + rng.x * 17.3) - 0.5) * spacing;
+                float halfStreak = fallSpeed * shutter * 0.5;
+                float line = 1.0 - smoothstep(0.0, width, lateral);
+                float tip = 1.0 - smoothstep(halfStreak * 0.55, halfStreak + footprint, offset);
+                float fade = smoothstep(0.35, 1.7, t) * (1.0 - smoothstep(13.0, 22.0, t));
+                float weight = line * tip * fade * exp(-fog * t) * min(1.0, 0.002 / width);
+                sum += weight;
+                streakDepth += weight * t;
+            }
+        }
+        if (min(edge.x, edge.y) >= end)
+            break;
+        if (edge.x < edge.y) {
+            edge.x += delta.x;
+            cell.x += int(stepDir.x);
+        } else {
+            edge.y += delta.y;
+            cell.y += int(stepDir.y);
+        }
+    }
+    if (sum > 0.0) streakDepth /= sum;
+    return saturate(sum);
+}
+
+float rainCoverage(float3 eye, float3 dir, float limit, float2 wind,
+                   float seconds, float amount, float pixelAngle, float fog)
+{
+    float unused;
+    return rainStreaks(eye, dir, limit, wind, seconds, amount, pixelAngle, fog, unused);
+}
+
+// Integrate a wind-advected, inhomogeneous exponential height fog.
+// Each segment uses the analytic integral of constant source radiance.
+// Return in-scattering and remaining throughput, ready for the next surface.
+float4 integrateWeatherFog(float3 eye, float3 dir, float distance, float2 offset,
+                           float3 ambient, float3 sun, float3 sunDir,
+                           float3 fog, uint lightCount)
+{
+    float fogDensity = fog.x, fogHeight = fog.y, fogBase = fog.z;
+    const uint count = 32;
+    float3 diffuse = ambient + sun * evalHenyeyGreenstein(dot(-dir, sunDir), 0.45);
+    float T = 1.0;
+    float3 scatter = 0.0;
+    float start = 0.0;
+    float extent = min(distance, min(900.0, max(120.0, 6.0 / fogDensity)));
+    for (uint i = 1; i <= count; ++i) {
+        float u = float(i) / float(count);
+        float end = extent * u * u;
+        float3 p = eye + dir * (0.5 * (start + end));
+        float density = fogDensity * exp(-max(p.y - fogBase, 0.0) / fogHeight);
+        if (density > 1e-6) {
+            float3 q = float3(p.x - offset.x, p.y * 2.4, p.z - offset.y) * 0.041;
+            float variation = weatherNoise(q);
+            density *= clamp(1.0 + 1.4 * variation, 0.12, 2.4);
+            float3 source = diffuse;
+            for (uint j = 0; j < lightCount; ++j) {
+                LightData light = weatherLight(j);
+                bool sphere = light.type == uint(LightType::Sphere);
+                if (!sphere && light.type != uint(LightType::Point))
+                    continue;
+                float3 L = light.posW - p;
+                // Average inverse square falloff along this entire segment.
+                // A midpoint sample would produce bright rings near lamps.
+                float a = dot(L, dir);
+                float radiusSq = sphere ? light.surfaceArea / 12.566371 : 0.0;
+                float b = sqrt(max(dot(L - a * dir, L - a * dir) + radiusSq, 0.0025));
+                float halfStep = 0.5 * (end - start);
+                float attenuation = (atan((a + halfStep) / b) - atan((a - halfStep) / b))
+                                  / max(b * (end - start), 1e-8);
+                float d2 = max(dot(L, L), 0.0025);
+                float phase = evalHenyeyGreenstein(dot(-dir, L * rsqrt(d2)), 0.3);
+                float area = sphere ? 0.25 * light.surfaceArea : 1.0;
+                source += light.intensity * area * phase * exp(-fogDensity * sqrt(d2)) * attenuation;
+            }
+            float tr = exp(-density * (end - start));
+            scatter += T * (1.0 - tr) * source;
+            T *= tr;
+            if (T < 0.002)
+                break;
+        }
+        start = end;
+    }
+    return float4(scatter * float3(0.86, 0.91, 0.98), T);
+}

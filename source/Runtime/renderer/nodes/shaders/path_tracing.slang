@@ -1,11 +1,13 @@
 import callable_data;
 #include "utils/random.slangh"
+#include "foliage_mask.slangh"
 #include "utils/ray.slang"
 import Scene.SceneTypes;
 import Scene.BindlessMaterial;
 import Scene.MaterialParams;
 import Scene.MaterialParamsBuffer;
 import Scene.BindlessVertexBuffer;
+import Scene.Lights.HosekSkyEval;
 
 import Scene.StandardSurface;
 import Scene.UsdPreviewSurface;
@@ -15,7 +17,8 @@ import utils.Math.MathHelpers;
 import pt_constants;
 import pt_sample_lights;
 import cloud_intersection;  // procedural cloud density + light-march helpers
-import cloud_unbiased;      // delta/ratio tracking for the unbiased cloud pipeline (slots 8/9)
+import cloud_unbiased;
+import pt_medium;
 import volume_intersection;  // generic voxel (density,rgb) grid sampler + slab test (slots 4/5)
 
 RWStructuredBuffer<uint> random_seeds;
@@ -32,6 +35,7 @@ struct RayPayload {
     // Ray state
     uint depth;
     uint seed;
+    bool needle;
     bool hit;  // Whether ray hit geometry (false means miss)
 
     // Emitted radiance from the hit surface (Le). Non-zero only when the ray
@@ -79,17 +83,40 @@ struct RayPayload {
     float volumeTransmittance;
     float volumeTEnd;
 
-    // Unbiased-cloud scatter continuation (volumeType="cloud_unbiased", hit
-    // groups 8/9). When true, the delta-tracking hit shader found a real
-    // scatter event: the path continues from volumeTEnd along scatterDir.
-    // Throughput is unchanged — the free-flight pdf cancelled the attenuation
-    // and the phase direction was sampled exactly — so volumeTransmittance is
-    // 1.0 in this case (the transmittance channel is only used when the ray
-    // escapes the cloud without scattering).
-    bool volumeScatter;
-    float3 scatterDir;
-    float _volumePad;
+    float volumeStart;
 };
+
+LightData weatherLight(uint i) { return lightBuffer[lightIndices[i]]; }
+#include "weather_precipitation.slangh"
+
+float3 traceRain(RayDesc ray, float distance, inout uint seed)
+{
+    VolumeDesc layer = volumeDescBuffer[ptConstants.weatherSlot];
+    float depth;
+    float drops = rainStreaks(ray.Origin, ray.Direction, distance, layer.windXZ,
+        layer.weatherTime, ptConstants.rainIntensity, ptConstants.pixelAngle, 0.0, depth);
+    if (drops <= 0.0) return float3(0.0);
+    float3 ambient = float3(0.0);
+    for (uint j = 0; j < ptConstants.lightCount; ++j) {
+        LightData light = weatherLight(j);
+        if (light.type == uint(LightType::Dome)) {
+            ambient = light.intensity;
+            if (light.hosekStateIndex != 0u)
+                ambient = evalHosekSkyRadiance(hosekStateBuffer[light.hosekStateIndex],
+                    float3(0, 1, 0), light.dirW, light.intensity);
+        }
+    }
+    // Analytic streak coverage, illuminated at its weighted world-space
+    // depth. The shadow segment sees the same blockers and media as NEE.
+    float3 p = ray.Origin + depth * ray.Direction;
+    LightSample lamp = sampleLights(p, float3(0.0), seed);
+    float3 radiance = ambient * 2.0;
+    if (lamp.valid && lamp.pdf > 0.0) {
+        float mu = saturate(dot(ray.Direction, lamp.direction));
+        radiance += lamp.intensity * (0.12 + 0.70 * pow(mu, 8.0)) / lamp.pdf;
+    }
+    return drops * radiance;
+}
 
 [shader("raygeneration")]
 void RayGen()
@@ -130,16 +157,73 @@ void RayGen()
         for (int depth = 0; depth < max_depth; depth++) {
             payload.depth = depth;
             payload.hit = false;
+            payload.needle = false;
             payload.isVolume = false;
-            payload.volumeScatter = false;
             // Reset BSDF-hit-emissive triangle index before tracing; ClosestHit
             // sets it only when the new hit is an emissive mesh triangle. A
             // stale value from a previous bounce would corrupt the MIS weight.
             payload.hitEmissiveTriIdx = kInvalidEmissiveIndex;
 
-            // Trace ray to get geometry information
+            // Find the closest surface first. A procedural hit at the front
+            // of a cloud AABB otherwise hides geometry INSIDE that AABB,
+            // and RayTCurrent in an intersection shader is traversal-order
+            // dependent. The cloud hit shaders only write medium fields.
+            payload.emission = Spectrum(0.0);
+            payload.volumeStart = current_ray.TMax;
             TraceRay(
-                SceneBVH, RAY_FLAG_NONE, 0xFF, 0, 1, 0, current_ray, payload);
+                SceneBVH, RAY_FLAG_NONE, 0xFB, 0, 0, 0, current_ray, payload);
+            bool gridHit = payload.isVolume;
+            float limit = current_ray.TMax;
+            if (gridHit)
+                limit = payload.volumeStart;
+            else if (payload.hit)
+                limit = length(payload.vertex.posW - current_ray.Origin);
+            if (ptConstants.mediumCount > 0) {
+                RayDesc segment = current_ray;
+                segment.TMax = limit;
+                MediumEvent event;
+                trackMedia(segment, false, payload.seed, event);
+                if (depth == 0 && ptConstants.rainIntensity > 0.0)
+                    accumulated_color = add(accumulated_color, Spectrum(traceRain(segment, event.t, payload.seed)));
+
+                if (event.t < limit) {
+                    // Analog free flight includes camera transmittance and
+                    // extinction. Only the scattering albedo remains.
+                    if (event.albedo <= 0.0) break;
+                    current_throughput = mul(current_throughput, Spectrum(event.albedo));
+                    float3 p = segment.Origin + segment.Direction * event.t;
+                    float3 normal = float3(0.0);  // full sphere light sampling
+                    LightSample ls = sampleLights(p, normal, payload.seed);
+                    if (ls.valid && ls.pdf > 0.0) {
+                        float phase = evalHenyeyGreenstein(dot(-segment.Direction, ls.direction), event.g);
+                        float weight = phase / (ls.pdf + (ls.delta ? 0.0 : phase));
+                        accumulated_color = add(accumulated_color,
+                            mul(current_throughput, Spectrum(ls.intensity * weight)));
+                    }
+                    float u = random_float(payload.seed);
+                    float v = random_float(payload.seed);
+                    float3 nextDir = cloudSampleHG(segment.Direction, event.g, u, v);
+                    payload.bsdfPdf = evalHenyeyGreenstein(dot(-segment.Direction, nextDir), event.g);
+                    payload.lightPdf = lightPdfForDir(p, nextDir);
+                    payload.prevShadingNormal = normal;
+                    current_ray.Origin = p;
+                    current_ray.Direction = nextDir;
+                    current_ray.TMin = 0.0;
+                    current_ray.TMax = 50000.0;
+                    continue;
+                }
+            }
+            else if (ptConstants.weatherSlot != 0xffffffffu) {
+                if (depth == 0 && ptConstants.rainIntensity > 0.0)
+                    accumulated_color = add(accumulated_color, Spectrum(traceRain(current_ray, limit, payload.seed)));
+                if (!gridHit && limit > current_ray.TMin) {
+                    bool surfaceHit = payload.hit;
+                    RayDesc bounded = current_ray;
+                    bounded.TMax = limit;
+                    TraceRay(SceneBVH, RAY_FLAG_SKIP_TRIANGLES, 0x04, 0, 1, 0, bounded, payload);
+                    payload.hit = surfaceHit;
+                }
+            }
 #ifdef ENABLE_SER
             // SER: Reorder after TraceRay - hit/miss is THE most important
             // criterion Bit 31: hit(1) vs miss(0) - highest priority to
@@ -152,6 +236,38 @@ void RayGen()
                              : 0u);  // Material ID if hit
             ReorderThread(reorderHint, 32);
 #endif
+
+            // Volumetric cloud hit: CloudClosestHit integrated the Beer-Lambert
+            // extinction + single-scatter in-scattering along the segment and
+            // returned (volumeColor, volumeTransmittance, volumeTEnd). Add the
+            // in-scattered radiance, attenuate the path throughput by the
+            // segment transmittance, and CONTINUE the ray from the segment exit
+            // so terrain/sky behind the cloud shows through (this is what makes
+            // clouds transparent rather than opaque slabs). When transmittance
+            // ~0 the throughput collapses and Russian roulette ends the path.
+            if (payload.isVolume) {
+                accumulated_color = add(
+                    accumulated_color,
+                    mul(current_throughput, Spectrum(payload.volumeColor)));
+
+                current_throughput = mul(
+                    current_throughput,
+                    Spectrum(payload.volumeTransmittance));
+
+                // Early-out if the cloud fully absorbed the ray.
+                float3 thr = current_throughput.toFloat3();
+                if (max(thr.x, max(thr.y, thr.z)) < 1e-3)
+                    break;
+
+                if (gridHit || !payload.hit || payload.volumeTEnd < limit) {
+                    current_ray.Origin += normalize(current_ray.Direction) * (payload.volumeTEnd + 1e-3);
+                    current_ray.TMin = 0.0;
+                    current_ray.TMax = 50000.0;
+                    continue;
+                }
+                // A surface clipped this segment. Shade it without advancing
+                // the origin through the blocker or re-tracing the surface.
+            }
 
             // If the ray hit a light-geometry instance, accumulate its emitted
             // radiance (MIS-weighted) and terminate the path. Lights are
@@ -179,64 +295,6 @@ void RayGen()
                 break;
             }
 
-            // Volumetric cloud hit: CloudClosestHit integrated the Beer-Lambert
-            // extinction + single-scatter in-scattering along the segment and
-            // returned (volumeColor, volumeTransmittance, volumeTEnd). Add the
-            // in-scattered radiance, attenuate the path throughput by the
-            // segment transmittance, and CONTINUE the ray from the segment exit
-            // so terrain/sky behind the cloud shows through (this is what makes
-            // clouds transparent rather than opaque slabs). When transmittance
-            // ~0 the throughput collapses and Russian roulette ends the path.
-            if (payload.isVolume) {
-                accumulated_color = add(
-                    accumulated_color,
-                    mul(current_throughput, Spectrum(payload.volumeColor)));
-
-                // Unbiased cloud scatter continuation: the delta-tracking hit
-                // shader found a real scatter event. The free-flight pdf
-                // cancelled the attenuation (volumeTransmittance == 1) and the
-                // continuation direction was sampled exactly from the phase
-                // function, so the throughput is unchanged. Russian roulette
-                // bounds the number of intra-cloud bounces (a conservative
-                // albedo-1 medium would otherwise never terminate).
-                if (payload.volumeScatter) {
-                    if (random_float(payload.seed) > 0.8)
-                        break;
-                    current_throughput = div(current_throughput, 0.8);
-                    // volumeTEnd is the distance along the TRACED direction,
-                    // so the scatter event is at Origin + dir*volumeTEnd; the
-                    // continuation then offsets along the NEW direction to
-                    // leave the event point (see the escape branch below).
-                    float3 dir = normalize(current_ray.Direction);
-                    current_ray.Origin = current_ray.Origin
-                        + dir * payload.volumeTEnd
-                        + payload.scatterDir * 1e-3;
-                    current_ray.Direction = payload.scatterDir;
-                    current_ray.TMin = 0.0;
-                    current_ray.TMax = 50000.0;
-                    continue;
-                }
-
-                current_throughput = mul(
-                    current_throughput,
-                    Spectrum(payload.volumeTransmittance));
-
-                // Early-out if the cloud fully absorbed the ray.
-                float3 thr = current_throughput.toFloat3();
-                if (max(thr.x, max(thr.y, thr.z)) < 1e-3)
-                    break;
-
-                // Continue past the cloud without spending a bounce depth
-                // (the medium is non-scattering from here; this is a free
-                // continuation, like the surface-ray offset below).
-                float3 dir = normalize(current_ray.Direction);
-                current_ray.Origin = current_ray.Origin
-                    + dir * payload.volumeTEnd
-                    + dir * 1e-3;
-                current_ray.TMin = 0.0;
-                current_ray.TMax = 50000.0;  // was 3000 — clipped distant ground/clouds seen through the cloud
-                continue;
-            }
             if (!payload.hit) {
                 // Environment lighting (same as Miss shader)
                 float3 rayDir = current_ray.Direction;
@@ -332,7 +390,7 @@ void RayGen()
                 EvalCallableData evalData;
                 evalData.color = Spectrum(0.0);
                 evalData.throughput = Spectrum(1.0);
-                evalData.L = lightSample.direction;
+                evalData.L = lightSample.valid ? lightSample.direction : vertex.normalW;
                 evalData.V = -current_ray.Direction;
                 evalData.sampledDir = float3(0, 0, 0);
                 evalData.pdf = 0.0;
@@ -416,9 +474,11 @@ void RayGen()
 
             var material_header = materialHeaderBuffer[material_id];
 
-            // Sample a light source for direct lighting
+            // Thin sprays receive direct light from both hemispheres. The
+            // zero normal asks the existing light sampler for full support.
+            float3 lightNormal = payload.needle ? float3(0) : vertex.faceNormalW;
             LightSample lightSample =
-                sampleLights(vertex.posW, vertex.faceNormalW, payload.seed);
+                sampleLights(vertex.posW, lightNormal, payload.seed);
 
             // Step 1: Call material data fetch callable
             FetchCallableData fetchData;
@@ -471,7 +531,7 @@ void RayGen()
             EvalCallableData evalData;
             evalData.color = Spectrum(0.0);
             evalData.throughput = Spectrum(1.0);
-            evalData.L = lightSample.direction;
+            evalData.L = lightSample.valid ? lightSample.direction : vertex.normalW;
             evalData.V = -current_ray.Direction;
             evalData.sampledDir = float3(0, 0, 0);
             evalData.pdf = 0.0;
@@ -485,18 +545,6 @@ void RayGen()
 
             float pdf = evalData.pdf;
             payload.seed = evalData.seed;
-
-            // Check for invalid PDF
-            if (pdf == 0.0) {
-                break;
-            }
-
-            // Validate throughput
-            if (any(isnan(evalData.throughput.toFloat3())) ||
-                any(isinf(evalData.throughput.toFloat3()))) {
-                accumulated_color = Spectrum(float3(1, 0, 0));  // Debug color
-                break;
-            }
 
             // Add direct lighting contribution (NEE), MIS-weighted against the
             // BSDF-hit-light path. w_light = light_pdf / (light_pdf + bsdf_pdf),
@@ -513,12 +561,13 @@ void RayGen()
                     float denom = lightSample.pdf + bsdfPdfL;
                     misWeight = denom > 0.0 ? lightSample.pdf / denom : 0.0;
                 }
+                // Built-in Standard and USD Preview Surface return the
+                // MaterialX response f*cos. Custom callables return f.
+                float cosine = fetchData.shader_type_id <= 1 ? 1.0 :
+                    payload.needle ? abs(dot(vertex.normalW, lightSample.direction)) :
+                    max(0.0, dot(vertex.normalW, lightSample.direction));
                 Spectrum directContrib = div(
-                    mul(Spectrum(
-                            lightSample.intensity *
-                            max(0.0,
-                                dot(vertex.normalW, lightSample.direction))),
-                        evalData.color),
+                    mul(Spectrum(lightSample.intensity * cosine), evalData.color),
                     lightSample.pdf);
                 accumulated_color = add(
                     accumulated_color,
@@ -579,6 +628,12 @@ void RayGen()
                 accumulated_color = add(accumulated_color, emissiveContrib);
             }
 
+            // A rejected continuation cannot invalidate emission or the
+            // independent light sample collected at this vertex.
+            if (!(pdf > 0.0) || !isfinite(pdf) ||
+                !all(isfinite(evalData.throughput.toFloat3())))
+                break;
+
             // Update throughput for next bounce
             float3 ray_dir = evalData.sampledDir;
             bool isTransmission = dot(ray_dir, vertex.faceNormalW) < 0.0;
@@ -597,7 +652,7 @@ void RayGen()
             // Carry the shading normal at this launch point for the next
             // bounce's BSDF-hit-emissive MIS (evalEmissivePdf needs the origin
             // normal, which is THIS surface's shading normal).
-            payload.prevShadingNormal = vertex.normalW;
+            payload.prevShadingNormal = payload.needle ? float3(0) : vertex.normalW;
 
             // Russian Roulette path termination
             if (depth >= 3) {
@@ -617,7 +672,7 @@ void RayGen()
             current_ray.Origin = vertex.posW + ray_offset;
             current_ray.Direction = ray_dir;
             current_ray.TMin = 0.0;
-            current_ray.TMax = 3000.0;
+            current_ray.TMax = 50000.0;
         }
 
         output_color = add(output_color, accumulated_color);
@@ -646,12 +701,20 @@ void ClosestHit(
 
     // Fix normal orientation based on geometric normal (faceNormalW)
     uint eta_flipped = 0;
-    if (dot(WorldRayDirection(), vertex.normalW) >= 0.0) {
+    if (dot(WorldRayDirection(), vertex.faceNormalW) >= 0.0) {
         vertex.normalW = -vertex.normalW;
         vertex.tangentW = -vertex.tangentW;
         vertex.faceNormalW = -vertex.faceNormalW;
         eta_flipped = 1;
     }
+
+    // A smooth normal may cross the geometric horizon at grazing incidence.
+    // Keep medium orientation and ray offsets geometric, and never pass
+    // a back-facing or non-finite view direction to a material BSDF.
+    if (!all(isfinite(vertex.normalW)) ||
+        dot(vertex.normalW, vertex.faceNormalW) <= 0.0 ||
+        dot(-WorldRayDirection(), vertex.normalW) < 1e-5)
+        vertex.normalW = vertex.faceNormalW;
 
     // Get material ID
     uint material_id = instanceDescBuffer[instance_id].materialID;
@@ -663,6 +726,9 @@ void ClosestHit(
     payload.vertex = vertex;
     payload.materialID = material_id;
     payload.eta_flipped = eta_flipped;
+    GeometryInstanceData surface = instanceDescBuffer[instance_id];
+    if (surface.getType() != GeometryType::Light)
+        payload.needle = (meshDescBuffer[surface.geometryID].flags & 0x80u) != 0;
 
     // If this instance is a light-geometry (e.g. RectLight emissive quad), look
     // up the analytical LightData and return its emitted radiance Le. The main
@@ -692,8 +758,12 @@ void ClosestHit(
     // kInvalidEmissiveIndex if not emissive). The main loop computes the NEE
     // pdf from this, using the SHADING normal at the ray origin (previous
     // bounce's surface), which ClosestHit cannot access.
-    payload.hitEmissiveTriIdx = getEmissiveTriangleIndex(
-        instance_id, prim_id, ptConstants.emissiveTriangleCount);
+    if (surface.getType() != GeometryType::Light) {
+        MeshDesc mesh = meshDescBuffer[surface.geometryID];
+        if ((mesh.flags & uint(MeshFlags::SweptSegments)) == 0)
+            payload.hitEmissiveTriIdx = getEmissiveTriangleIndex(
+                instance_id, sourceTriangle(mesh, prim_id), ptConstants.emissiveTriangleCount);
+    }
 }
 
 // Back-face culling for light-geometry proxy quads (RectLight / DiscLight).
@@ -708,6 +778,14 @@ void LightBackfaceAnyHit(
 {
     uint instance_id = InstanceID();
     GeometryInstanceData geomInstance = instanceDescBuffer[instance_id];
+    // Hardware-known states skip any-hit entirely. Without micromaps the
+    // same coverage function runs for camera, bounce and shadow rays.
+    if (geomInstance.getType() != GeometryType::Light) {
+        if ((meshDescBuffer[geomInstance.geometryID].flags & 0x80u) != 0 &&
+            !rzNeedleAt(attribs.barycentrics, PrimitiveIndex()))
+            IgnoreHit();
+        return;
+    }
     if (geomInstance.getType() == GeometryType::Light) {
         LightData light = lightBuffer[geomInstance.geometryID];
         // Same facing test as ClosestHit's emission branch, inverted: a ray
@@ -800,6 +878,8 @@ void SphereClosestHit(
             t_BindlessBuffers[mesh_desc.bindlessIndex].Load3(
                 mesh_desc.texCrdOffset + position_offset));
         payload.isVolume = true;  // emission composite path in RayGen
+        payload.volumeStart = t;
+        payload.volumeTransmittance = 0.0;
         payload.volumeColor = debugShade(debugColor, vertex.normalW);
         return;
     }
@@ -907,6 +987,7 @@ void ShadowHit(
     ByteAddressBuffer vertex_buffer =
         t_BindlessBuffers[NonUniformResourceIndex(mesh.bindlessIndex)];
 
+    prim_id = sourceTriangle(mesh, prim_id);
     // A face-varying subset binding uses the first corner's material.
     uint material_id = instance.materialID;
     uint subset_material_id = uint(-1);
@@ -975,9 +1056,9 @@ void ShadowHit(
         TraceRay(
             SceneBVH,
             RAY_FLAG_NONE,
-            0xFF,
+            0xF9,
             1,  // Shadow hit group index
-            1,
+            0,
             1,  // Shadow miss shader index
             continuationRay,
             continuationPayload);
@@ -1000,6 +1081,14 @@ void LightShadowAnyHit(
 {
     uint instance_id = InstanceID();
     GeometryInstanceData geomInstance = instanceDescBuffer[instance_id];
+    // Hardware-known states skip any-hit entirely. Without micromaps the
+    // same coverage function runs for camera, bounce and shadow rays.
+    if (geomInstance.getType() != GeometryType::Light) {
+        if ((meshDescBuffer[geomInstance.geometryID].flags & 0x80u) != 0 &&
+            !rzNeedleAt(attribs.barycentrics, PrimitiveIndex()))
+            IgnoreHit();
+        return;
+    }
     if (geomInstance.getType() == GeometryType::Light) {
         IgnoreHit();
     }
@@ -1096,9 +1185,9 @@ void SphereShadowHit(
         TraceRay(
             SceneBVH,
             RAY_FLAG_NONE,
-            0xFF,
+            0xF9,
             1,
-            1,
+            0,
             1,
             continuationRay,
             continuationPayload);
@@ -1151,6 +1240,8 @@ void CloudIntersection()
     // Clouds are continuous media: report EVERY slab crossing (unlike the
     // wetbrush slab, which gates on a density threshold).
     float tEnter, tExit;
+    if (vd.densityScale <= 0.0 || vd.layerTop <= vd.layerBottom)
+        return;
     if (!cloudIntersectSlab(vd, tEnter, tExit))
         return;
 
@@ -1184,6 +1275,7 @@ bool findSun(out float3 sunDirW, out float3 sunColor)
 [shader("closesthit")]
 void CloudClosestHit(inout RayPayload payload, in CloudHitAttributes attr)
 {
+    payload.volumeStart = attr.tEnter;
     uint instance_id = InstanceID();
     GeometryInstanceData inst = instanceDescBuffer[instance_id];
     VolumeDesc vd = volumeDescBuffer[inst.geometryID];
@@ -1191,100 +1283,64 @@ void CloudClosestHit(inout RayPayload payload, in CloudHitAttributes attr)
     float3 rayOrg = WorldRayOrigin();
     float3 rayDir = WorldRayDirection();
 
-    // Sun + sky ambient. The ambient approximates skylight entering the cloud
-    // from above (blueish, attenuated by the same in-and-out absorption as
-    // the sun march below).
     float3 sunDirW, sunColor;
     bool hasSun = findSun(sunDirW, sunColor);
-    // Neutral-white ambient: the light that fills a cloud interior has
-    // scattered many times and lost its blue sky tint; a blue ambient here
-    // is what made the clouds read blue-gray instead of white.
-    float3 ambient = float3(0.6, 0.63, 0.68);  // diffuse fill from above
+    // Broad skylight proxy. An unlit volume must not glow in a dark scene.
+    float3 sky = float3(0.0);
+    for (uint j = 0; j < ptConstants.lightCount; ++j) {
+        LightData light = lightBuffer[lightIndices[j]];
+        if (light.type == uint(LightType::Dome)) {
+            sky = light.intensity;
+            if (light.hosekStateIndex != 0u) {
+                sky = evalHosekSkyRadiance(
+                    hosekStateBuffer[light.hosekStateIndex],
+                    float3(0, 1, 0), light.dirW, light.intensity);
+            }
+            break;
+        }
+    }
 
-    // Multi-scattering approximation (Hillaire/HZD family). Real clouds are
-    // bright white because light bounces many times inside the droplet volume,
-    // losing its direction and blue tint. Single-scatter NEE only captures one
-    // bounce, so a SMALL near-isotropic white lobe is added whose strength
-    // grows with local density and sun penetration (denser/sunlit = brighter).
-    // Kept deliberately weak so the single-scatter sun term — and with it the
-    // lit-rim / dark-base shading that reads as "cloud" — dominates. (The
-    // previous tuning scaled this term so high it flooded every cloud pixel to
-    // the same white and erased all structure.)
-    float3 multiScatterColor = float3(0.9, 0.92, 0.95);  // warm-neutral white
+    // Approximate higher scattering orders by broadening the phase lobe
+    // and reducing effective extinction. All orders follow the sun colour.
+    float3 lobes = cloudScatteringLobes(dot(-rayDir, sunDirW), vd.phaseG);
 
-    // March the view segment accumulating Beer-Lambert extinction and
-    // in-scattered sunlight. sigma_t is PHYSICAL: d * densityScale with
-    // densityScale in 1/m (~0.06 = mean free path ~17 m for cumulus).
-    const int MAX_STEPS = 128;
+    // Resolve the number of noise cells traversed, including thin layers
+    // seen vertically and grazing rays along the long axis of the box.
     float segLen = attr.tExit - attr.tEnter;
-    int steps = clamp(int(segLen / max(vd.boundsMax.x - vd.boundsMin.x, 1.0) * 96.0),
-                      48, MAX_STEPS);
+    float3 extent = max(vd.boundsMax - vd.boundsMin, float3(1e-5));
+    float3 cells = max(abs(vd.noiseFreq), abs(vd.worleyFreq));
+    int steps = clamp(int(ceil(length(rayDir * cells / extent) * segLen * 24.0)),
+                      48, 192);
     float step = segLen / float(steps);
-
-    // Jitter the sample grid per ray so the discrete marching cannot produce
-    // coherent light/dark bands; the accumulation averages the noise out.
-    // (Copy the seed to a local first: taking an SV_RayPayload member as an
-    // inout param ICEs the slang compiler in hit shaders.)
     uint seed = payload.seed;
     float jitter = random_float(seed);
-
     float T_view = 1.0;
     float3 L = float3(0.0);
-
-    // Henyey-Greenstein phase for the sun direction (water-cloud forward peak).
-    float g = vd.phaseG;
-
     for (int i = 0; i < steps; ++i) {
         float t = attr.tEnter + (float(i) + jitter) * step;
         float3 p = rayOrg + rayDir * t;
-        float d = cloudDensity(vd, p);
+        float3 uv = cloudNormalizedPos(vd, p);
+        float cap = cloudCeiling(vd, cloudCoordinates(vd, uv).xz);
+        float empty = cloudEmptyDistance(vd, p, rayDir, cap);
+        if (empty >= 2.0 * step) {
+            i += int(min(floor(empty / step), float(steps - i))) - 1;
+            continue;
+        }
+        float d = cloudDensityUnderCeiling(vd, uv, cap);
         if (d <= 0.0)
             continue;
 
-        float sigmaT = d * vd.densityScale;
-        float localT = exp(-sigmaT * step);
-
-        // Phase: view ray comes in along -rayDir, scatters toward camera along
-        // -rayDir; the sun is at sunDirW. cos = dot(-rayDir, sunDirW).
-        float cosTheta = dot(-rayDir, sunDirW);
-        float phase = evalHenyeyGreenstein(cosTheta, g);
-
-        float3 li = float3(0.0);
-        float powder = 0.0;
-        float T_sun = 1.0;
+        float h = uv.y;
+        float3 li = sky * (0.55 + 0.80 * h);
         if (hasSun) {
-            // NEE: transmittance to the sun through the SAME procedural field,
-            // marched out to the AABB exit along the sun direction. The two
-            // jitters decorrelate the discrete march across samples.
-            float sunDist = cloudExitDist(vd, p, sunDirW);
-            float jit0 = random_float(seed);
-            float jit1 = random_float(seed);
-            T_sun = cloudLightMarch(vd, p, sunDirW, sunDist, jit0, jit1, powder);
-            // Beer-powder: darken the deep interior (light absorbed on the way
-            // in AND out), keep sunlit rims bright — the lit/shaded split that
-            // gives cumulus their clumpy 3D read. 0.6 keeps the base gray
-            // rather than black (undersides still read as cloud, not shadow).
-            li += sunColor * phase * T_sun * (1.0 - powder * 0.6);
+            float tau = cloudSunDepth(vd, p, sunDirW, random_float(seed));
+            li += sunColor * cloudSunScattering(lobes, tau);
         }
 
-        // Skylight from above, attenuated by the same in-and-out absorption.
-        li += ambient * (1.0 - powder * 0.35) * (0.4 + 0.6 * phase);
-
-        // Multi-scatter lobe: double HG (forward + back) so both the sun side
-        // and the far side receive bounced light. This is what keeps the cloud
-        // interior WHITE instead of blue-gray. It grows with density AND with
-        // how much light the cloud has absorbed (1 - T_sun) — multiple
-        // scattering is strongest deep inside, weakest on the sunlit rim,
-        // where the single-scatter term already shapes the shading.
-        float phaseMs = evalHenyeyGreenstein(cosTheta, g * 0.5)   // forward lobe
-                      + evalHenyeyGreenstein(cosTheta, -g * 0.2); // back lobe
-        float msStrength = (0.25 + 0.75 * d) * (0.4 + 0.6 * (1.0 - T_sun));
-        li += multiScatterColor * phaseMs * msStrength * 2.2;
-
-        // Energy-conserving in-scatter for this step:
+        float localT = exp(-d * vd.densityScale * step);
         L += T_view * (1.0 - localT) * li;
         T_view *= localT;
-        if (T_view < 0.01)
+        if (T_view < 0.003)
             break;
     }
 
@@ -1333,153 +1389,6 @@ void CloudShadowHit(inout ShadowRayPayload payload, in CloudHitAttributes attr)
     // since the transmittance itself was never read. With the launcher now
     // multiplying intensity by transmittance, a near-zero T already reads as
     // near-black without needing the hard cutoff.
-}
-
-// ============================================================================
-// Unbiased volumetric cloud hit groups (SBT slots 8/9) — delta tracking
-// ============================================================================
-// The unbiased counterpart of the Cloud* hit groups above, selected by the
-// volumeType="cloud_unbiased" primvar (VolumeKind::CloudUnbiased routes the
-// instance to slots 8/9). Same slab intersection (CloudIntersection); the
-// integration is delta tracking + ratio tracking instead of fixed-step
-// quadrature — see cloud_unbiased.slang for the derivation. There is no
-// heuristic multi-scatter/powder term: multiple scattering emerges from the
-// phase-sampled path continuation, and the "dark base" from the unbiased
-// T_sun estimates. Higher variance per sample, zero quadrature bias.
-//
-// Variance reduction = Monte Carlo splitting only (supersampled Poisson
-// candidate processes, averaged NEE estimates): every mean is unchanged, so
-// the estimator stays unbiased — see UnbiasedCloudClosestHit.
-static const int SHADOW_SS = 4;
-
-// Transmittance trackers switch from ratio tracking to a delta-tracking
-// tail past this distance (roughly one slab thickness + margin — the layer
-// is y in [5,45]). Bounds the cost of grazing directions whose AABB exit is
-// kilometers away without the variance catastrophe of a blind per-step
-// roulette — see cloudRatioTrack.
-static const float CLOUD_TRACK_TAIL_DIST = 64.0;
-
-[shader("closesthit")]
-void UnbiasedCloudClosestHit(inout RayPayload payload, in CloudHitAttributes attr)
-{
-    uint instance_id = InstanceID();
-    GeometryInstanceData inst = instanceDescBuffer[instance_id];
-    VolumeDesc vd = volumeDescBuffer[inst.geometryID];
-
-    float3 rayOrg = WorldRayOrigin();
-    float3 rayDir = WorldRayDirection();
-
-    float3 sunDirW, sunColor;
-    bool hasSun = findSun(sunDirW, sunColor);
-    float g = vd.phaseG;
-
-    // Local seed copy (an SV_RayPayload member cannot be an inout param).
-    uint seed = payload.seed;
-
-    // Exact majorant: the density is in [0,1], so sigma_t <= densityScale.
-    float sigmaBar = vd.densityScale;
-
-    // Variance reduction without bias (both are pure Monte Carlo splitting):
-    //   - Transmittance estimators supersample the Poisson candidate process
-    //     (see cloudRatioTrack's `ss`), variance ~1/ss.
-    //   - The sun NEE averages SUN_SPLIT independent ratio-tracking estimates.
-    // Means are provably unchanged, so the pipeline stays unbiased.
-    const int T_SS = 4;
-    const int SUN_SPLIT = 4;
-
-    // Walk the segment with null-collision free flights. The event position
-    // is distributed with pdf sigma_t(t) * T(t) — the exact free-flight law —
-    // so the in-scatter estimator carries no transmittance factor. The escape
-    // transmittance is estimated by a SEPARATE supersampled tracker below.
-    float t = attr.tEnter;
-    while (true) {
-        t += -log(max(1.0 - random_float(seed), 1e-9)) / sigmaBar;
-        if (t >= attr.tExit)
-            break;  // escaped the cloud without a real event
-
-        float3 p = rayOrg + rayDir * t;
-        float d = cloudDensity(vd, p);
-
-        if (random_float(seed) < d) {
-            // REAL scatter event — its position is distributed with pdf
-            // sigma_t * T(t), so the in-scatter estimator needs no
-            // transmittance factor (sigma_s/sigma_t = 1 for clouds).
-            float cosTheta = dot(-rayDir, sunDirW);
-            float3 li = float3(0.0);
-            if (hasSun) {
-                // NEE: unbiased transmittance toward the sun, marched out to
-                // the AABB exit along the sun direction. SUN_SPLIT independent
-                // estimates are averaged (splitting, not bias).
-                float sunDist = cloudExitDist(vd, p, sunDirW);
-                float T_sun = 0.0;
-                for (int i = 0; i < SUN_SPLIT; i++)
-                    T_sun += cloudRatioTrack(vd, p, sunDirW, sunDist, seed,
-                                             T_SS, CLOUD_TRACK_TAIL_DIST);
-                T_sun *= 1.0 / float(SUN_SPLIT);
-                li += sunColor * evalHenyeyGreenstein(cosTheta, g) * T_sun;
-            }
-            // Environment (sky) radiance needs no explicit NEE: the scattered
-            // continuation picks it up through the dome-accumulation site
-            // once it escapes the volume. (An upper-hemisphere dome NEE with
-            // balance-MIS pickup weights was tried and measured neutral on
-            // the residual noise, which is dominated by the deep-bounce
-            // flush variance of the conservative medium — the NEE only
-            // pinned the direct term, so it was removed to keep the
-            // estimator lean.)
-
-            payload.isVolume = true;
-            payload.volumeColor = li;
-            payload.volumeTransmittance = 1.0;  // attenuation absorbed by the pdf
-            payload.volumeTEnd = t;
-            payload.volumeScatter = true;
-            payload.scatterDir = cloudSampleHG(
-                rayDir, g, random_float(seed), random_float(seed));
-            payload.seed = seed;
-            return;
-        }
-        // Null collision: the path continues straight; nothing else to do.
-    }
-
-    // Escaped without scattering: report an unbiased (supersampled)
-    // transmittance estimate so the terrain/sky behind the cloud shows
-    // through correctly attenuated.
-    float3 segStart = rayOrg + rayDir * attr.tEnter;
-    float T = cloudRatioTrack(vd, segStart, rayDir, attr.tExit - attr.tEnter,
-                              seed, T_SS, CLOUD_TRACK_TAIL_DIST);
-    payload.isVolume = true;
-    payload.volumeColor = float3(0.0);
-    payload.volumeTransmittance = T;
-    payload.volumeTEnd = attr.tExit;
-    payload.volumeScatter = false;
-    payload.seed = seed;
-}
-
-[shader("closesthit")]
-void UnbiasedCloudShadowHit(inout ShadowRayPayload payload, in CloudHitAttributes attr)
-{
-    uint instance_id = InstanceID();
-    GeometryInstanceData inst = instanceDescBuffer[instance_id];
-    VolumeDesc vd = volumeDescBuffer[inst.geometryID];
-
-    float3 rayOrg = WorldRayOrigin();
-    float3 rayDir = WorldRayDirection();
-
-    uint seed = payload.seed;
-
-    // Supersampled ratio tracking along the shadow segment: unbiased
-    // Beer-Lambert transmittance (Poisson splitting, see cloudRatioTrack),
-    // no fixed step grid, no early-out threshold.
-    float sigmaBar = vd.densityScale * float(SHADOW_SS);
-    float invSs = 1.0 / float(SHADOW_SS);
-    float T = payload.transmittance;
-    float t = attr.tEnter;
-    while (t < attr.tExit) {
-        float d = cloudDensity(vd, rayOrg + rayDir * t) * invSs;
-        T *= (1.0 - d);
-        t += -log(max(1.0 - random_float(seed), 1e-9)) / sigmaBar;
-    }
-    payload.transmittance = T;
-    payload.seed = seed;
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,8 +1520,8 @@ void VolumeClosestHit(inout RayPayload payload, in VolumeHitAttributes attr)
     // model: pigment × (1 − AO).
     payload.hit = true;
     payload.isVolume = true;
+    payload.volumeStart = attr.tEnter;
     payload.volumeColor = float3(0.0);
-    payload.volumeScatter = false;
     uint instance_id = InstanceID();
     uint vol_id = instanceDescBuffer[instance_id].geometryID;
     VolumeDesc vd = volumeDescBuffer[vol_id];
@@ -1873,8 +1782,8 @@ void CapsuleClosestHit(
         normal = -normal;
 
     payload.isVolume = true;  // emission composite path in RayGen
+    payload.volumeStart = t;
     payload.volumeColor = debugShade(debugColor, normal);
-    payload.volumeScatter = false;
     payload.volumeTransmittance = 0.0;
 }
 

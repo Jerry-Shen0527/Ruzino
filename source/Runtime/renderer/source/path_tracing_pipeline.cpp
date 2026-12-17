@@ -1,7 +1,11 @@
 #include "path_tracing_pipeline.h"
+#include "RHI/interaction_trace.hpp"
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <spdlog/spdlog.h>
 
@@ -17,15 +21,29 @@
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 
+namespace {
+constexpr uint32_t first_custom_eval = 3;  // standard, preview, fallback
+// Stable SBT order, independent of which sky was active at startup. Only
+// bundle shipped paths. An arbitrary user file must not affect other skies.
+constexpr std::array builtin_skies{
+    "callables/eval_dome_light_default.slang",
+    "callables/eval_dome_light_hosek_wilkie.slang",
+    "callables/eval_dome_light_procedural_sky.slang",
+    "callables/eval_dome_light_procedural_sky_full_spec.slang",
+};
+}
+
 std::string path_tracing_dome_shader(const RenderGlobalPayload& scene)
 {
     std::string path;
     int count = 0;
+    bool has_dome = false;
     for (auto* light : scene.get_lights()) {
         if (!light || light->GetLightType() != pxr::HdPrimTypeTokens->domeLight) {
             continue;
         }
         auto* dome = dynamic_cast<Hd_RUZINO_Dome_Light*>(light);
+        has_dome |= dome != nullptr;
         if (dome && dome->HasValidShader() && ++count == 1) {
             path = dome->GetShaderPath();
         }
@@ -35,7 +53,36 @@ std::string path_tracing_dome_shader(const RenderGlobalPayload& scene)
             "Multiple dome lights with custom shaders found ({}), using the first",
             count);
     }
+    // The default callable implements the inline texture/solid-color path.
+    // Selecting "(none)" on a dome can therefore reuse the same pipeline.
+    if (has_dome && path.empty())
+        return builtin_skies.front();
     return path;
+}
+
+const PathTracingCompileFailure* PathTracingPipeline::compile_failure(
+    Hd_RUZINO_RenderInstanceCollection& instances,
+    bool sampled_spectrum,
+    const std::string& dome_shader)
+{
+    auto& failed = instances.path_tracing_failure;
+    if (!failed)
+        return nullptr;
+
+    // A failed compile must not block the next edit. Poll files only while
+    // failed and allow a later retry for includes or transient compiler errors.
+    const auto now = std::chrono::steady_clock::now();
+    if (failed->shader_version != instances.get_material_shader_version() ||
+        failed->sampled_spectrum != sampled_spectrum ||
+        failed->dome_shader != dome_shader || now >= failed->retry) {
+        failed.reset();
+    }
+    else if (now >= failed->next_check) {
+        failed->next_check = now + std::chrono::milliseconds(500);
+        if (failed->program->get_desc().check_shader_updated())
+            failed.reset();
+    }
+    return failed.get();
 }
 
 PathTracingPipeline::PathTracingPipeline(
@@ -48,45 +95,43 @@ PathTracingPipeline::PathTracingPipeline(
       use_sampled_spectrum_(sampled_spectrum),
       dome_shader_path_(std::move(dome_shader))
 {
-    try {
-        build_program(scene);
-        if (background) {
-            material_key_ = material_key(scene);
-        }
-        vars_ = std::make_unique<ProgramVars>(allocator_, program_);
-        const auto& bindless = instances.bindlessData;
-        vars_->set_descriptor_table(
-            "t_BindlessBuffers",
-            bindless.bufferDescriptorTableManager->GetDescriptorTable(),
-            bindless.bufferBindlessLayout);
-        vars_->set_descriptor_table(
-            "t_BindlessTextures",
-            bindless.textureDescriptorTableManager->GetDescriptorTable(),
-            bindless.textureBindlessLayout);
-        context_ = std::make_unique<RaytracingContext>(allocator_, *vars_);
-        announce_shaders();
-
-        if (background) {
-            auto desc = context_->describe_pipeline();
-            auto device = nvrhi::DeviceHandle(allocator_.device);
-            pending_ = std::async(
-                std::launch::async,
-                [device = std::move(device), desc = std::move(desc)] {
-                    spdlog::info("DXR prewarm started");
-                    auto pipeline = device->createRayTracingPipeline(desc);
-                    spdlog::info("DXR prewarm finished");
-                    return pipeline;
-                });
-        }
-        else {
-            context_->finish_announcing_shader_names();
-        }
+    ui_trace::Scope setup("pt.pipeline_setup", 0,
+                          background ? "prewarm" : "on_demand");
+    {
+        ui_trace::Scope build("pt.build_program", 0);
+        build_program(scene, instances);
     }
-    catch (...) {
-        if (!context_ && program_) {
-            allocator_.destroy(program_);
-        }
-        throw;
+    if (background) {
+        material_key_ = material_key(scene);
+    }
+    vars_ = std::make_unique<ProgramVars>(allocator_, program_);
+    const auto& bindless = instances.bindlessData;
+    vars_->set_descriptor_table(
+        "t_BindlessBuffers",
+        bindless.bufferDescriptorTableManager->GetDescriptorTable(),
+        bindless.bufferBindlessLayout);
+    vars_->set_descriptor_table(
+        "t_BindlessTextures",
+        bindless.textureDescriptorTableManager->GetDescriptorTable(),
+        bindless.textureBindlessLayout);
+    context_ = std::make_unique<RaytracingContext>(allocator_, *vars_);
+    announce_shaders();
+
+    if (background) {
+        auto desc = context_->describe_pipeline();
+        auto device = nvrhi::DeviceHandle(allocator_.device);
+        pending_ = std::async(
+            std::launch::async,
+            [device = std::move(device), desc = std::move(desc)] {
+                ui_trace::Scope prewarm("dxr.prewarm", 0);
+                spdlog::info("DXR prewarm started");
+                auto pipeline = device->createRayTracingPipeline(desc);
+                spdlog::info("DXR prewarm finished");
+                return pipeline;
+            });
+    }
+    else {
+        context_->finish_announcing_shader_names();
     }
 }
 
@@ -94,8 +139,11 @@ PathTracingPipeline::~PathTracingPipeline()
 {
     // The driver may still read shader code and binding layouts.
     if (pending_.valid()) {
+        ui_trace::Scope wait("dxr.discard_wait");
         pending_.wait();
     }
+    context_.reset();
+    vars_.reset();
 }
 
 std::vector<PathTracingPipeline::MaterialKey> PathTracingPipeline::material_key(
@@ -125,9 +173,11 @@ bool PathTracingPipeline::matches(
 
 void PathTracingPipeline::finish_preparing()
 {
+    ui_trace::Scope finish("dxr.finish");
     if (pending_.valid()) {
         spdlog::info("Path tracing waiting for DXR prewarm");
         try {
+            ui_trace::Scope wait("dxr.prewarm_wait", 0);
             auto pipeline = pending_.get();
             if (pipeline) {
                 context_->set_pipeline(std::move(pipeline));
@@ -141,19 +191,31 @@ void PathTracingPipeline::finish_preparing()
     }
 }
 
+bool PathTracingPipeline::select_dome_shader(const std::string& path)
+{
+    const auto it = std::find(dome_shaders_.begin(), dome_shaders_.end(), path);
+    if (it == dome_shaders_.end())
+        return false;
+    selected_dome_ = static_cast<uint32_t>(it - dome_shaders_.begin());
+    dome_shader_path_ = path;
+    return true;
+}
+
 uint32_t PathTracingPipeline::dome_slot() const
 {
-    return 3u + static_cast<uint32_t>(custom_shader_eval_indices_.size());
+    return first_custom_eval + static_cast<uint32_t>(custom_evaluators_.size()) +
+           selected_dome_;
 }
 
 uint32_t PathTracingPipeline::fetch_base() const
 {
-    return dome_slot() + (has_dome_shader() ? 1u : 0u);
+    return first_custom_eval + static_cast<uint32_t>(
+                                   custom_evaluators_.size() + dome_shaders_.size());
 }
 
 uint32_t PathTracingPipeline::material_count() const
 {
-    return static_cast<uint32_t>(callable_shaders_.size());
+    return static_cast<uint32_t>(fetch_names_.size());
 }
 
 bool PathTracingPipeline::has_dome_shader() const
@@ -166,21 +228,24 @@ bool PathTracingPipeline::shader_updated() const
     return program_->get_desc().check_shader_updated();
 }
 
-void PathTracingPipeline::build_program(RenderGlobalPayload& scene)
+void PathTracingPipeline::build_program(
+    RenderGlobalPayload& scene,
+    Hd_RUZINO_RenderInstanceCollection& instances)
 {
+    const auto shader_version = instances.get_material_shader_version();
     spdlog::info("Creating path tracing shader program");
     ProgramDesc program_desc;
     program_desc.set_path("path_tracing.slang");
     // cloud_intersection.slang holds the importable cloud helpers (density,
     // light-march, slab test); the Cloud* hit-group entry points live
     // inside path_tracing.slang (same TU, so they see file-level
-    // RayPayload). cloud_unbiased.slang is the delta/ratio-tracking module
-    // for the unbiased cloud pipeline (UnbiasedCloud* hit groups, slots
-    // 8/9). volume_intersection.slang holds the importable voxel-grid
+    // RayPayload). pt_medium.slang tracks overlapping media in RayGen.
+    // volume_intersection.slang holds the importable voxel-grid
     // sampler + slab test for the Volume* hit groups (slots 4/5); its
     // entry points also live in path_tracing.slang.
     program_desc.add_path("cloud_intersection.slang");
     program_desc.add_path("cloud_unbiased.slang");
+    program_desc.add_path("pt_medium.slang");
     program_desc.add_path("volume_intersection.slang");
     program_desc.shaderType = nvrhi::ShaderType::AllRayTracing;
 #if 0
@@ -218,27 +283,27 @@ void PathTracingPipeline::build_program(RenderGlobalPayload& scene)
     program_desc.add_path("callables/eval_standard_surface.slang");
     program_desc.add_path("callables/eval_preview_surface.slang");
 
-    // Add dome light custom shader if it exists
+    // A built-in sky edit changes only the callable index in ptConstants.
+    // Keep material fetch and opacity slots fixed across the entire set.
     if (has_dome_shader()) {
-        // Path already validated above
-        std::filesystem::path shader_path(dome_shader_path_);
-        if (!shader_path.is_absolute()) {
-            shader_path = std::filesystem::path(
-                              SlangShaderCompiler::get_shader_dir(
-                                  ShaderDirType::Renderer)) /
-                          dome_shader_path_;
+        if (std::find(builtin_skies.begin(), builtin_skies.end(),
+                      dome_shader_path_) != builtin_skies.end()) {
+            dome_shaders_.assign(builtin_skies.begin(), builtin_skies.end());
         }
-
-        program_desc.add_path(shader_path.string());
-        spdlog::info("Added dome light shader: {}", shader_path.string());
+        else {
+            dome_shaders_.push_back(dome_shader_path_);
+        }
+        select_dome_shader(dome_shader_path_);
+        const auto root = SlangShaderCompiler::get_shader_dir(ShaderDirType::Renderer);
+        for (const auto& path : dome_shaders_)
+            program_desc.add_path((root / path).string());
     }
 
     auto& materials = scene.get_materials();
 
-    // Track next available eval callable index (after standard ones: 0,1,2)
-    int next_eval_index = 3;
+    std::unordered_map<std::string, std::filesystem::path> custom_sources;
 
-    for (auto material : materials) {
+    for (const auto& material : materials) {
         if (material.second == nullptr) {
             spdlog::warn(
                 "Null material found in path tracing node, {}",
@@ -249,6 +314,8 @@ void PathTracingPipeline::build_program(RenderGlobalPayload& scene)
         if (location == -1) {
             continue;
         }
+        if (location >= fetch_names_.size())
+            fetch_names_.resize(location + 1);
 
         // Check if this is a custom shader material
         if (material.second->HasValidShader()) {
@@ -261,18 +328,31 @@ void PathTracingPipeline::build_program(RenderGlobalPayload& scene)
                                       ShaderDirType::Renderer)) /
                               material.second->GetShaderPath();
             }
+            // The shader exports eval_<name>. Sharing a file must not inject
+            // its source or the two generated fetch functions more than once.
+            const auto name = material.second->GetMaterialName();
+            fetch_names_[location] = "fetch_" + name;
+            const auto [source, inserted] =
+                custom_sources.try_emplace(name, shader_path);
+            if (!inserted) {
+                if (source->second != shader_path &&
+                    !std::filesystem::equivalent(source->second, shader_path))
+                    throw std::runtime_error(
+                        "Conflicting custom shader entry eval_" + name + ": " +
+                        source->second.string() + " and " + shader_path.string());
+                RZ_UI_EVENT("pt.share_shader", "{} slot={} eval={}",
+                            material.first.GetText(), location, name);
+                continue;
+            }
             program_desc.add_path(shader_path.string());
-
-            // Store the eval index for this material
-            custom_shader_eval_indices_[location] = next_eval_index;
-            callable_shaders_[location] =
-                material.second->GetMaterialName();
+            const auto eval_index = first_custom_eval + custom_evaluators_.size();
+            custom_evaluators_.push_back("eval_" + name);
 
             spdlog::info(
                 "Material '{}': Custom eval shader '{}' at index {}",
                 material.first.GetText(),
                 shader_path.string(),
-                next_eval_index);
+                eval_index);
 
             // Generate fetch callable wrapper and opacity wrapper
             std::string fetch_wrapper =
@@ -281,29 +361,27 @@ import callable_data;
 import Scene.BindlessMaterial;
 
 [shader("callable")]
-void fetch_)" + material.second->GetMaterialName() +
+void fetch_)" + name +
                 R"((inout FetchCallableData data)
 {
 // Custom shader material - no data to fetch, just set shader_type_id
 data.shader_type_id = )" +
-                std::to_string(next_eval_index) + R"(;
+                std::to_string(eval_index) + R"(;
 }
 
 [shader("callable")]
-void fetch_)" + material.second->GetMaterialName() +
+void fetch_)" + name +
                 R"(_opacity(inout FetchCallableData data)
 {
 // Custom shader material - assume fully opaque
 data.shader_type_id = )" +
-                std::to_string(next_eval_index) + R"(;
+                std::to_string(eval_index) + R"(;
 data.material_params_index = asuint(1.0f);
 data.shadowOpacity = 1.0f;
 data.opacityColor = float3(1.0, 1.0, 1.0);
 }
 )";
             program_desc.add_source_code(fetch_wrapper);
-
-            next_eval_index++;
         }
         else {
             // Regular MaterialX material - use fetch+eval pattern
@@ -320,17 +398,29 @@ data.opacityColor = float3(1.0, 1.0, 1.0);
             }
 
             program_desc.add_source_code(shader_source);
-            callable_shaders_[location] = mat_name;
+            fetch_names_[location] = mat_name;
         }
     }
 
+    RZ_UI_EVENT("pt.request_program", "slots={} custom_evals={} dome={}",
+                fetch_names_.size(), custom_evaluators_.size(), has_dome_shader());
+    ui_trace::Scope program("pt.acquire_program", 0);
     program_ = allocator_.create(program_desc);
     if (!program_ || !program_->get_error_string().empty()) {
         auto error = program_ ? program_->get_error_string() :
                                 std::string("Path tracing program allocation failed");
+        if (program_) {
+            const auto now = std::chrono::steady_clock::now();
+            instances.path_tracing_failure =
+                std::make_unique<PathTracingCompileFailure>(
+                    program_, shader_version, use_sampled_spectrum_,
+                    dome_shader_path_, now, now + std::chrono::seconds(60));
+            ui_trace::emit("pt.compile_failed", error);
+        }
         shader_error("path_tracing", error.c_str());
         throw std::runtime_error(error);
     }
+    instances.path_tracing_failure.reset();
 }
 
 void PathTracingPipeline::announce_shaders()
@@ -366,13 +456,12 @@ void PathTracingPipeline::announce_shaders()
     context.announce_hitgroup(
         "CloudClosestHit", "", "CloudIntersection", 6);
     context.announce_hitgroup("CloudShadowHit", "", "CloudIntersection", 7);
-    // Unbiased cloud pipeline (volumeType="cloud_unbiased"): same slab
-    // intersection, but delta-tracking integration (cloud_unbiased.slang).
-    // Slots 8 (radiance) / 9 (shadow) keep the biased slots 6/7 untouched.
+    // Preserve the TLAS slot numbering. Stochastic transport bypasses
+    // cloud hit groups so that overlapping layers compete on one segment.
     context.announce_hitgroup(
-        "UnbiasedCloudClosestHit", "", "CloudIntersection", 8);
+        "CloudClosestHit", "", "CloudIntersection", 8);
     context.announce_hitgroup(
-        "UnbiasedCloudShadowHit", "", "CloudIntersection", 9);
+        "CloudShadowHit", "", "CloudIntersection", 9);
     // Generic voxel grid volume hit groups (slots 4/5). A GridVolume
     // (VolumeKind::GridVolume, the paint density+color slab) sets
     // instanceContributionToHitGroupIndex=4: radiance rays route to slot 4
@@ -406,59 +495,27 @@ void PathTracingPipeline::announce_shaders()
         "eval_preview_surface", 1, nullptr);  // shader_type_id = 1
     context.announce_callable("eval_fallback", 2, nullptr);
 
-    // Register custom shader eval callables starting from index 3
-    for (auto& entry : custom_shader_eval_indices_) {
-        unsigned material_location = entry.first;
-        unsigned eval_index = entry.second;
-        std::string callable_name =
-            "eval_" + callable_shaders_[material_location];
-        context.announce_callable(callable_name, eval_index, nullptr);
-        spdlog::info(
-            "Registered custom eval callable '{}' at index {}",
-            callable_name,
-            eval_index);
+    for (uint32_t i = 0; i < custom_evaluators_.size(); ++i)
+        context.announce_callable(
+            custom_evaluators_[i], first_custom_eval + i, nullptr);
+
+    const auto dome_base = first_custom_eval + static_cast<uint32_t>(custom_evaluators_.size());
+    for (uint32_t i = 0; i < dome_shaders_.size(); ++i) {
+        const auto name = std::filesystem::path(dome_shaders_[i]).stem().string();
+        context.announce_callable(name, dome_base + i, nullptr);
     }
 
-    // Register dome light custom callable after custom material evals
-    if (has_dome_shader()) {
-        // Extract callable name from shader path
-        std::filesystem::path shader_path(dome_shader_path_);
-        std::string callable_name = shader_path.stem().string();
-        const auto dome_index = dome_slot();
-        context.announce_callable(callable_name, dome_index, nullptr);
-        spdlog::info(
-            "Registered dome light callable '{}' at index {}",
-            callable_name,
-            dome_index);
-    }
-
-    // Register per-material data fetch callables
+    // SBT export names are indexed by slot. Multiple slots can reference
+    // the same compiled entry point, including its opacity counterpart.
     const auto base_fetch_index = fetch_base();
-    for (auto& callable : callable_shaders_) {
-        std::string fetch_name =
-            custom_shader_eval_indices_.count(callable.first) > 0
-                ? "fetch_" + callable.second  // Custom shader fetch wrapper
-                : callable.second;            // MaterialX fetch callable
-        context.announce_callable(
-            fetch_name, base_fetch_index + callable.first, nullptr);
-    }
-
-    // Register per-material opacity fetch callables
-    // These are placed after all fetch callables
     const auto base_opacity_index = base_fetch_index + material_count();
-    for (auto& callable : callable_shaders_) {
-        std::string opacity_name =
-            custom_shader_eval_indices_.count(callable.first) > 0
-                ? "fetch_" + callable.second +
-                      "_opacity"  // Custom shader opacity wrapper
-                : callable.second +
-                      "_opacity";  // MaterialX opacity callable
+    for (uint32_t slot = 0; slot < material_count(); ++slot) {
+        const auto& fetch = fetch_names_[slot];
+        if (fetch.empty())
+            continue;
+        context.announce_callable(fetch, base_fetch_index + slot, nullptr);
         context.announce_callable(
-            opacity_name, base_opacity_index + callable.first, nullptr);
-        spdlog::info(
-            "Registered opacity callable '{}' at index {}",
-            opacity_name,
-            base_opacity_index + callable.first);
+            fetch + "_opacity", base_opacity_index + slot, nullptr);
     }
 }
 

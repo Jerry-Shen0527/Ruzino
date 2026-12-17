@@ -8,10 +8,8 @@
 // Two variants, selected by the `volumeType` primvar in VolumeImpl::resolve:
 //   - biased   ("cloud",          unbiased=false): hit-group slots 6/7 —
 //              fixed-step Beer-Lambert quadrature + heuristic multi-scatter;
-//   - unbiased ("cloud_unbiased", unbiased=true):  hit-group slots 8/9 —
-//              delta tracking / ratio tracking (cloud_unbiased.slang).
-// Both share the same primvar parsing, VolumeDesc layout and density model;
-// only the SBT routing and the debug name differ.
+//   - "cloud_unbiased" requests joint free-flight sampling in RayGen.
+// Both share the same primvar parsing, VolumeDesc layout and density model.
 //
 // Extracted from the old Hd_RUZINO_WetbrushVolume cloud branch.
 #pragma once
@@ -65,6 +63,14 @@ class CloudVolumeImpl : public VolumeImpl {
     }
 
     void fillVolumeDesc(VolumeDesc& vd) const override;
+    GfVec4f precipitation() const override
+    {
+        return precipitation_;
+    }
+    GfVec4f fog_optics() const override
+    {
+        return fog_optics_;
+    }
 
    private:
     bool cloud_unbiased_ = false;
@@ -79,6 +85,11 @@ class CloudVolumeImpl : public VolumeImpl {
         GfVec3f(4.0f);  ///< per-axis (.x=horizX, .y=vert, .z=horizZ)
     GfVec3f cloud_worleyFreq = GfVec3f(4.0f);  ///< per-axis
     float cloud_detailErosion = 0.7f;
+    float weather_time = 0.0f;
+    float evolution_rate = 0.0f;
+    GfVec3f wind{ 0.0f };
+    GfVec4f precipitation_{ 0.0f };
+    GfVec4f fog_optics_{ 0.0f };
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

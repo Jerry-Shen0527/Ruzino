@@ -77,6 +77,7 @@ class Hd_RUZINO_RenderPass final : public HdRenderPass {
     std::atomic<int>* _sceneVersion;
     int _lastSceneVersion;
     int _lastSettingsVersion;
+    const HdCamera* _camera = nullptr;
     // The view matrix: world space to camera space
     GfMatrix4d _viewMatrix;
     // The projection matrix: camera space to NDC space (with

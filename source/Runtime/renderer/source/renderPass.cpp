@@ -22,6 +22,7 @@
 // language governing permissions and limitations under the Apache License.
 //
 #include "renderPass.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <iostream>
 
@@ -55,6 +56,7 @@ Hd_RUZINO_RenderPass::~Hd_RUZINO_RenderPass()
 
 void Hd_RUZINO_RenderPass::_Sync()
 {
+    ui_trace::Scope sync("hydra.prewarm");
     _renderer->PrewarmPathTracing();
 }
 
@@ -75,8 +77,10 @@ void Hd_RUZINO_RenderPass::_Execute(
     const HdRenderPassStateSharedPtr& renderPassState,
     const TfTokenVector& renderTags)
 {
+    ui_trace::Scope pass_time("hydra.pass");
     int currentSceneVersion = _sceneVersion->load();
     if (_lastSceneVersion != currentSceneVersion) {
+        RZ_UI_EVENT("hydra.scene", "{} -> {}", _lastSceneVersion, currentSceneVersion);
         needStartRender = true;
         _lastSceneVersion = currentSceneVersion;
     }
@@ -89,7 +93,11 @@ void Hd_RUZINO_RenderPass::_Execute(
             .GetWithDefault<bool>(false);
     int currentSettingsVersion = renderDelegate->GetRenderSettingsVersion();
     if (_lastSettingsVersion != currentSettingsVersion) {
-        _renderThread->StopRender();
+        RZ_UI_EVENT("hydra.settings", "{} -> {}", _lastSettingsVersion, currentSettingsVersion);
+        {
+            ui_trace::Scope wait("hydra.stop_render", 250);
+            _renderThread->StopRender();
+        }
         _lastSettingsVersion = currentSettingsVersion;
 
         needStartRender = true;
@@ -101,13 +109,21 @@ void Hd_RUZINO_RenderPass::_Execute(
     const GfMatrix4d proj = renderPassState->GetProjectionMatrix();
     const GfRect2i dataWindow = _GetDataWindow(renderPassState);
 
-    if (_viewMatrix != view || _projMatrix != proj ||
+    if (_camera != renderPassState->GetCamera() ||
+        _viewMatrix != view || _projMatrix != proj ||
         _dataWindow != dataWindow) {
+        RZ_UI_EVENT("hydra.camera", "view={} projection={} window={}",
+                    _viewMatrix != view, _projMatrix != proj,
+                    _dataWindow != dataWindow);
+        _camera = renderPassState->GetCamera();
         _viewMatrix = view;
         _projMatrix = proj;
         _dataWindow = dataWindow;
 
-        _renderThread->StopRender();
+        {
+            ui_trace::Scope wait("hydra.stop_render", 250);
+            _renderThread->StopRender();
+        }
         _renderer->renderTimeUpdateCamera(renderPassState);
 
         needStartRender = true;
@@ -118,8 +134,12 @@ void Hd_RUZINO_RenderPass::_Execute(
     HdRenderPassAovBindingVector aovBindings =
         renderPassState->GetAovBindings();
     if (_aovBindings != aovBindings) {
+        ui_trace::emit("hydra.aov_changed");
         _aovBindings = aovBindings;
-        _renderThread->StopRender();
+        {
+            ui_trace::Scope wait("hydra.stop_render", 250);
+            _renderThread->StopRender();
+        }
         _renderer->SetAovBindings(aovBindings);
         // In general, the render thread clears aov bindings, but make sure
         // they are cleared initially on this thread.
@@ -128,6 +148,7 @@ void Hd_RUZINO_RenderPass::_Execute(
     }
 
     if (_renderer->nodetree_modified(false)) {
+        ui_trace::emit("hydra.graph_changed");
         _renderer->Clear();
 
         needStartRender = true;

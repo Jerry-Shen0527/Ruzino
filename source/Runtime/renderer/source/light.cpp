@@ -1,4 +1,5 @@
 #include "light.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -545,7 +546,7 @@ void Hd_RUZINO_Rect_Light::BuildLightGeometry(
     auto device = RHI::get_device();
     if (!light_command_list) {
         light_command_list =
-            device->createCommandList({ .enableImmediateExecution = false });
+            device->createCommandList();
     }
     auto descriptor_table =
         render_param->InstanceCollection->get_buffer_descriptor_table();
@@ -648,7 +649,7 @@ void Hd_RUZINO_Rect_Light::BuildLightGeometry(
     mesh_desc.texCrdInterpolation = InterpolationType::Vertex;
     mesh_desc.normalInterpolation = InterpolationType::Vertex;
     mesh_desc.tangentInterpolation = InterpolationType::Vertex;
-    mesh_desc.padding = 0;
+    mesh_desc.rtData = 0;
 
     if (!light_mesh_desc_buffer) {
         light_mesh_desc_buffer =
@@ -868,12 +869,19 @@ void Hd_RUZINO_Dome_Light::_PrepareDomeLight(
     const VtValue v =
         _GetLightParam(sceneDelegate, id, HdLightTokens->textureFile);
 
-    // Only get texture file if the value is not empty and holds the correct
-    // type
-    if (!v.IsEmpty() && v.IsHolding<pxr::SdfAssetPath>()) {
-        textureFileName = v.Get<pxr::SdfAssetPath>();
-        env_texture.image =
-            HioImage::OpenForReading(textureFileName.GetAssetPath(), 0, 0);
+    // Rotation and shader changes do not change the environment map.
+    const auto file = v.GetWithDefault<SdfAssetPath>();
+    if (file != textureFileName) {
+        textureFileName = file;
+        env_texture.descriptor.Reset();
+        env_texture.texture = nullptr;
+        env_texture.image.reset();
+    }
+    if (!file.GetAssetPath().empty() && !env_texture.image) {
+        env_texture.image = HioImage::OpenForReading(
+            file.GetResolvedPath().empty() ? file.GetAssetPath()
+                                           : file.GetResolvedPath(),
+            0, 0);
     }
 
     auto diffuse = _GetLightParam(sceneDelegate, id, HdLightTokens->diffuse)
@@ -938,20 +946,17 @@ void Hd_RUZINO_Dome_Light::Sync(
     const SdfPath& id = GetId();
     HdDirtyBits bits = *dirtyBits;
 
-    // Always check shader_path — custom attribute changes don't trigger
-    // DirtyParams
+    RZ_UI_EVENT("sky.dome_begin", "{} bits={}", id.GetText(), bits);
+    ui_trace::Scope dome("sky.dome_sync", 0, id.GetText());
+
+    // The Inspector writes inputs:shader_path. Read the old bare attribute
+    // only for domes which have never been edited with the new Inspector.
     {
-        // USD's LookupLightParamAttribute only maps KNOWN light params
-        // (intensity, color, ...) from "inputs:X" to the light container key
-        // "X". Custom params fall back to a BARE attribute lookup (no "inputs:"
-        // prefix), so a scene that writes "inputs:shader_path" (the natural
-        // convention, matching inputs:intensity) will NOT be found. Try both
-        // forms.
         VtValue shaderPathValue =
-            _GetLightParam(sceneDelegate, id, TfToken("shader_path"));
+            _GetLightParam(sceneDelegate, id, TfToken("inputs:shader_path"));
         if (shaderPathValue.IsEmpty()) {
             shaderPathValue = _GetLightParam(
-                sceneDelegate, id, TfToken("inputs:shader_path"));
+                sceneDelegate, id, TfToken("shader_path"));
         }
         this->has_valid_shader = false;
         if (shaderPathValue.IsHolding<std::string>()) {
@@ -1020,7 +1025,10 @@ void Hd_RUZINO_Dome_Light::Sync(
         // state, and stamp the row index into the light data. The shader-side
         // hosekStateBuffer is always bound (a dummy zero row lives at index 0),
         // so non-Hosek domes just leave hosekStateIndex = 0 and dirW = default.
-        if (this->has_valid_shader) {
+        RZ_UI_EVENT("sky.shader", "{} path={} valid={}", id.GetText(),
+                    shader_path, has_valid_shader);
+        if (has_valid_shader &&
+            std::filesystem::path(shader_path).stem() == "eval_dome_light_hosek_wilkie") {
             auto readFloat = [&](const char* name, float def) -> float {
                 VtValue v = _GetLightParam(sceneDelegate, id, TfToken(name));
                 if (v.IsEmpty())
@@ -1063,6 +1071,11 @@ void Hd_RUZINO_Dome_Light::Sync(
             // Re-cook only when a parameter changed.
             if (turbidity != hosek_turbidity || albedo != hosek_albedo ||
                 sunDir != hosek_sun_dir || !hosek_state_handle) {
+                ui_trace::Scope cook("sky.cook", 0, id.GetText());
+                RZ_UI_EVENT("sky.parameters",
+                            "{} turbidity={} albedo={} sun=({:.4f},{:.4f},{:.4f})",
+                            id.GetText(), turbidity, albedo, sunDir[0],
+                            sunDir[1], sunDir[2]);
                 hosek_turbidity = turbidity;
                 hosek_albedo = albedo;
                 hosek_sun_dir = sunDir;
@@ -1089,6 +1102,8 @@ void Hd_RUZINO_Dome_Light::Sync(
                 }
                 hosek_state_handle->write_data(&state);
                 hosek_state_index = hosek_state_handle->index();
+                RZ_UI_EVENT("sky.upload", "{} row={}", id.GetText(),
+                            hosek_state_index);
                 spdlog::info(
                     "DomeLight {}: cooked Hosek sky (turbidity={}, albedo={}, "
                     "elev={:.1f} deg, stateIndex={})",
@@ -1132,7 +1147,11 @@ void Hd_RUZINO_Dome_Light::Sync(
         }
 
         // Load and register texture with bindless system if available
-        if (env_texture.image) {
+        if (env_texture.descriptor.IsValid()) {
+            lightData.textureIndex = env_texture.descriptor.Get();
+        }
+        else if (env_texture.image) {
+            ui_trace::Scope upload("sky.texture_upload", 0, id.GetText());
             int width = env_texture.image->GetWidth();
             int height = env_texture.image->GetHeight();
             auto hioFormat = env_texture.image->GetFormat();

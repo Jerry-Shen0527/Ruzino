@@ -97,51 +97,36 @@ void buildSingleAabbBlas(
     aabb.maxY = boundsMax[1];
     aabb.maxZ = boundsMax[2];
 
-    // Build the BLAS once (first time). On later calls only the AABB buffer
-    // contents are refreshed — the accel struct itself is not rebuilt (matches
-    // the existing wetbrush/cloud behaviour; the TLAS only needs the bounds at
-    // build time). Hold execution_launch_mutex across the whole upload + build,
-    // matching the mesh.cpp/points.cpp/light.cpp convention (the old wetbrush
-    // BLAS build was submitted WITHOUT the lock — an inconsistency this fixes).
-    if (!BLAS) {
-        std::lock_guard lock(execution_launch_mutex);
-        copy_commandlist->open();
-        copy_commandlist->writeBuffer(aabbBuffer, &aabb, aabb_bytes);
-        copy_commandlist->close();
-        device->executeCommandList(copy_commandlist);
-        device->waitForIdle();
+    // The caller has already checked for a bounds change. A new AABB
+    // must be baked into the BLAS before the instance is published.
+    std::lock_guard lock(execution_launch_mutex);
+    copy_commandlist->open();
+    copy_commandlist->writeBuffer(aabbBuffer, &aabb, aabb_bytes);
+    copy_commandlist->close();
+    device->executeCommandList(copy_commandlist);
+    device->waitForIdle();
 
-        nvrhi::rt::AccelStructDesc blas_desc;
-        nvrhi::rt::GeometryDesc geometry_desc;
-        geometry_desc.geometryType = nvrhi::rt::GeometryType::AABBs;
-        geometry_desc.useTransform = false;
-        nvrhi::rt::GeometryAABBs aabbGeometry;
-        aabbGeometry.setBuffer(aabbBuffer)
-            .setCount(1)
-            .setStride(sizeof(nvrhi::rt::GeometryAABB))
-            .setOffset(0);
-        geometry_desc.setAABBs(aabbGeometry);
-        blas_desc.addBottomLevelGeometry(geometry_desc);
-        blas_desc.isTopLevel = false;
-        BLAS = device->createAccelStruct(blas_desc);
-        if (!command_list)
-            command_list = device->createCommandList();
-        command_list->open();
-        nvrhi::utils::BuildBottomLevelAccelStruct(
-            command_list, BLAS, blas_desc);
-        command_list->close();
-        device->executeCommandList(command_list);
-        device->waitForIdle();
-    }
-    else {
-        // BLAS already built — just refresh the AABB buffer contents.
-        std::lock_guard lock(execution_launch_mutex);
-        copy_commandlist->open();
-        copy_commandlist->writeBuffer(aabbBuffer, &aabb, aabb_bytes);
-        copy_commandlist->close();
-        device->executeCommandList(copy_commandlist);
-        device->waitForIdle();
-    }
+    nvrhi::rt::AccelStructDesc blas_desc;
+    nvrhi::rt::GeometryDesc geometry_desc;
+    geometry_desc.geometryType = nvrhi::rt::GeometryType::AABBs;
+    geometry_desc.useTransform = false;
+    nvrhi::rt::GeometryAABBs aabbGeometry;
+    aabbGeometry.setBuffer(aabbBuffer)
+        .setCount(1)
+        .setStride(sizeof(nvrhi::rt::GeometryAABB))
+        .setOffset(0);
+    geometry_desc.setAABBs(aabbGeometry);
+    blas_desc.addBottomLevelGeometry(geometry_desc);
+    blas_desc.isTopLevel = false;
+    BLAS = device->createAccelStruct(blas_desc);
+    if (!command_list)
+        command_list = device->createCommandList();
+    command_list->open();
+    nvrhi::utils::BuildBottomLevelAccelStruct(
+        command_list, BLAS, blas_desc);
+    command_list->close();
+    device->executeCommandList(command_list);
+    device->waitForIdle();
 }
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

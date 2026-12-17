@@ -1,4 +1,5 @@
 import pt_constants;
+import pt_medium;
 __exported import Scene.Lights.LightData;
 __exported import Scene.Lights.HosekSkyState;
 __exported import Scene.Lights.LightCollectionShared;
@@ -99,10 +100,9 @@ struct LightSample {
     float3 intensity;  // Light intensity
     float pdf;         // PDF of selecting this light and sampling point
     bool valid;        // Whether the sample is valid
-    // True for delta lights (Point/Distant/Directional) that have no finite
-    // geometry and thus can NEVER be hit by a BSDF-sampled ray. For these the
-    // MIS weight must be 1 (no BSDF-hit estimator exists to share with),
-    // otherwise the NEE contribution is wrongly attenuated.
+    float distance;    // World-space distance to the sampled emitter
+    // Unit MIS weight for delta lights and analytic emitters with no
+    // intersectable proxy (currently sphere lights).
     bool delta;
 };
 
@@ -126,6 +126,34 @@ struct ShadowRayPayload {
     // multiply it down. Read by the NEE path to attenuate direct light.
     float transmittance = 1.0;
 };
+
+// Visibility for next-event estimation. Resolve solid occlusion before
+// transmittance so an AABB in front of an opaque wall never hides the wall.
+float lightVisibility(RayDesc ray, inout uint seed)
+{
+    if (ray.TMax <= ray.TMin)
+        return 0.0;
+    ShadowRayPayload visibility;
+    visibility.isVisible = true;
+    visibility.transmittance = 1.0;
+    visibility.rayTMax = ray.TMax;
+    visibility.recursionDepth = 0;
+    visibility.seed = seed;
+    TraceRay(SceneBVH, RAY_FLAG_NONE, 0xF9, 1, 0, 1, ray, visibility);
+    seed = visibility.seed;
+    if (!visibility.isVisible)
+        return 0.0;
+    if (ptConstants.weatherSlot == 0xffffffffu)
+        return 1.0;
+    if (ptConstants.mediumCount > 0) {
+        MediumEvent unused;
+        return trackMedia(ray, true, seed, unused);
+    }
+    TraceRay(SceneBVH, RAY_FLAG_SKIP_TRIANGLES, 0x04, 1, 1, 1, ray, visibility);
+    seed = visibility.seed;
+
+    return visibility.transmittance;
+}
 
 // Cosine-weighted hemisphere sampling around normal
 float3 cosineSampleHemisphere(float xi1, float xi2, float3 normal)
@@ -164,8 +192,8 @@ float3 cosineSampleHemisphere(float xi1, float xi2, float3 normal)
 /// where dist is clamped to the node's AABB half-extent to avoid singularity
 /// when the shading point is very close to the node. The cosine bound comes
 /// from the AABB subtended-cone: the node lies within angle thetaCone around
-/// the direction to the node center, so the worst-case NdotL is at least
-/// cos(thetaL + thetaCone) where thetaL is the angle between the shading
+/// the direction to the node center, so an upper bound on NdotL is
+/// cos(max(0, thetaL - thetaCone)) where thetaL is the angle between the shading
 /// normal and the direction to the node center.
 float computeNodeImportance(
     float3 shadingPos, float3 shadingNormal, uint nodeIndex)
@@ -177,19 +205,26 @@ float computeNodeImportance(
     float3 center = bvhNodeOrigin(n);
     float3 extent = bvhNodeExtent(n);
     float3 toCenter = center - shadingPos;
-    float dist = length(toCenter);
+    float centerDistance = length(toCenter);
     float halfRadius = length(extent);
-    dist = max(dist, halfRadius);
+    float dist = max(centerDistance, halfRadius);
     if (dist < 1e-6) return 0.0;
 
-    float3 dirToNode = toCenter / max(length(toCenter), 1e-6);
+    float3 dirToNode = toCenter / max(centerDistance, 1e-6);
+
+    // A volume event has no surface hemisphere. Also use this convention
+    // in the reverse PDF evaluated after a phase-sampled emitter hit.
+    if (all(shadingNormal == 0.0) || centerDistance <= halfRadius)
+        return flux / (dist * dist);
 
     // Conservative cosine bound from AABB subtended cone.
     float sinThetaCone = min(halfRadius / dist, 1.0);
     float cosThetaCone = sqrt(max(0.0, 1.0 - sinThetaCone * sinThetaCone));
     float cosThetaL = dot(shadingNormal, dirToNode);
     float sinThetaL = sqrt(max(0.0, 1.0 - cosThetaL * cosThetaL));
-    float cosBound = cosThetaL * cosThetaCone - sinThetaL * sinThetaCone;
+    // Keep branches straddling the horizon eligible for light sampling.
+    float cosBound = cosThetaL >= cosThetaCone ? 1.0 :
+        cosThetaL * cosThetaCone + sinThetaL * sinThetaCone;
     if (cosBound <= 0.0) return 0.0;
 
     // NOTE: orientation cone culling (bvhNodeConeDir/bvhNodeCosConeAngle) is
@@ -256,11 +291,10 @@ bool sampleLightBVH(
     return false;
 }
 
-/// Sample an emissive light via BVH importance traversal. Falls back to uniform
-/// selection if the BVH is empty or traversal fails.
+/// Sample an emissive light via BVH importance traversal.
 LightSample sampleEmissiveLight(float3 hitPos, float3 hitNormal, inout uint seed)
 {
-    LightSample s;
+    LightSample s = {};
     s.direction = float3(0.0);
     s.intensity = float3(0.0);
     s.pdf = 0.0;
@@ -274,14 +308,9 @@ LightSample sampleEmissiveLight(float3 hitPos, float3 hitNormal, inout uint seed
     float traversalPdf;
     bool bvhOk = sampleLightBVH(hitPos, hitNormal, seed, triIdx, traversalPdf);
 
-    // Fallback to uniform selection if BVH traversal fails (e.g. all nodes
-    // have zero importance from this shading point, or BVH is empty).
-    if (!bvhOk) {
-        float r = random_float(seed);
-        triIdx = uint(r * float(emissiveCount));
-        if (triIdx >= emissiveCount) triIdx = emissiveCount - 1;
-        traversalPdf = 1.0 / float(emissiveCount);
-    }
+    // Keep the forward and reverse distributions identical. A failed
+    // branch has zero density in evalEmissivePdf.
+    if (!bvhOk) return s;
 
     // Read triangle data directly from packed fields.
     PackedEmissiveTriangle packedTri = emissiveTriangleData[triIdx];
@@ -315,6 +344,7 @@ LightSample sampleEmissiveLight(float3 hitPos, float3 hitNormal, inout uint seed
     float areaPdf = 1.0 / area;
     float solidAnglePdf = traversalPdf * areaPdf * dist * dist / LdotN;
 
+    s.distance = dist;
     s.direction = dir;
     s.intensity = emissiveFluxData[triIdx].averageRadiance;
     s.pdf = solidAnglePdf;
@@ -435,9 +465,9 @@ float evalEmissivePdf(
 }
 
 // Sample a random light and return its direction, intensity, and PDF
-LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
+LightSample drawLight(float3 hitPos, float3 hitNormal, inout uint seed)
 {
-    LightSample sample;
+    LightSample sample = {};
     sample.valid = false;
 
     bool hasAnalytic = ptConstants.lightCount > 0;
@@ -448,13 +478,16 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
     if (hasAnalytic && hasEmissive) {
         if (random_float(seed) >= 0.5) {
             sample = sampleEmissiveLight(hitPos, hitNormal, seed);
-            if (sample.valid) { sample.pdf *= 0.5; return sample; }
+            if (sample.valid) sample.pdf *= 0.5;
+            // A rejected emissive draw contributes zero. Retrying on the
+            // analytic branch would change the 50/50 selection probability.
+            return sample;
         }
     } else if (hasEmissive) {
         return sampleEmissiveLight(hitPos, hitNormal, seed);
     }
 
-    // Analytic light path (existing code below).
+    bool medium = all(hitNormal == 0.0);
     if (ptConstants.lightCount == 0)
         return sample;
 
@@ -497,36 +530,14 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
         lightDir /= lightDistance;
 
         float NdotL = max(0.0, dot(hitNormal, lightDir));
-        if (NdotL > 0.0) {
-            RayDesc shadowRay;
-            shadowRay.Origin = hitPos + hitNormal * 0.0001;
-            shadowRay.Direction = lightDir;
-            shadowRay.TMin = 0.0;
-            shadowRay.TMax = lightDistance - 0.0001;
-
-            ShadowRayPayload shadowPayload;
-            shadowPayload.isVisible = true;
-            shadowPayload.rayTMax = lightDistance - 0.0001;
-            shadowPayload.recursionDepth = 0;
-            shadowPayload.seed = seed;
-            TraceRay(
-                SceneBVH,
-                RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES,
-                0xFD,  // exclude light instances (mask 0x2) -- lights don't occlude
-                1,
-                0,
-                1,
-                shadowRay,
-                shadowPayload);
-            seed = shadowPayload.seed;
-            if (shadowPayload.isVisible) {
-                float attenuation = 1.0 / (lightDistance * lightDistance);
-                sample.direction = lightDir;
-                sample.intensity = light.intensity * attenuation;
-                sample.pdf = lightPdf;
-                sample.valid = true;
-                sample.delta = true;  // point light: no BSDF-hit estimator
-            }
+        if (medium || NdotL > 0.0) {
+            sample.distance = lightDistance;
+            float attenuation = 1.0 / (lightDistance * lightDistance);
+            sample.direction = lightDir;
+            sample.intensity = light.intensity * attenuation;
+            sample.pdf = lightPdf;
+            sample.valid = true;
+            sample.delta = true;  // point light: no BSDF-hit estimator
         }
     }
     else if (light.type == uint(LightType::Sphere)) {
@@ -535,23 +546,37 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
         // The path tracer computes: L * NdotL * bsdf / pdf.
         float3 wc = light.posW - hitPos;
         float dist = length(wc);
-        float3 wcN = wc / dist;
+        float3 wcN = wc / max(dist, 1e-8);
 
         float radius = sqrt(light.surfaceArea / (4.0 * 3.14159265359));
         float3 sphereRadiance = light.intensity / 3.14159265359;
 
-        if (dist <= radius) {
+        if (dist <= radius && medium) {
+            float z = 2.0 * random_float(seed) - 1.0;
+            float phi = 6.2831853 * random_float(seed);
+            float r = sqrt(max(0.0, 1.0 - z * z));
+            sample.direction = float3(r * cos(phi), r * sin(phi), z);
+            float a = dot(wc, sample.direction);
+            sample.distance = a + sqrt(max(0.0, a*a + radius*radius - dist*dist));
+            sample.pdf = lightPdf / 12.5663706;
+            sample.intensity = sphereRadiance;
+            sample.valid = true;
+            sample.delta = true;  // no intersectable sphere proxy
+        }
+        else if (dist <= radius) {
             float3 dir = cosineSampleHemisphere(
                 random_float(seed), random_float(seed), hitNormal);
             sample.direction = dir;
+            float a = dot(wc, dir);
+            sample.distance = a + sqrt(max(0.0, a*a + radius*radius - dist*dist));
             sample.intensity = sphereRadiance;
-            sample.pdf = lightPdf;
-            sample.valid = true;
-            sample.delta = false;
+            sample.pdf = lightPdf * max(0.0, dot(dir, hitNormal)) / 3.14159265;
+            sample.valid = sample.pdf > 0.0;
+            sample.delta = true;
         }
         else {
             float sinThetaMax = min(radius / dist, 1.0);
-            float cosThetaMax = sqrt(1.0 - sinThetaMax * sinThetaMax);
+            float cosThetaMax = sqrt(max(0.0, 1.0 - sinThetaMax * sinThetaMax));
 
             float xi1 = random_float(seed);
             float xi2 = random_float(seed);
@@ -575,7 +600,7 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
                 cosTheta * wcN;
 
             float NdotL = max(0.0, dot(hitNormal, lightDir));
-            if (NdotL > 0.0) {
+            if (medium || NdotL > 0.0) {
                 float3 oc = hitPos - light.posW;
                 float b = dot(oc, lightDir);
                 float c = dot(oc, oc) - radius * radius;
@@ -583,83 +608,29 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
                 lightDistance = -b - sqrt(max(0.0, disc));
 
                 float conePdf =
-                    1.0 / (2.0 * 3.14159265359 * (1.0 - cosThetaMax));
+                    (1.0 + cosThetaMax) / max(1e-20, 6.2831853 * sinThetaMax * sinThetaMax);
 
-                RayDesc shadowRay;
-                shadowRay.Origin = hitPos + hitNormal * 0.0001;
-                shadowRay.Direction = lightDir;
-                shadowRay.TMin = 0.0;
-                shadowRay.TMax = max(0.001, lightDistance - 0.001);
-
-                ShadowRayPayload shadowPayload;
-                shadowPayload.isVisible = true;
-                shadowPayload.rayTMax = shadowRay.TMax;
-                shadowPayload.recursionDepth = 0;
-                shadowPayload.seed = seed;
-
-                TraceRay(
-                    SceneBVH,
-                    RAY_FLAG_NONE,
-                    0xFD,  // exclude light instances (mask 0x2) -- lights don't occlude
-                    1,
-                    1,
-                    1,
-                    shadowRay,
-                    shadowPayload);
-
-                seed = shadowPayload.seed;
-
-                if (shadowPayload.isVisible) {
-                    sample.direction = lightDir;
-                    sample.intensity = sphereRadiance;
-                    sample.pdf = lightPdf * conePdf;
-                    sample.valid = true;
-                    sample.delta = false;
-                }
+                sample.distance = lightDistance;
+                sample.direction = lightDir;
+                sample.intensity = sphereRadiance;
+                sample.pdf = lightPdf * conePdf;
+                sample.valid = true;
+                sample.delta = true;  // no competing BSDF/phase hit
             }
         }
     }
-    else if (light.type == uint(LightType::Distant)) {
+    else if (light.type == uint(LightType::Distant) || light.type == uint(LightType::Directional)) {
         lightDir = -light.dirW;
         lightDistance = 1e4;
 
         float NdotL = max(0.0, dot(hitNormal, lightDir));
-        if (NdotL > 0.0) {
-            RayDesc shadowRay;
-            shadowRay.Origin = hitPos + hitNormal * 0.001;
-            shadowRay.Direction = lightDir;
-            shadowRay.TMin = 0.001;
-            shadowRay.TMax = lightDistance;
-
-            ShadowRayPayload shadowPayload;
-            shadowPayload.isVisible = true;
-            shadowPayload.transmittance = 1.0;  // cloud-free until CloudShadowHit multiplies it down
-            shadowPayload.rayTMax = lightDistance;
-            shadowPayload.recursionDepth = 0;
-            shadowPayload.seed = seed;
-            TraceRay(
-                SceneBVH,
-                RAY_FLAG_NONE,
-                0xFD,  // exclude light instances (mask 0x2) -- lights don't occlude
-                1,
-                1,
-                1,
-                shadowRay,
-                shadowPayload);
-            seed = shadowPayload.seed;
-
-            if (shadowPayload.isVisible) {
-                sample.direction = lightDir;
-                // CloudShadowHit attenuates shadowPayload.transmittance by
-                // Beer-Lambert through any cloud segment the shadow ray
-                // crossed (defaults to 1.0 = no cloud, so cloud-free hits are
-                // unaffected). Applying it here turns the previously-binary
-                // cloud shadow into a soft one.
-                sample.intensity = light.intensity * shadowPayload.transmittance;
-                sample.pdf = lightPdf;
-                sample.valid = true;
-                sample.delta = true;  // distant light: no BSDF-hit estimator
-            }
+        if (medium || NdotL > 0.0) {
+            sample.distance = lightDistance;
+            sample.direction = lightDir;
+            sample.intensity = light.intensity;
+            sample.pdf = lightPdf;
+            sample.valid = true;
+            sample.delta = true;  // distant light: no BSDF-hit estimator
         }
     }
     else if (light.type == uint(LightType::Rect)) {
@@ -678,47 +649,24 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
         float LdotN = max(0.0, dot(-lightDir, light.dirW));
 
         if (LdotN > 0.0) {
-            RayDesc shadowRay;
-            shadowRay.Origin = hitPos + hitNormal * 0.0001;
-            shadowRay.Direction = lightDir;
-            shadowRay.TMin = 0.0;
-            shadowRay.TMax = lightDistance - 0.0001;
-
-            ShadowRayPayload shadowPayload;
-            shadowPayload.isVisible = true;
-            shadowPayload.rayTMax = lightDistance - 0.0001;
-            shadowPayload.recursionDepth = 0;
-            shadowPayload.seed = seed;
-            TraceRay(
-                SceneBVH,
-                RAY_FLAG_NONE,
-                0xFD,  // exclude light instances (mask 0x2) -- lights don't occlude
-                1,
-                1,
-                1,
-                shadowRay,
-                shadowPayload);
-            seed = shadowPayload.seed;
-
-            if (shadowPayload.isVisible) {
-                // Solid-angle measure: intensity is the raw emitted radiance
-                // Le, and pdf is the solid-angle pdf p_A * dist^2 / LdotN
-                // (converting the area sampling to solid angle). NEE estimator
-                // then contributes Le * NdotL * f / pdf_solid — exactly one
-                // NdotL, as the rendering equation requires. This also makes
-                // the MIS weight w_light = pdf_solid/(pdf_solid + bsdf_pdf)
-                // dimensionally consistent with the BSDF-hit estimator (both
-                // solid-angle). The old area-form put NdotL into intensity AND
-                // the main loop multiplied NdotL again (NdotL^2 bug).
-                areaPdf = 1.0 / light.surfaceArea;
-                float solidAnglePdf =
-                    lightPdf * areaPdf * (lightDistance * lightDistance) / LdotN;
-                sample.direction = lightDir;
-                sample.intensity = light.intensity;
-                sample.pdf = solidAnglePdf;
-                sample.valid = true;
-                sample.delta = false;
-            }
+            sample.distance = lightDistance;
+            // Solid-angle measure: intensity is the raw emitted radiance
+            // Le, and pdf is the solid-angle pdf p_A * dist^2 / LdotN
+            // (converting the area sampling to solid angle). NEE estimator
+            // then contributes Le * NdotL * f / pdf_solid — exactly one
+            // NdotL, as the rendering equation requires. This also makes
+            // the MIS weight w_light = pdf_solid/(pdf_solid + bsdf_pdf)
+            // dimensionally consistent with the BSDF-hit estimator (both
+            // solid-angle). The old area-form put NdotL into intensity AND
+            // the main loop multiplied NdotL again (NdotL^2 bug).
+            areaPdf = 1.0 / light.surfaceArea;
+            float solidAnglePdf =
+                lightPdf * areaPdf * (lightDistance * lightDistance) / LdotN;
+            sample.direction = lightDir;
+            sample.intensity = light.intensity;
+            sample.pdf = solidAnglePdf;
+            sample.valid = true;
+            sample.delta = false;
         }
     }
     else if (light.type == uint(LightType::Disc)) {
@@ -736,41 +684,17 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
         float NdotL = max(0.0, dot(hitNormal, lightDir));
         float LdotN = max(0.0, dot(-lightDir, light.dirW));
 
-        if (NdotL > 0.0 && LdotN > 0.0) {
-            RayDesc shadowRay;
-            shadowRay.Origin = hitPos + hitNormal * 0.0001;
-            shadowRay.Direction = lightDir;
-            shadowRay.TMin = 0.0;
-            shadowRay.TMax = max(0.0, lightDistance - 0.0001);
-
-            ShadowRayPayload shadowPayload;
-            shadowPayload.isVisible = true;
-            shadowPayload.rayTMax = max(0.0, lightDistance - 0.0001);
-            shadowPayload.recursionDepth = 0;
-            shadowPayload.seed = seed;
-            TraceRay(
-                SceneBVH,
-                RAY_FLAG_NONE,
-                0xFD,  // exclude light instances (mask 0x2) -- lights don't occlude
-                1,
-                1,
-                1,
-                shadowRay,
-                shadowPayload);
-
-            seed = shadowPayload.seed;
-
-            if (shadowPayload.isVisible) {
-                // Solid-angle measure (see Rect branch for the rationale).
-                areaPdf = 1.0 / light.surfaceArea;
-                float solidAnglePdf =
-                    lightPdf * areaPdf * (lightDistance * lightDistance) / LdotN;
-                sample.direction = lightDir;
-                sample.intensity = light.intensity;
-                sample.pdf = solidAnglePdf;
-                sample.valid = true;
-                sample.delta = false;
-            }
+        if ((medium || NdotL > 0.0) && LdotN > 0.0) {
+            sample.distance = lightDistance;
+            // Solid-angle measure (see Rect branch for the rationale).
+            areaPdf = 1.0 / light.surfaceArea;
+            float solidAnglePdf =
+                lightPdf * areaPdf * (lightDistance * lightDistance) / LdotN;
+            sample.direction = lightDir;
+            sample.intensity = light.intensity;
+            sample.pdf = solidAnglePdf;
+            sample.valid = true;
+            sample.delta = false;
         }
     }
 
@@ -783,12 +707,30 @@ LightSample sampleLights(float3 hitPos, float3 hitNormal, inout uint seed)
     return sample;
 }
 
+// Trace exactly one connection after choosing a light. Keeping visibility
+// outside the per-light branches avoids replicating the full tracking loop
+// in every NEE branch of the compiled ray-generation shader.
+LightSample sampleLights(float3 p, float3 normal, inout uint seed)
+{
+    LightSample s = drawLight(p, normal, seed);
+    if (s.valid) {
+        RayDesc ray;
+        ray.Origin = p;
+        ray.Direction = s.direction;
+        ray.TMin = 0.0005;
+        ray.TMax = s.distance - max(0.0005, 1e-5 * s.distance);
+        float visibility = lightVisibility(ray, seed);
+        s.intensity *= visibility;
+        s.valid = visibility > 0.0;
+    }
+    return s;
+}
+
 // Evaluate the light-sampling pdf for an arbitrary direction `dir` (the
 // BSDF-sampled direction on the BSDF-hit-light MIS path). Returns the SAME pdf
 // convention as sampleLights: for area lights (Rect/Disc) it is
-// selectionPdf * (1/surfaceArea) [area pdf, with the 1/dist^2 geometric term
-// living in intensity, NOT in pdf]; for Sphere it is selectionPdf * conePdf;
-// for Point/Distant/Dome (delta / no geometry) it is 0, because a BSDF-sampled
+// selectionPdf * distance^2 / (surfaceArea * LdotN).
+// For Point/Sphere/Distant/Dome it is 0, because a BSDF-sampled
 // ray can never hit them. This is the cross-term p_light(L_bsdf) needed for the
 // BSDF-hit-light MIS weight: w_bsdf = bsdf_pdf / (light_pdf + bsdf_pdf).
 //
@@ -858,34 +800,7 @@ float lightPdfForDir(float3 hitPos, float3 dir)
                 }
             }
         }
-        else if (light.type == uint(LightType::Sphere)) {
-            // Ray-sphere intersection test. If the ray hits the sphere, the
-            // pdf is the cone pdf from sampleLights.
-            float3 wc = light.posW - hitPos;
-            float dist = length(wc);
-            float radius = sqrt(light.surfaceArea / (4.0 * 3.14159265359));
-            if (dist <= radius) continue;  // inside: degenerate, skip
-            float3 wcN = wc / dist;
-            float cosTheta = dot(dir, wcN);
-            float sinThetaMax = min(radius / dist, 1.0);
-            float cosThetaMax = sqrt(1.0 - sinThetaMax * sinThetaMax);
-            if (cosTheta >= cosThetaMax) {
-                // Confirm the ray actually reaches the sphere (not just inside
-                // its cone but past it): solve ray-sphere for a real positive t.
-                float3 oc = hitPos - light.posW;
-                float b = dot(oc, dir);
-                float c = dot(oc, oc) - radius * radius;
-                float disc = b * b - c;
-                if (disc >= 0.0) {
-                    float t0 = -b - sqrt(disc);
-                    if (t0 > 0.0) {
-                        float conePdf =
-                            1.0 / (2.0 * 3.14159265359 * (1.0 - cosThetaMax));
-                        totalPdf += selectionPdf * conePdf;
-                    }
-                }
-            }
-        }
+        // Sphere lights have no intersectable proxy.
         // Point / Distant / Directional: delta distributions or no geometry.
         // A BSDF-sampled ray has measure-zero chance of hitting them, so their
         // pdf contribution for the BSDF direction is 0.

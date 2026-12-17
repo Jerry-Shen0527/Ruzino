@@ -1,5 +1,7 @@
 #pragma once
 #include <atomic>
+#include <map>
+#include <mutex>
 
 #include "Lights/EmissiveMeshRegistry.h"
 #include "api.h"
@@ -16,6 +18,7 @@
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 class PathTracingPipeline;
+struct PathTracingCompileFailure;
 
 class HD_RUZINO_API Hd_RUZINO_RenderInstanceCollection {
    public:
@@ -149,6 +152,22 @@ class HD_RUZINO_API Hd_RUZINO_RenderInstanceCollection {
 
    public:
     std::unique_ptr<PathTracingPipeline> prewarmed_path_tracing;
+    // Shared by the prewarm and the foreground render of the same scene.
+    std::unique_ptr<PathTracingCompileFailure> path_tracing_failure;
+
+    // Compute passes have no DXR InstanceID. Keep a scene-local directory
+    // of live cloud slots plus a CPU snapshot for temporal invalidation.
+    // The shader still reads the same volume_pool row as path tracing.
+    struct CloudLayer {
+        uint32_t slot;
+        VolumeDesc desc;
+        // Rain fraction, fog extinction, scale height and base elevation.
+        pxr::GfVec4f precipitation;
+        // Single-scatter albedo, HG asymmetry, density variation, reserved.
+        pxr::GfVec4f fog_optics;
+    };
+    std::mutex cloud_mutex;
+    std::map<std::string, CloudLayer> cloud_layers;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE
