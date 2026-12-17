@@ -5,6 +5,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 
 #include <MCore/MaterialXNodeTreeWidget.h>
+#include "RHI/interaction_trace.hpp"
 #include <MaterialXFormat/Util.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
@@ -1027,6 +1028,8 @@ void MaterialXNodeTreeWidget::handle_suspended_popups()
                                     _colorPickerState.color[3]),
                                 "color4");
                         }
+                        RZ_UI_EVENT("material.color", "{} input={}",
+                                    material_path_, _colorPickerState.socket->ui_name);
                         _colorPickerState.socket->storage = mtlxInput;
                         tree_->SetDirty();
                     }
@@ -1044,6 +1047,9 @@ void MaterialXNodeTreeWidget::execute_tree(Node* node)
 
     // Always save MaterialX file immediately when dirty (lightweight operation)
     if (mtlx_tree->GetDirty()) {
+        RZ_UI_EVENT("material.save_begin", "{} active={} delay_s={}",
+                    material_path_, _anyControlActive, USD_UPDATE_DELAY);
+        ui_trace::Scope save_time("material.save", 0, material_path_.c_str());
         spdlog::debug("MaterialX tree dirty, saving document");
         mtlx_tree->saveDocument(mtlx_path_);
         mtlx_tree->SetDirty(false);
@@ -1057,6 +1063,7 @@ void MaterialXNodeTreeWidget::execute_tree(Node* node)
     if (_pendingUsdUpdate) {
         // If any control is still active, reset timer
         if (_anyControlActive) {
+            RZ_UI_EVENT("material.debounce_reset", "{}", material_path_);
             spdlog::debug("Control still active, resetting timer");
             _anyControlActive = false;  // Reset for next frame
             _usdUpdateTimer = 0.0f;
@@ -1072,6 +1079,8 @@ void MaterialXNodeTreeWidget::execute_tree(Node* node)
 
         // Trigger USD update after delay
         if (_usdUpdateTimer >= USD_UPDATE_DELAY) {
+            RZ_UI_EVENT("material.debounce_fire", "{} timer_s={} window={}",
+                        material_path_, _usdUpdateTimer, window != nullptr);
             spdlog::info(
                 "USD update triggered after debounce delay ({:.2f}s)",
                 _usdUpdateTimer);
@@ -1384,6 +1393,9 @@ bool MaterialXNodeTreeWidget::draw_socket_controllers(NodeSocket* input)
     ImGui::PopItemWidth();
 
     if (changed) {
+        RZ_UI_EVENT("material.control", "{} node={} input={} active={}",
+                    material_path_, input->node->ui_name, input->ui_name,
+                    ImGui::IsItemActive());
         tree_->SetDirty();
     }
 
