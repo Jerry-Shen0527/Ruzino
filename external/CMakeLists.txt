@@ -14,11 +14,34 @@ if(WIN32)
 endif()
 
 set(NVRHI_BUILD_SHARED ON CACHE INTERNAL "Override default shared build of nvrhi")
+# Upstream removed D3D11. Migrate build trees that cached the old default.
+set(NVRHI_WITH_DX11 OFF CACHE BOOL "Legacy D3D11 backend" FORCE)
 add_subdirectory(nvrhi)
 set_target_properties(nvrhi PROPERTIES ${OUTPUT_DIR})
 
 if(WIN32)
     target_link_libraries(nvrhi PUBLIC NVAPI::NVAPI agility_sdk)
+    # NVRHI 648f745 omits Callable from the NVAPI shader switch. Apply
+    # our compatibility fix to a build-tree copy on clean checkouts too.
+    set(_dx12_dir "${CMAKE_CURRENT_SOURCE_DIR}/nvrhi/src/d3d12")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${_dx12_dir}/d3d12-shader.cpp")
+    file(READ "${_dx12_dir}/d3d12-shader.cpp" _dx12_shader)
+    if(NOT _dx12_shader MATCHES "case ShaderType::Callable:")
+        string(REPLACE "case ShaderType::Intersection:"
+            "case ShaderType::Intersection:\n        case ShaderType::Callable:"
+            _dx12_shader "${_dx12_shader}")
+        if(NOT _dx12_shader MATCHES "case ShaderType::Callable:")
+            message(FATAL_ERROR "Review NVRHI D3D12 callable shader support")
+        endif()
+        set(_compat_shader "${CMAKE_CURRENT_BINARY_DIR}/nvrhi/ruzino-d3d12-shader.cpp")
+        file(CONFIGURE OUTPUT "${_compat_shader}" CONTENT "${_dx12_shader}" @ONLY)
+        get_target_property(_rhi_sources nvrhi SOURCES)
+        list(TRANSFORM _rhi_sources REPLACE "^(.*/)?d3d12-shader[.]cpp$" "${_compat_shader}")
+        set_property(TARGET nvrhi PROPERTY SOURCES "${_rhi_sources}")
+        target_include_directories(nvrhi PRIVATE "${_dx12_dir}")
+    endif()
+    unset(_dx12_shader)
 endif()
 
 # imgui

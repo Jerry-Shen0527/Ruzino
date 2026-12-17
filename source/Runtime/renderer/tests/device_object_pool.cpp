@@ -35,6 +35,20 @@ class MemoryPoolTest : public ::testing::Test {
     DeviceMemoryPool<float> pool2;
 };
 
+TEST_F(MemoryPoolTest, gather_includes_whole_batches_and_skips_holes)
+{
+    auto a = pool.allocate(3);
+    auto gap = pool.allocate(4);
+    auto b = pool.allocate(2);
+    gap.reset();
+    auto c = pool.allocate(1);
+    int values[] = { 1, 2, 3, 4, 5, 6 };
+    a->write_data(values);
+    b->write_data(values + 4);
+    c->write_data(values + 3);
+    EXPECT_EQ(pool.gather_active(), (std::vector<int>{ 1, 2, 3, 4, 5, 6 }));
+}
+
 TEST_F(MemoryPoolTest, allocate)
 {
     auto handle = pool.allocate(10);

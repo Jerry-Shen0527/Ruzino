@@ -54,8 +54,7 @@ SOFTWARE.
 #include <unordered_map>
 #include <vector>
 
-#define RESOURCE_ALLOCATOR_STATIC_ONLY
-#include "RHI/ResourceManager/resource_allocator.hpp"
+#include "RHI/ResourceManager/binding_set_cache.hpp"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 class ShaderFactory;
@@ -80,7 +79,6 @@ struct ImGui_NVRHI {
 
     std::vector<ImDrawVert> vtxBuffer;
     std::vector<ImDrawIdx> idxBuffer;
-    nvrhi::BindingSetHandle binding;
 
     bool init(
         nvrhi::DeviceHandle renderer,
@@ -114,6 +112,6 @@ struct ImGui_NVRHI {
     std::unordered_map<const ImTextureData*, nvrhi::TextureHandle> textures_;
     std::vector<uint32_t> scratch_rgba_;
 
-    ResourceAllocator resource_allocator_;
+    BindingSetCache bindings_;
 };
 RUZINO_NAMESPACE_CLOSE_SCOPE

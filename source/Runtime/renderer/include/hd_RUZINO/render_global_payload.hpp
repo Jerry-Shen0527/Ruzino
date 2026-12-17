@@ -1,5 +1,5 @@
 #pragma once
-#include "RHI/ResourceManager/resource_allocator.hpp"
+#include "RHI/ResourceManager/render_resources.hpp"
 #include "api.h"
 #include "hd_RUZINO/node_profiler.hpp"
 #include "pxr/usd/sdf/path.h"
@@ -29,10 +29,12 @@ struct HD_RUZINO_API RenderGlobalPayload {
 
     RenderGlobalPayload& operator=(const RenderGlobalPayload& rhs);
 
-    ResourceAllocator resource_allocator;
+    RenderResources resource_allocator;
     ShaderFactory shader_factory;
-    nvrhi::IDevice* nvrhi_device;
-    Hd_RUZINO_RenderInstanceCollection* InstanceCollection;
+    nvrhi::IDevice* nvrhi_device = nullptr;
+    Hd_RUZINO_RenderInstanceCollection* InstanceCollection = nullptr;
+    // Only the active pass camera has a viewport and conformed projection.
+    const Hd_RUZINO_Camera* active_camera = nullptr;
     bool reset_accumulation = false;
     NodeProfiler node_profiler;
 

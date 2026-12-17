@@ -27,7 +27,6 @@ NODE_EXECUTION_FUNCTION(create_empty_texture)
     auto output = resource_allocator.create(output_desc);
 
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     command_list->open();
     command_list->clearTextureFloat(output, {}, nvrhi::Color{ 0, 0, 0, 1 });

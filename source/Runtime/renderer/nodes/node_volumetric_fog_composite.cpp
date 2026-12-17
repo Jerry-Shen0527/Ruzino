@@ -114,7 +114,6 @@ NODE_EXECUTION_FUNCTION(volumetric_fog_composite)
     out_desc.isUAV = true;
     out_desc.debugName = "VolumetricFogColor";
     auto output = resource_allocator.create(out_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(output);
 
     // --- Compile compute shader ---
     std::string error_string;
@@ -125,7 +124,6 @@ NODE_EXECUTION_FUNCTION(volumetric_fog_composite)
         "volumetric_fog_composite.cs.slang",
         reflection,
         error_string);
-    MARK_DESTROY_NVRHI_RESOURCE(cs_shader);
     if (!cs_shader || !error_string.empty()) {
         spdlog::error(
             "volumetric_fog_composite CS compile failed: {}", error_string);
@@ -141,17 +139,14 @@ NODE_EXECUTION_FUNCTION(volumetric_fog_composite)
         return false;
     }
     auto binding_layout = resource_allocator.create(layout_descs[0]);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_layout);
 
     nvrhi::ComputePipelineDesc pipeline_desc;
     pipeline_desc.CS = cs_shader;
     pipeline_desc.bindingLayouts = { binding_layout };
     auto compute_pipeline = resource_allocator.create(pipeline_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(compute_pipeline);
 
     // --- View + fog constants ---
     auto view_cb = get_free_camera_planarview_cb(params);
-    MARK_DESTROY_NVRHI_RESOURCE(view_cb);
 
     uint32_t lightCount = instance_collection->scene_lights.flush();
 
@@ -168,7 +163,6 @@ NODE_EXECUTION_FUNCTION(volumetric_fog_composite)
                                       0.0f,
                                       0.0f };
     auto constants_cb = create_constant_buffer(params, constants);
-    MARK_DESTROY_NVRHI_RESOURCE(constants_cb);
 
     // --- Hosek state buffer: the shader declares it unconditionally, so the
     // pool must own a device buffer even in scenes with no Hosek dome.
@@ -204,11 +198,9 @@ NODE_EXECUTION_FUNCTION(volumetric_fog_composite)
     };
     auto binding_set =
         resource_allocator.create(binding_set_desc, binding_layout);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_set);
 
     // --- Dispatch ---
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     command_list->open();
     // Transition inputs out of their previous pass's state: the deferred

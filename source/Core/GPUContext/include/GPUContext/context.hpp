@@ -42,7 +42,7 @@ class GPUCONTEXT_API GPUContext {
    protected:
     ResourceAllocator& resource_allocator_;
     ProgramVars& vars_;
-    nvrhi::CommandListHandle commandList_;
+    RenderResources::CommandListLease commandList_;
 };
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

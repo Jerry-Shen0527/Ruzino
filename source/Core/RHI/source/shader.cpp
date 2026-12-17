@@ -615,13 +615,6 @@ nvrhi::ShaderHandle ShaderFactory::compile_shader(
             shader_compiled->getBufferSize());
     }
 
-    if (resource_allocator) {
-        resource_allocator->destroy(shader_compiled);
-    }
-    else {
-        shader_compiled = nullptr;
-    }
-
     return shader;
 }
 

@@ -91,6 +91,8 @@ struct LPMStorage {
 
     // Cached resources
     ProgramHandle cached_program;
+    BufferHandle params_cb;
+    TextureHandle bound_input, bound_output;
     std::unique_ptr<ProgramVars> cached_program_vars;
     std::unique_ptr<ComputeContext> cached_compute_context;
     nvrhi::SamplerHandle cached_sampler;
@@ -112,20 +114,6 @@ struct LPMStorage {
     GfVec2f cached_displayGreenPrimary = GfVec2f(-1, -1);
     GfVec2f cached_displayBluePrimary = GfVec2f(-1, -1);
     GfVec2f cached_displayWhitePoint = GfVec2f(-1, -1);
-
-    ResourceAllocator* rc = nullptr;
-
-    ~LPMStorage()
-    {
-        if (rc && cached_program) {
-            rc->destroy(cached_program);
-            cached_program = nullptr;
-        }
-        if (rc && cached_sampler) {
-            rc->destroy(cached_sampler);
-            cached_sampler = nullptr;
-        }
-    }
 };
 
 NODE_DECLARATION_FUNCTION(lpm)
@@ -359,7 +347,6 @@ LpmConstants fill_lpm_constants(
 NODE_EXECUTION_FUNCTION(lpm)
 {
     auto& storage = params.get_storage<LPMStorage&>();
-    storage.rc = &resource_allocator;
 
     auto inputColor = params.get_input<nvrhi::TextureHandle>("Input Color");
     auto shoulder = params.get_input<float>("Shoulder");
@@ -437,11 +424,17 @@ NODE_EXECUTION_FUNCTION(lpm)
     auto inputDesc = inputColor->getDesc();
     auto outputColor = resource_allocator.create(inputDesc);
 
-    bool any_change = size_changed || params_changed;
+    bool any_change = size_changed || params_changed ||
+                      storage.bound_input.Get() != inputColor.Get() ||
+                      storage.bound_output.Get() != outputColor.Get();
 
     // Rebuild cached resources only when necessary
     if (any_change || !storage.cached_program_vars ||
         !storage.cached_compute_context) {
+        storage.cached_compute_context.reset();
+        storage.cached_program_vars.reset();
+        storage.bound_input = inputColor;
+        storage.bound_output = outputColor;
         // Update cached parameters
         storage.cached_shoulder = shoulder;
         storage.cached_softGap = softGap;
@@ -487,9 +480,9 @@ NODE_EXECUTION_FUNCTION(lpm)
         program_vars["r_input_color"] = inputColor;
         program_vars["rw_output_color"] = outputColor;
 
-        auto params_cb = create_constant_buffer(params, lpmConstants);
-        MARK_DESTROY_NVRHI_RESOURCE(params_cb);
-        program_vars["cbLPM"] = params_cb;
+        storage.params_cb = create_constant_buffer(
+            params, lpmConstants, OutputLifetime::Persistent);
+        program_vars["cbLPM"] = storage.params_cb;
 
         program_vars["s_LinearClamp"] = storage.cached_sampler;
 

@@ -74,6 +74,7 @@ ProgramVarsProxy& ProgramVarsProxy::operator=(nvrhi::IResource* resource)
         auto& binding_item =
             parent_->binding_spaces[binding_space_id][binding_set_location];
 
+        binding_item.overrideComponentMapping = 0;
         if (dynamic_cast<nvrhi::IBuffer*>(resource)) {
             binding_item.range = nvrhi::EntireBuffer;
         }
@@ -110,6 +111,10 @@ ProgramVarsProxy& ProgramVarsProxy::operator=(const nvrhi::BindingSetItem& item)
     target.resourceHandle = item.resourceHandle;
     target.format = item.format;
     target.dimension = item.dimension;
+    target.overrideComponentMapping =
+        target.type == nvrhi::ResourceType::Texture_SRV
+            ? item.overrideComponentMapping
+            : 0;
 
     // Copy union field based on resource type
     // subresources and range are in the same union, so only copy the relevant
@@ -155,18 +160,7 @@ ProgramVars::ProgramVars(ResourceAllocator& r) : resource_allocator_(r)
 {
 }
 
-ProgramVars::~ProgramVars()
-{
-    for (int i = 0; i < binding_sets_solid.size(); ++i) {
-        resource_allocator_.destroy(binding_sets_solid[i]);
-    }
-    for (int i = 0; i < binding_layouts.size(); ++i) {
-        resource_allocator_.destroy(binding_layouts[i]);
-    }
-    if (nvapi_ext_buffer_) {
-        resource_allocator_.destroy(nvapi_ext_buffer_);
-    }
-}
+ProgramVars::~ProgramVars() = default;
 
 void ProgramVars::finish_setting_vars()
 {
@@ -174,11 +168,6 @@ void ProgramVars::finish_setting_vars()
     if (!programs.empty() && programs[0]->get_desc().hlslExtensionsUAV >= 0) {
         // Check if g_NvidiaExt binding exists in reflection
         if (final_reflection_info.has_binding("g_NvidiaExt")) {
-            // Destroy old buffer if it exists
-            if (nvapi_ext_buffer_) {
-                resource_allocator_.destroy(nvapi_ext_buffer_);
-            }
-
             // Create minimal UAV buffer for NVAPI SER
             nvrhi::BufferDesc nvapi_desc;
             nvapi_desc.byteSize = sizeof(int);  // Minimal placeholder
@@ -189,7 +178,8 @@ void ProgramVars::finish_setting_vars()
             nvapi_desc.debugName = "g_NvidiaExt_auto";
             nvapi_desc.format = nvrhi::Format::R32_SINT;
             nvapi_desc.structStride = sizeof(int);
-            nvapi_ext_buffer_ = resource_allocator_.create(nvapi_desc);
+            if (!nvapi_ext_buffer_)
+                nvapi_ext_buffer_ = resource_allocator_.device->createBuffer(nvapi_desc);
 
             // Automatically bind it using operator[] to trigger proper
             // initialization
@@ -197,9 +187,6 @@ void ProgramVars::finish_setting_vars()
         }
     }
 
-    for (int i = 0; i < binding_sets_solid.size(); ++i) {
-        resource_allocator_.destroy(binding_sets_solid[i]);
-    }
     binding_sets_solid.resize(0);
     binding_sets_solid.resize(binding_spaces.size());
 
@@ -210,6 +197,10 @@ void ProgramVars::finish_setting_vars()
 
             binding_sets_solid[i] =
                 resource_allocator_.create(desc, binding_layouts[i].Get());
+            if (!binding_sets_solid[i])
+                throw std::runtime_error(
+                    "Failed to create shader binding set for space " +
+                    std::to_string(i));
         }
     }
 
@@ -356,13 +347,9 @@ std::tuple<unsigned, unsigned> ProgramVars::get_binding_location_fast(
     binding_space.resize(binding_set_location + 1);
 
     nvrhi::BindingSetItem& item = binding_space[binding_set_location];
-    item.resourceHandle = nullptr;
-    item.slot = layout_item.slot;
+    // BindingSetItem's default constructor leaves its fields uninitialized.
+    item = nvrhi::BindingSetItem::None(layout_item.slot);
     item.type = layout_item.type;
-    item.format = nvrhi::Format::UNKNOWN;
-    item.dimension = nvrhi::TextureDimension::Unknown;
-    item.unused = 0;
-    item.unused2 = 0;
     item.subresources = nvrhi::AllSubresources;
     item.arrayElement =
         array_index >= 0 ? static_cast<uint32_t>(array_index) : 0;
@@ -444,15 +431,8 @@ std::tuple<unsigned, unsigned> ProgramVars::get_binding_location(
 
     nvrhi::BindingSetItem& item = binding_space[binding_set_location];
 
-    // Initialize all fields properly (default constructor doesn't initialize
-    // for performance)
-    item.resourceHandle = nullptr;
-    item.slot = get_binding_id(base_name);
+    item = nvrhi::BindingSetItem::None(get_binding_id(base_name));
     item.type = get_binding_type(base_name);
-    item.format = nvrhi::Format::UNKNOWN;
-    item.dimension = nvrhi::TextureDimension::Unknown;
-    item.unused = 0;
-    item.unused2 = 0;
     item.subresources = nvrhi::AllSubresources;
 
     // Set the array element if this is an array access
@@ -526,7 +506,6 @@ void ProgramVars::set_descriptor_table(
     descriptor_tables[binding_space_id] = table;
 
     if (binding_layouts[binding_space_id]) {
-        resource_allocator_.destroy(binding_layouts[binding_space_id]);
         binding_layouts[binding_space_id] = layout_handle;
     }
 }
@@ -543,6 +522,7 @@ void ProgramVars::set_binding(
     auto& binding_set = binding_spaces[binding_space_id][binding_set_location];
 
     binding_set.resourceHandle = resource;
+    binding_set.overrideComponentMapping = 0;
     binding_set.subresources = subset;
     if (subset.baseArraySlice != 0 || subset.numArraySlices != 1) {
         binding_set.dimension = nvrhi::TextureDimension::Texture2DArray;
@@ -573,6 +553,12 @@ nvrhi::BindingLayoutVector& ProgramVars::get_binding_layout()
         for (int i = 0; i < binding_layout_descs.size(); ++i) {
             auto binding_layout =
                 resource_allocator_.create(binding_layout_descs[i]);
+            if (!binding_layout) {
+                binding_layouts.resize(0);
+                throw std::runtime_error(
+                    "Failed to create shader binding layout for space " +
+                    std::to_string(i));
+            }
             binding_layouts.push_back(binding_layout);
         }
     }
@@ -581,7 +567,11 @@ nvrhi::BindingLayoutVector& ProgramVars::get_binding_layout()
 
 std::vector<IProgram*> ProgramVars::get_programs() const
 {
-    return programs;
+    std::vector<IProgram*> result;
+    result.reserve(programs.size());
+    for (const auto& program : programs)
+        result.push_back(program.Get());
+    return result;
 }
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

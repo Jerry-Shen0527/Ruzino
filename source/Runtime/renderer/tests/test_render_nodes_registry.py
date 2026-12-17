@@ -94,6 +94,10 @@ CONTRACT = {
         {"Previous Frame", "Current Frame", "Motion Vector"},
         {"Output Frame"}),
     "test_socket": ({"tt"}, {"tt"}),
+    "weather_composite": (
+        {"Color", "Position", "Layer", "Steps", "History", "Air Density",
+         "Empty Space Skipping"},
+        {"Color", "Diagnostics"}),
     "tone_mapping": ({"Texture"}, {"ToneMapped"}),
     "translation_orientation_to_transforms": (
         {"World Position", "World Direction"},
@@ -141,6 +145,24 @@ def registered_ids():
     config = _binary_dir() / "render_nodes.json"
     data = json.loads(config.read_text(encoding="utf-8"))
     return sorted({i for group in data["nodes"].values() for i in group})
+
+
+def test_lpm_vector_defaults_round_trip(node_system):
+    """USD vectors must retain their declared type when saving a weather graph."""
+    tree = node_system.get_node_tree()
+    tree.clear()
+    try:
+        socket = tree.add_node("lpm").get_input_socket("Crosstalk")
+        expected = [0.471, 0.49, 0.504]
+        socket.set_default_value(expected)
+        declared = socket.declared_type
+        saved = tree.serialize()
+        tree.deserialize(saved)
+        restored = tree.nodes[0].get_input_socket("Crosstalk")
+        assert restored.declared_type == declared
+        assert restored.get_raw_value().simple_value() == pytest.approx(expected)
+    finally:
+        tree.clear()
 
 
 def test_every_registered_id_instantiates(node_system, registered_ids):

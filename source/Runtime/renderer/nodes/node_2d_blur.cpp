@@ -14,17 +14,6 @@ struct Blur2DStorage {
     pxr::GfVec2i image_size = pxr::GfVec2i(-1, -1);
 
     ProgramHandle cached_program;
-    std::unique_ptr<ProgramVars> cached_program_vars;
-    std::unique_ptr<ComputeContext> cached_compute_context;
-
-    ResourceAllocator* rc = nullptr;
-
-    ~Blur2DStorage()
-    {
-        if (rc && cached_program) {
-            rc->destroy(cached_program);
-        }
-    }
 };
 
 NODE_DECLARATION_FUNCTION(blur_2d)
@@ -39,7 +28,6 @@ NODE_DECLARATION_FUNCTION(blur_2d)
 NODE_EXECUTION_FUNCTION(blur_2d)
 {
     auto& storage = params.get_storage<Blur2DStorage&>();
-    storage.rc = &(resource_allocator);
 
     auto input = params.get_input<nvrhi::TextureHandle>("Input");
     float radius = params.get_input<float>("Radius");
@@ -69,7 +57,6 @@ NODE_EXECUTION_FUNCTION(blur_2d)
     // TODO: Dispatch separable Gaussian blur compute shader
     // Placeholder: copy input to output
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     command_list->open();
     command_list->copyTexture(

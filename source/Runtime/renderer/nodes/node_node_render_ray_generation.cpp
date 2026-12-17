@@ -8,7 +8,6 @@
 #include "shaders/utils/view_cb.h"
 #include "utils/cam_to_view_contants.h"
 #include "utils/math.h"
-#include "utils/resource_cleaner.hpp"
 
 NODE_DEF_OPEN_SCOPE
 
@@ -20,27 +19,17 @@ struct RaygenStorage {
 
     PlanarViewConstants view_constants;
 
+    ProgramHandle program;
+    BufferHandle view_cb;
+    BufferHandle camera_cb;
+    nvrhi::BufferHandle ray_buffer;
+    nvrhi::BufferHandle pixel_target_buffer;
+    nvrhi::TextureHandle bound_seeds;
     std::unique_ptr<ProgramVars> cached_program_vars;
     std::unique_ptr<ComputeContext> cached_compute_context;
 
     bool cached_scatter_rays = false;
-    ProgramHandle cached_program;
-
-    // Trantient data
-    nvrhi::BufferHandle ray_buffer;
-    nvrhi::BufferHandle pixel_target_buffer;
-
     GfVec2i image_size = GfVec2i(-1, -1);
-
-    ResourceAllocator* rc = nullptr;
-
-    ~RaygenStorage()
-    {
-        if (cached_program) {
-            rc->destroy(cached_program);
-            cached_program = nullptr;
-        }
-    }
 };
 
 NODE_DECLARATION_FUNCTION(node_render_ray_generation)
@@ -58,12 +47,11 @@ NODE_EXECUTION_FUNCTION(node_render_ray_generation)
 {
     auto& g = params.get_global_payload<RenderGlobalPayload&>();
     auto& storage = params.get_storage<RaygenStorage&>();
-    storage.rc = &resource_allocator;
 
     bool scatter_rays = params.get_input<bool>("Scatter Rays");
-    if (scatter_rays != storage.cached_scatter_rays ||
-        !storage.cached_program) {
-        storage.cached_scatter_rays = scatter_rays;
+    const bool shader_changed =
+        scatter_rays != storage.cached_scatter_rays || !storage.program;
+    if (shader_changed) {
         g.reset_accumulation = true;
 
         // Prepare the shader using reflection
@@ -79,11 +67,12 @@ NODE_EXECUTION_FUNCTION(node_render_ray_generation)
 
         cs_program_desc.define(macro_defines);
 
-        if (storage.cached_program)
-            resource_allocator.destroy(storage.cached_program);
-
-        storage.cached_program = resource_allocator.create(cs_program_desc);
-        CHECK_PROGRAM_ERROR(storage.cached_program);
+        auto program = resource_allocator.create(cs_program_desc);
+        CHECK_PROGRAM_ERROR(program);
+        storage.cached_compute_context.reset();
+        storage.cached_program_vars.reset();
+        storage.program = std::move(program);
+        storage.cached_scatter_rays = scatter_rays;
     }
 
     Hd_RUZINO_Camera* free_camera = get_free_camera(params);
@@ -114,7 +103,10 @@ NODE_EXECUTION_FUNCTION(node_render_ray_generation)
         camera_param_changed = true;
     }
 
-    bool any_change = view_changed || size_changed || camera_param_changed;
+    auto random_seeds = params.get_input<nvrhi::TextureHandle>("random seeds");
+    bool any_change = view_changed || size_changed || camera_param_changed ||
+                      shader_changed || storage.bound_seeds != random_seeds ||
+                      !storage.cached_compute_context;
 
     if (any_change) {
         g.reset_accumulation = true;
@@ -122,35 +114,36 @@ NODE_EXECUTION_FUNCTION(node_render_ray_generation)
 
     if (size_changed || !storage.ray_buffer)
         storage.ray_buffer = create_buffer<RayInfo>(
-            params, image_size[0] * image_size[1], false, true);
+            params, image_size[0] * image_size[1], false, true, false,
+            OutputLifetime::Persistent);
 
     if (size_changed || !storage.pixel_target_buffer)
         storage.pixel_target_buffer = create_buffer<GfVec2i>(
-            params, image_size[0] * image_size[1], false, true);
+            params, image_size[0] * image_size[1], false, true, false,
+            OutputLifetime::Persistent);
 
     if (any_change) {
-        auto random_seeds =
-            params.get_input<nvrhi::TextureHandle>("random seeds");
-        auto constant_buffer = get_free_camera_planarview_cb(params);
-        MARK_DESTROY_NVRHI_RESOURCE(constant_buffer);
-
+        storage.cached_compute_context.reset();
+        storage.cached_program_vars.reset();
+        storage.bound_seeds = random_seeds;
+        storage.view_cb = create_constant_buffer(
+            params, view_constants, OutputLifetime::Persistent);
         storage.cached_program_vars = std::make_unique<ProgramVars>(
-            resource_allocator, storage.cached_program);
+            resource_allocator, storage.program);
 
         ProgramVars& program_vars = *storage.cached_program_vars;
         program_vars["rays"] = storage.ray_buffer;
         program_vars["random_seeds"] = random_seeds;
         program_vars["pixel_targets"] = storage.pixel_target_buffer;
-        program_vars["viewConstant"] = constant_buffer;
+        program_vars["viewConstant"] = storage.view_cb;
 
         CameraParameters camera_params;
         camera_params.aperture = aperture;
         camera_params.focusDistance = focus_distance;
 
-        auto camera_param_cb = create_constant_buffer(params, camera_params);
-        MARK_DESTROY_NVRHI_RESOURCE(camera_param_cb);
-
-        program_vars["cameraParams"] = camera_param_cb;
+        storage.camera_cb = create_constant_buffer(
+            params, camera_params, OutputLifetime::Persistent);
+        program_vars["cameraParams"] = storage.camera_cb;
 
         program_vars.finish_setting_vars();
 

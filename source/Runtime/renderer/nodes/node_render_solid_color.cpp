@@ -38,7 +38,6 @@ NODE_EXECUTION_FUNCTION(solid_color)
     auto texture = resource_allocator.create(desc);
 
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     command_list->open();
     command_list->clearTextureFloat(

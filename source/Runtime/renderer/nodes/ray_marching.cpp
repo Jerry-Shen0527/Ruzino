@@ -25,11 +25,7 @@ NODE_EXECUTION_FUNCTION(ray_marching)
     program_desc.nvapi_support = true;
 
     auto raytrace_compiled = resource_allocator.create(program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(raytrace_compiled);
     CHECK_PROGRAM_ERROR(raytrace_compiled);
-
-    auto m_CommandList = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(m_CommandList);
 
     auto output =
         create_default_render_target(params, nvrhi::Format::RGBA32_FLOAT);
@@ -41,7 +37,6 @@ NODE_EXECUTION_FUNCTION(ray_marching)
     sampler_desc.addressV = nvrhi::SamplerAddressMode::Wrap;
 
     auto sampler = resource_allocator.create(sampler_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(sampler);
 
     auto random_seeds = params.get_input<nvrhi::BufferHandle>("Random Seeds");
 

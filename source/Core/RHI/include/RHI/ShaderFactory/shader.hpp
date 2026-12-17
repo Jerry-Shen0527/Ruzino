@@ -7,7 +7,8 @@
 #include "shader_reflection.hpp"
 
 namespace Ruzino {
-class ResourceAllocator;
+class RenderResources;
+using ResourceAllocator = RenderResources;
 }
 
 RUZINO_NAMESPACE_OPEN_SCOPE

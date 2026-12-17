@@ -6,27 +6,23 @@
 #include "nvrhi/utils.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
-GPUContext::~GPUContext()
-{
-    resource_allocator_.destroy(commandList_);
-}
+GPUContext::~GPUContext() = default;
 
 GPUContext::GPUContext(ResourceAllocator& resource_allocator, ProgramVars& vars)
     : resource_allocator_(resource_allocator),
-      vars_(vars)
+      vars_(vars),
+      commandList_(resource_allocator)
 {
-    commandList_ = resource_allocator_.create(nvrhi::CommandListDesc{});
 }
 
 void GPUContext::begin()
 {
-    commandList_->open();
+    commandList_.open();
 }
 
 void GPUContext::finish()
 {
-    commandList_->close();
-    resource_allocator_.device->executeCommandList(commandList_);
+    commandList_.submit(resource_allocator_.device);
 }
 
 void GPUContext::set_resource_state(

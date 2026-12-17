@@ -75,7 +75,6 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
     out_desc.isUAV = true;
     out_desc.debugName = "DeferredLitColor";
     auto output = resource_allocator.create(out_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(output);
 
     // --- Compile compute shader ---
     std::string error_string;
@@ -86,7 +85,6 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
         "deferred_direct_lighting.cs.slang",
         reflection,
         error_string);
-    MARK_DESTROY_NVRHI_RESOURCE(cs_shader);
     if (!cs_shader || !error_string.empty()) {
         spdlog::error(
             "deferred_direct_lighting CS compile failed: {}", error_string);
@@ -96,22 +94,18 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
     nvrhi::BindingLayoutDescVector layout_descs =
         reflection.get_binding_layout_descs();
     auto binding_layout = resource_allocator.create(layout_descs[0]);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_layout);
 
     nvrhi::ComputePipelineDesc pipeline_desc;
     pipeline_desc.CS = cs_shader;
     pipeline_desc.bindingLayouts = { binding_layout };
     auto compute_pipeline = resource_allocator.create(pipeline_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(compute_pipeline);
 
     // --- View + per-pass constants ---
     auto view_cb = get_free_camera_planarview_cb(params);
-    MARK_DESTROY_NVRHI_RESOURCE(view_cb);
 
     uint32_t lightCount = instance_collection->scene_lights.flush();
     DeferredLightingConstants constants{ lightCount, 0, 0, 0 };
     auto constants_cb = create_constant_buffer(params, constants);
-    MARK_DESTROY_NVRHI_RESOURCE(constants_cb);
 
     // --- Material-type LUT ---
     const size_t lut_capacity =
@@ -136,7 +130,6 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
     lut_desc.keepInitialState = true;
     lut_desc.cpuAccess = nvrhi::CpuAccessMode::Write;
     auto material_type_lut = resource_allocator.create(lut_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(material_type_lut);
     {
         auto mapped = resource_allocator.device->mapBuffer(
             material_type_lut, nvrhi::CpuAccessMode::Write);
@@ -176,11 +169,9 @@ NODE_EXECUTION_FUNCTION(deferred_direct_lighting)
     };
     auto binding_set =
         resource_allocator.create(binding_set_desc, binding_layout);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_set);
 
     // --- Dispatch ---
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     command_list->open();
     // Transition G-Buffer textures out of their RenderTarget state (left by the

@@ -16,7 +16,6 @@ NODE_DECLARATION_FUNCTION(rng_texture)
 
 NODE_EXECUTION_FUNCTION(rng_texture)
 {
-    Hd_RUZINO_Camera* free_camera = get_free_camera(params);
     auto size = get_size(params);
 
     nvrhi::TextureDesc output_desc;
@@ -32,8 +31,11 @@ NODE_EXECUTION_FUNCTION(rng_texture)
     bool first_attempt = stored_rng.random_number == nullptr ||
                          output_desc != stored_rng.random_number->getDesc();
     if (first_attempt) {
-        resource_allocator.destroy(stored_rng.random_number);
-        stored_rng.random_number = resource_allocator.create(output_desc);
+        auto texture = resource_allocator.device->createTexture(output_desc);
+        if (!texture) {
+            params.set_error("Failed to allocate random number texture");
+            return false;
+        }
 
         std::string error_string;
 
@@ -70,7 +72,7 @@ NODE_EXECUTION_FUNCTION(rng_texture)
         auto command_list = resource_allocator.create(CommandListDesc{});
 
         BindingSetDesc binding_set_desc = {
-            { nvrhi::BindingSetItem::Texture_UAV(0, stored_rng.random_number) }
+            { nvrhi::BindingSetItem::Texture_UAV(0, texture) }
         };
 
         auto binding_set_0 =
@@ -84,20 +86,13 @@ NODE_EXECUTION_FUNCTION(rng_texture)
 
         command_list->setComputeState(compute_state);
 
-        auto texture_info = stored_rng.random_number->getDesc();
+        auto texture_info = texture->getDesc();
         command_list->dispatch(
             div_ceil(texture_info.width, 16),
             div_ceil(texture_info.height, 16));
         command_list->close();
         resource_allocator.device->executeCommandList(command_list);
-
-        resource_allocator.destroy(compute_shader);
-        for (int i = 0; i < binding_layouts.size(); ++i) {
-            resource_allocator.destroy(binding_layouts[0]);
-        }
-        resource_allocator.destroy(binding_set_0);
-        resource_allocator.destroy(compute_pipeline);
-        resource_allocator.destroy(command_list);
+        stored_rng.random_number = std::move(texture);
     }
 
     params.set_output("Random Number", stored_rng.random_number);

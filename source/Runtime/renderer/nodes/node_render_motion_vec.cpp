@@ -43,31 +43,25 @@ NODE_EXECUTION_FUNCTION(motion_vec)
         error_string);
     nvrhi::BindingLayoutDescVector binding_layout_desc_vec =
         reflection.get_binding_layout_descs();
-    MARK_DESTROY_NVRHI_RESOURCE(compute_shader);
 
     if (!error_string.empty()) {
-        resource_allocator.destroy(output);
         spdlog::warn(error_string.c_str());
         return false;
     }
 
     auto binding_layout = resource_allocator.create(binding_layout_desc_vec[0]);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_layout);
 
     ComputePipelineDesc pipeline_desc;
     pipeline_desc.CS = compute_shader;
     pipeline_desc.bindingLayouts = { binding_layout };
     auto compute_pipeline = resource_allocator.create(pipeline_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(compute_pipeline);
 
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     auto samplerDesc =
         nvrhi::SamplerDesc().setAllFilters(false).setAllAddressModes(
             nvrhi::SamplerAddressMode::Clamp);
     auto point_sampler = resource_allocator.create(samplerDesc);
-    MARK_DESTROY_NVRHI_RESOURCE(point_sampler);
 
     auto cb_desc = BufferDesc()
                        .setIsConstantBuffer(true)
@@ -75,7 +69,6 @@ NODE_EXECUTION_FUNCTION(motion_vec)
                        .setCpuAccess(nvrhi::CpuAccessMode::Write);
 
     auto frame_constants = resource_allocator.create(cb_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(frame_constants);
 
     BindingSetDesc binding_set_desc;
     binding_set_desc.bindings = {
@@ -86,7 +79,6 @@ NODE_EXECUTION_FUNCTION(motion_vec)
     };
     auto binding_set =
         resource_allocator.create(binding_set_desc, binding_layout.Get());
-    MARK_DESTROY_NVRHI_RESOURCE(binding_set);
 
     FrameConstants cpu_frame_constants;
     cpu_frame_constants.PrevProjViewMatrix = prev_camera.PrevProjViewMatrix;

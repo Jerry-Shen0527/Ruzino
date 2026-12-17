@@ -46,7 +46,6 @@ NODE_EXECUTION_FUNCTION(rasterize)
         .define(macros);
 
     ProgramHandle vs_program = resource_allocator.create(vs_program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(vs_program);
     CHECK_PROGRAM_ERROR(vs_program);
 
     ProgramDesc ps_program_desc;
@@ -56,11 +55,9 @@ NODE_EXECUTION_FUNCTION(rasterize)
         .define(macros);
 
     ProgramHandle ps_program = resource_allocator.create(ps_program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(ps_program);
     CHECK_PROGRAM_ERROR(ps_program);
 
     auto view_cb = get_free_camera_planarview_cb(params);
-    MARK_DESTROY_NVRHI_RESOURCE(view_cb);
 
     auto output_position =
         create_default_render_target(params, nvrhi::Format::RGBA32_FLOAT);
@@ -122,15 +119,14 @@ NODE_EXECUTION_FUNCTION(rasterize)
         lut_desc.initialState = nvrhi::ResourceStates::ShaderResource;
         lut_desc.debugName = "rasterize_materialTypeLUT";
         lut_desc.keepInitialState = true;
-        if (storage.materialTypeLUT)
-            resource_allocator.destroy(storage.materialTypeLUT);
-        storage.materialTypeLUT = resource_allocator.create(lut_desc);
+        // The LUT lives across frames. Let its handle own the allocation
+        // directly so teardown also releases the final cached table.
+        storage.materialTypeLUT = resource_allocator.device->createBuffer(lut_desc);
 
         // Upload via a command-list writeBuffer (the mapBuffer(Write) path left
         // the GPU reading zeros — a D3D12 upload-heap/visibility issue). This
         // mirrors how geometry/material data is uploaded elsewhere.
         auto lut_cl = resource_allocator.create(CommandListDesc{});
-        MARK_DESTROY_NVRHI_RESOURCE(lut_cl);
         lut_cl->open();
         lut_cl->writeBuffer(
             storage.materialTypeLUT,
@@ -174,7 +170,6 @@ NODE_EXECUTION_FUNCTION(rasterize)
     base_cb_desc.keepInitialState = true;
     base_cb_desc.debugName = "InstanceBaseCB";
     auto instance_base_cb = resource_allocator.create(base_cb_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(instance_base_cb);
     program_vars["g_InstanceBase"] = instance_base_cb;
 
     program_vars["instanceDescBuffer"] =
@@ -288,6 +283,9 @@ NODE_EXECUTION_FUNCTION(rasterize)
         InstanceBaseCB base_value{ base, 0u, 0u, 0u };
         context.write_buffer(
             instance_base_cb, &base_value, sizeof(InstanceBaseCB));
+        // The binding set is unchanged across draws. A cached graphics
+        // state cannot infer the transition back from CopyDest.
+        context.set_resource_state(instance_base_cb, ResourceStates::ConstantBuffer);
         context.draw_indirect(
             state, program_vars, device_buffer, 1, uint32_t(i) * 16u);
     }

@@ -60,11 +60,7 @@ NODE_EXECUTION_FUNCTION(material_eval_sample_pdf)
     }
 
     auto raytrace_compiled = resource_allocator.create(program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(raytrace_compiled);
     CHECK_PROGRAM_ERROR(raytrace_compiled);
-
-    auto m_CommandList = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(m_CommandList);
 
     // 0. Get the 'HitObjectInfos'
 
@@ -111,7 +107,6 @@ NODE_EXECUTION_FUNCTION(material_eval_sample_pdf)
     sampler_desc.addressV = nvrhi::SamplerAddressMode::Wrap;
 
     auto sampler = resource_allocator.create(sampler_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(sampler);
 
     ProgramVars program_vars(resource_allocator, raytrace_compiled);
     program_vars["SceneBVH"] = params.get_global_payload<RenderGlobalPayload&>()
@@ -128,18 +123,14 @@ NODE_EXECUTION_FUNCTION(material_eval_sample_pdf)
 
     auto env_prefilter_data = EnvironmentPrefilterData{};
     auto env_prefilter_cb = create_constant_buffer(params, env_prefilter_data);
-    MARK_DESTROY_NVRHI_RESOURCE(env_prefilter_cb);
     program_vars["u_envPrefilterData"] = env_prefilter_cb;
 
     auto u_envRadiance = create_empty_texture(params, { 4, 4 });
     auto u_envIrradiance = create_empty_texture(params, { 4, 4 });
-    MARK_DESTROY_NVRHI_RESOURCE(u_envRadiance);
-    MARK_DESTROY_NVRHI_RESOURCE(u_envIrradiance);
     program_vars["u_envRadiance"] = u_envRadiance;
     program_vars["u_envIrradiance"] = u_envIrradiance;
 
     auto refraction_twosided = create_constant_buffer(params, 0u);
-    MARK_DESTROY_NVRHI_RESOURCE(refraction_twosided);
     program_vars["u_refractionTwoSided"] = refraction_twosided;
 
     program_vars["u_envRadiance_sampler"] = sampler;

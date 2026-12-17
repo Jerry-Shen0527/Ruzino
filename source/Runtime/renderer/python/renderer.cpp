@@ -124,11 +124,12 @@ class HydraRenderer {
             throw std::runtime_error("No camera found in USD stage");
         }
 
-        // Setup camera
-        auto gf_camera = camera_.GetCamera(pxr::UsdTimeCode::Default());
-        auto frustum = gf_camera.GetFrustum();
-        engine_->SetCameraState(
-            frustum.ComputeViewMatrix(), frustum.ComputeProjectionMatrix());
+        // SetFreeCameraMatrices can return before selecting a camera when
+        // the authored matrices equal Hydra's defaults (e.g. sky-only USD).
+        // Keep a valid scene camera in that case. An explicit matrix change
+        // still selects the free camera as before.
+        engine_->SetCameraPath(camera_.GetPath());
+        sync_camera(pxr::UsdTimeCode::Default());
 
         // Set AOV
         engine_->SetRendererAov(pxr::HdAovTokens->color);
@@ -149,6 +150,34 @@ class HydraRenderer {
             *static_cast<const std::shared_ptr<NodeSystem>*>(ptr);
         return node_system_ptr
             .get();  // Return raw pointer for cross-module compatibility
+    }
+
+    nb::dict get_resource_stats()
+    {
+        auto* executor = get_node_system()->get_node_tree_executor();
+        const auto stats = executor->get_global_payload<RenderGlobalPayload&>()
+                               .resource_allocator.stats();
+        auto pool = [](const PoolStats& s) {
+            nb::dict result;
+            result["active"] = s.active;
+            result["idle"] = s.idle;
+            result["idle_bytes"] = s.idle_bytes;
+            result["hits"] = s.hits;
+            result["misses"] = s.misses;
+            result["evictions"] = s.evictions;
+            return result;
+        };
+        nb::dict bindings;
+        bindings["entries"] = stats.bindings.entries;
+        bindings["hits"] = stats.bindings.hits;
+        bindings["misses"] = stats.bindings.misses;
+        bindings["evictions"] = stats.bindings.evictions;
+        nb::dict result;
+        result["bindings"] = bindings;
+        result["textures"] = pool(stats.textures);
+        result["buffers"] = pool(stats.buffers);
+        result["commands"] = pool(stats.commands);
+        return result;
     }
 
     // Request that the next render() resets the path-tracer accumulation
@@ -328,6 +357,7 @@ class HydraRenderer {
         params.enableSceneMaterials = true;
         params.showRender = true;
         params.frame = pxr::UsdTimeCode(time_code);
+        sync_camera(params.frame);
         params.drawMode = pxr::UsdImagingGLDrawMode::DRAW_SHADED_SMOOTH;
         params.colorCorrectionMode = pxr::HdxColorCorrectionTokens->disabled;
         params.clearColor = pxr::GfVec4f(0.2f, 0.2f, 0.2f, 1.0f);
@@ -504,6 +534,25 @@ class HydraRenderer {
     }
 
    private:
+    // SetCameraState creates a free camera in the imaging engine. It does
+    // not follow our USD camera when Render advances the stage time.
+    void sync_camera(pxr::UsdTimeCode time)
+    {
+        if (!camera_)
+            return;
+        auto frustum = camera_.GetCamera(time).GetFrustum();
+        auto view = frustum.ComputeViewMatrix();
+        auto projection = frustum.ComputeProjectionMatrix();
+        if (view != view_ || projection != projection_) {
+            engine_->SetCameraState(view, projection);
+            view_ = view;
+            projection_ = projection;
+        }
+    }
+
+    pxr::GfMatrix4d view_{ 0.0 };
+    pxr::GfMatrix4d projection_{ 0.0 };
+
     // Release the event query, engine, and Hgi before dropping the device
     // reference, including when construction fails partway through.
     RendererRhi rhi_;
@@ -538,6 +587,10 @@ NB_MODULE(hd_RUZINO_py, m)
             &HydraRenderer::get_node_system,
             nb::rv_policy::reference,
             "Get the NodeSystem from the Hydra render delegate")
+        .def(
+            "get_resource_stats",
+            &HydraRenderer::get_resource_stats,
+            "Snapshot of render graph pool occupancy and cache counters")
         .def(
             "render",
             static_cast<void (HydraRenderer::*)()>(&HydraRenderer::render),

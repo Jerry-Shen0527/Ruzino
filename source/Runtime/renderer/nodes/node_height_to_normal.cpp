@@ -14,17 +14,6 @@ struct HeightToNormalStorage {
     pxr::GfVec2i image_size = pxr::GfVec2i(-1, -1);
 
     ProgramHandle cached_program;
-    std::unique_ptr<ProgramVars> cached_program_vars;
-    std::unique_ptr<ComputeContext> cached_compute_context;
-
-    ResourceAllocator* rc = nullptr;
-
-    ~HeightToNormalStorage()
-    {
-        if (rc && cached_program) {
-            rc->destroy(cached_program);
-        }
-    }
 };
 
 NODE_DECLARATION_FUNCTION(height_to_normal)
@@ -38,7 +27,6 @@ NODE_DECLARATION_FUNCTION(height_to_normal)
 NODE_EXECUTION_FUNCTION(height_to_normal)
 {
     auto& storage = params.get_storage<HeightToNormalStorage&>();
-    storage.rc = &(resource_allocator);
 
     auto height_map = params.get_input<nvrhi::TextureHandle>("Height Map");
     float strength = params.get_input<float>("Strength");
@@ -78,7 +66,6 @@ NODE_EXECUTION_FUNCTION(height_to_normal)
     // TODO: Create and dispatch compute shader for Sobel-operator-based normal computation
     // Placeholder: fill with flat up-facing normals
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     command_list->open();
 

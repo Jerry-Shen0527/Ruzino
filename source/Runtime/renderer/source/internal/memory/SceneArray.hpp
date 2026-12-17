@@ -344,7 +344,6 @@ void SceneArray<T, kDenseOutput>::upload_locked()
 {
     if (!command_list_) {
         nvrhi::CommandListParameters cmd_desc;
-        cmd_desc.enableImmediateExecution = false;
         cmd_desc.queueType = nvrhi::CommandQueue::Copy;
         command_list_ = RHI::get_device()->createCommandList(cmd_desc);
     }
@@ -512,7 +511,6 @@ std::vector<T> SceneArray<T, kDenseOutput>::get_dense_content()
 
     if (!command_list_) {
         nvrhi::CommandListParameters cmd_desc;
-        cmd_desc.enableImmediateExecution = false;
         cmd_desc.queueType = nvrhi::CommandQueue::Copy;
         command_list_ = device->createCommandList(cmd_desc);
     }

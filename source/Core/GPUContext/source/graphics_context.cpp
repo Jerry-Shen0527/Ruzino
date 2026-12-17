@@ -34,13 +34,7 @@ GraphicsContext::GraphicsContext(
     }
 }
 
-GraphicsContext::~GraphicsContext()
-{
-    resource_allocator_.destroy(framebuffer_);
-    resource_allocator_.destroy(graphics_pipeline);
-    resource_allocator_.destroy(vs_shader);
-    resource_allocator_.destroy(ps_shader);
-}
+GraphicsContext::~GraphicsContext() = default;
 
 GraphicsContext& GraphicsContext::set_render_target(
     unsigned i,
@@ -170,11 +164,6 @@ void GraphicsContext::draw_indexed_indirect(
 
 GraphicsContext& GraphicsContext::finish_setting_frame_buffer()
 {
-    if (framebuffer_) {
-        resource_allocator_.destroy(framebuffer_);
-        framebuffer_ = nullptr;
-    }
-
     framebuffer_ = resource_allocator_.create(framebuffer_desc_);
 
     return *this;
@@ -237,7 +226,7 @@ GraphicsContext& GraphicsContext::add_vertex_buffer_desc(
 GraphicsContext& GraphicsContext::finish_setting_pso()
 {
     input_layout = resource_allocator_.device->createInputLayout(
-        vertex_attributes_.data(), vertex_attributes_.size(), vs_shader);
+        vertex_attributes_.data(), vertex_attributes_.size());
 
     pipeline_desc.inputLayout = input_layout;
 
@@ -269,7 +258,7 @@ GraphicsContext& GraphicsContext::finish_setting_pso()
 
 void GraphicsContext::begin()
 {
-    commandList_->open();
+    GPUContext::begin();
     commandList_->clearDepthStencilTexture(
         framebuffer_desc_.depthAttachment.texture, {}, true, 1.0f, false, 0);
 

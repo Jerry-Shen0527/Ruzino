@@ -63,7 +63,7 @@ RenderGlobalPayload::RenderGlobalPayload(
       shader_factory(&resource_allocator)
 {
     configure_renderer_shader_paths(shader_factory);
-    resource_allocator.device = RHI::get_device();
+    resource_allocator.set_device(nvrhi_device);
     resource_allocator.shader_factory = &shader_factory;
 }
 
@@ -77,7 +77,7 @@ RenderGlobalPayload::RenderGlobalPayload(const RenderGlobalPayload& rhs)
 {
     configure_renderer_shader_paths(shader_factory);
 
-    resource_allocator.device = nvrhi_device;
+    resource_allocator.set_device(nvrhi_device);
     resource_allocator.shader_factory = &shader_factory;
 }
 
@@ -93,7 +93,7 @@ RenderGlobalPayload& RenderGlobalPayload::operator=(
 
     configure_renderer_shader_paths(shader_factory);
 
-    resource_allocator.device = nvrhi_device;
+    resource_allocator.set_device(nvrhi_device);
     resource_allocator.shader_factory = &shader_factory;
     return *this;
 }

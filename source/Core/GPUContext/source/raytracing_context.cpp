@@ -10,24 +10,7 @@ RaytracingContext::RaytracingContext(ResourceAllocator& r, ProgramVars& vars)
     program = vars.get_programs()[0];
 }
 
-RaytracingContext::~RaytracingContext()
-{
-    resource_allocator_.destroy(ray_generation_shader);
-    for (auto& hitgroup : hit_group_shaders) {
-        resource_allocator_.destroy(std::get<0>(hitgroup));
-        resource_allocator_.destroy(std::get<1>(hitgroup));
-        resource_allocator_.destroy(std::get<2>(hitgroup));
-    }
-    for (auto& callable : callable_shaders) {
-        resource_allocator_.destroy(callable);
-    }
-    for (auto& miss : miss_shaders) {
-        resource_allocator_.destroy(miss);
-    }
-    resource_allocator_.destroy(raytracing_pipeline);
-    resource_allocator_.destroy(sbt);
-    resource_allocator_.destroy(program);
-}
+RaytracingContext::~RaytracingContext() = default;
 
 void RaytracingContext::begin()
 {
@@ -147,28 +130,13 @@ void RaytracingContext::finish_announcing_shader_names()
 {
     auto desc = describe_pipeline();
     if (!desc.shaders.empty()) {
-        resource_allocator_.destroy(raytracing_pipeline);
         set_pipeline(resource_allocator_.create(desc));
     }
 }
 
 nvrhi::rt::PipelineDesc RaytracingContext::describe_pipeline()
 {
-    // prepare the shaders
-    resource_allocator_.destroy(ray_generation_shader);
-    for (auto& hitgroup : hit_group_shaders) {
-        resource_allocator_.destroy(std::get<0>(hitgroup));
-        resource_allocator_.destroy(std::get<1>(hitgroup));
-        resource_allocator_.destroy(std::get<2>(hitgroup));
-    }
-    for (auto& callable : callable_shaders) {
-        resource_allocator_.destroy(callable);
-    }
-
-    for (auto& miss : miss_shaders) {
-        resource_allocator_.destroy(miss);
-    }
-
+    ray_generation_shader = nullptr;
     hit_group_shaders.clear();
     callable_shaders.clear();
     miss_shaders.clear();
@@ -292,6 +260,9 @@ nvrhi::rt::PipelineDesc RaytracingContext::describe_pipeline()
 
     // create the pipeline
     nvrhi::rt::PipelineDesc pipeline_desc;
+    // NVRHI gates this opt-in on device support. The NVAPI backend
+    // enables micromaps during device initialization.
+    pipeline_desc.setAllowOpacityMicromaps(true);
     // CallableData size calculation:
     // - Basic fields: ~80 bytes
     // - VertexInfo: ~112 bytes

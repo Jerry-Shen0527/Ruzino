@@ -45,6 +45,7 @@ SOFTWARE.
 */
 
 #include "imgui_renderer.h"
+#include "RHI/interaction_trace.hpp"
 
 #include "GUI/api.h"
 RUZINO_NAMESPACE_OPEN_SCOPE
@@ -284,8 +285,7 @@ bool ImGui_Renderer::KeyboardCharInput(unsigned int unicode, int mods)
 bool ImGui_Renderer::MousePosUpdate(double xpos, double ypos)
 {
     auto& io = ImGui::GetIO();
-    io.MousePos.x = float(xpos);
-    io.MousePos.y = float(ypos);
+    io.AddMousePosEvent(float(xpos), float(ypos));
 
     return io.WantCaptureMouse;
 }
@@ -293,7 +293,7 @@ bool ImGui_Renderer::MousePosUpdate(double xpos, double ypos)
 bool ImGui_Renderer::MouseScrollUpdate(double xoffset, double yoffset)
 {
     auto& io = ImGui::GetIO();
-    io.MouseWheel += float(yoffset);
+    io.AddMouseWheelEvent(float(xoffset), float(yoffset));
 
     return io.WantCaptureMouse;
 }
@@ -302,38 +302,10 @@ bool ImGui_Renderer::MouseButtonUpdate(int button, int action, int mods)
 {
     auto& io = ImGui::GetIO();
 
-    bool buttonIsDown;
-    int buttonIndex;
-
-    if (action == GLFW_PRESS || action == GLFW_REPEAT) {
-        buttonIsDown = true;
+    if (button < 0 || button >= ImGuiMouseButton_COUNT) {
+        return false;
     }
-    else {
-        buttonIsDown = false;
-    }
-
-    switch (button) {
-        case GLFW_MOUSE_BUTTON_LEFT: buttonIndex = 0; break;
-
-        case GLFW_MOUSE_BUTTON_RIGHT: buttonIndex = 1; break;
-
-        case GLFW_MOUSE_BUTTON_MIDDLE: buttonIndex = 2; break;
-
-        default: return false;  // unhandled button
-    }
-
-    // update our internal state tracking for this mouse button
-    mouseDown[buttonIndex] = buttonIsDown;
-
-    if (buttonIsDown) {
-        // update ImGui state immediately
-        io.MouseDown[buttonIndex] = true;
-    }
-    else {
-        // for mouse up events, ImGui state is only updated after the next frame
-        // this ensures that short clicks are not missed
-    }
-
+    io.AddMouseButtonEvent(button, action != GLFW_RELEASE);
     return io.WantCaptureMouse;
 }
 
@@ -365,16 +337,10 @@ void ImGui_Renderer::Render(nvrhi::IFramebuffer* framebuffer)
 
     buildUI();
 
+    ui_trace::Scope draw_time("ui.submit");
     ImGui::Render();
     imgui_nvrhi->render(framebuffer);
 
-    // reconcile mouse button states
-    auto& io = ImGui::GetIO();
-    for (size_t i = 0; i < mouseDown.size(); i++) {
-        if (io.MouseDown[i] == true && mouseDown[i] == false) {
-            io.MouseDown[i] = false;
-        }
-    }
 }
 
 void ImGui_Renderer::BackBufferResizing()

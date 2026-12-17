@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include "nvrhi/nvrhi.h"
 #include "nvrhi_patch.hpp"
 
@@ -8,7 +9,7 @@ inline bool operator==(
     const CommandListParameters& lhs,
     const CommandListParameters& rhs)
 {
-    return lhs.enableImmediateExecution == rhs.enableImmediateExecution &&
+    return lhs.lifetimeTracker == rhs.lifetimeTracker &&
            lhs.uploadChunkSize == rhs.uploadChunkSize &&
            lhs.scratchChunkSize == rhs.scratchChunkSize &&
            lhs.scratchMaxMemory == rhs.scratchMaxMemory &&
@@ -46,6 +47,8 @@ inline bool operator==(const TextureDesc& lhs, const TextureDesc& rhs)
            lhs.sampleCount == rhs.sampleCount &&
            lhs.sampleQuality == rhs.sampleQuality && lhs.format == rhs.format &&
            lhs.dimension == rhs.dimension &&
+           lhs.defaultComponentMapping == rhs.defaultComponentMapping &&
+           lhs.isTiled == rhs.isTiled &&
            lhs.isShaderResource == rhs.isShaderResource &&
            lhs.isRenderTarget == rhs.isRenderTarget && lhs.isUAV == rhs.isUAV &&
            lhs.isTypeless == rhs.isTypeless &&
@@ -272,7 +275,10 @@ inline bool operator==(const RasterState& lhs, const RasterState& rhs)
            lhs.programmableSamplePositionsEnable ==
                rhs.programmableSamplePositionsEnable &&
            lhs.conservativeRasterEnable == rhs.conservativeRasterEnable &&
-           lhs.quadFillEnable == rhs.quadFillEnable;
+           lhs.quadFillEnable == rhs.quadFillEnable &&
+           (!lhs.programmableSamplePositionsEnable ||
+            (std::ranges::equal(lhs.samplePositionsX, rhs.samplePositionsX) &&
+             std::ranges::equal(lhs.samplePositionsY, rhs.samplePositionsY)));
 }
 
 inline bool operator!=(const RasterState& lhs, const RasterState& rhs)
@@ -303,6 +309,8 @@ inline bool operator==(
     const GraphicsPipelineDesc& lhs,
     const GraphicsPipelineDesc& rhs)
 {
+    if (bool(lhs.inputLayout) != bool(rhs.inputLayout))
+        return false;
     if (lhs.inputLayout != nullptr && rhs.inputLayout != nullptr) {
         if (lhs.inputLayout->getNumAttributes() !=
             rhs.inputLayout->getNumAttributes()) {
@@ -375,7 +383,9 @@ namespace rt {
                lhs.maxPayloadSize == rhs.maxPayloadSize &&
                lhs.maxAttributeSize == rhs.maxAttributeSize &&
                lhs.maxRecursionDepth == rhs.maxRecursionDepth &&
-               lhs.hlslExtensionsUAV == rhs.hlslExtensionsUAV;
+               lhs.hlslExtensionsUAV == rhs.hlslExtensionsUAV &&
+               lhs.allowOpacityMicromaps == rhs.allowOpacityMicromaps &&
+               lhs.allowClusters == rhs.allowClusters;
     }
 
     inline bool operator!=(const PipelineDesc& lhs, const PipelineDesc& rhs)

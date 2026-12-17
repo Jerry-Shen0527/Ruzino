@@ -58,12 +58,10 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
     output_desc.format = nvrhi::Format::SRGBA8_UNORM;
     output_desc.isRenderTarget = true;
     auto output = resource_allocator.create(output_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(output);
 
     auto& blit_parameters = params.get_storage<BlitParameters&>();
 
     auto commandList = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(commandList);
 
     assert(commandList);
 
@@ -73,7 +71,6 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
         nvrhi::FramebufferAttachment{ output.Get() });
 
     auto targetFramebuffer = resource_allocator.create(framebuffer_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(targetFramebuffer);
 
     const nvrhi::FramebufferDesc& targetFramebufferDesc =
         targetFramebuffer->getDesc();
@@ -113,7 +110,6 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
         vs_reflection_info,
         error_string,
         macro_defines);
-    MARK_DESTROY_NVRHI_RESOURCE(vertex_shader);
 
     ShaderReflectionInfo ps_reflection_info;
 
@@ -125,7 +121,6 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
         ps_reflection_info,
         error_string,
         macro_defines);
-    MARK_DESTROY_NVRHI_RESOURCE(pixel_shader);
 
     if (!error_string.empty()) {
         spdlog::warn(error_string.c_str());
@@ -139,14 +134,11 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
         nvrhi::SamplerDesc().setAllFilters(false).setAllAddressModes(
             nvrhi::SamplerAddressMode::Clamp);
     auto m_PointClampSampler = resource_allocator.create(samplerDesc);
-    MARK_DESTROY_NVRHI_RESOURCE(m_PointClampSampler);
 
     samplerDesc.setAllFilters(true);
     auto m_LinearClampSampler = resource_allocator.create(samplerDesc);
-    MARK_DESTROY_NVRHI_RESOURCE(m_LinearClampSampler);
 
     auto binding_layout = resource_allocator.create(binding_layout_descs[0]);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_layout);
 
     nvrhi::GraphicsPipelineDesc psoDesc;
     psoDesc.bindingLayouts = { binding_layout };
@@ -164,10 +156,8 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
                     .isConstantBuffer = true,
                     .initialState = nvrhi::ResourceStates::ConstantBuffer,
                     .keepInitialState = true });
-    MARK_DESTROY_NVRHI_RESOURCE(constant_buffer);
 
     auto pso = resource_allocator.create(psoDesc, targetFramebuffer);
-    MARK_DESTROY_NVRHI_RESOURCE(pso);
 
     BindingSetDesc binding_set_desc;
     {
@@ -197,7 +187,6 @@ NODE_EXECUTION_FUNCTION(blit_to_present)
 
     auto sourceBindingSet =
         resource_allocator.create(binding_set_desc, binding_layout.Get());
-    MARK_DESTROY_NVRHI_RESOURCE(sourceBindingSet);
 
     nvrhi::GraphicsState state;
     state.pipeline = pso;

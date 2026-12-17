@@ -13,7 +13,7 @@ struct CameraState {
 
 NODE_DECLARATION_FUNCTION(taa)
 {
-    b.add_input<nvrhi::TextureHandle>("Previous Frame");
+    b.add_input<nvrhi::TextureHandle>("Previous Frame").optional(true);
     b.add_input<nvrhi::TextureHandle>("Current Frame");
     b.add_input<nvrhi::TextureHandle>("Motion Vector");
 
@@ -22,14 +22,13 @@ NODE_DECLARATION_FUNCTION(taa)
 
 NODE_EXECUTION_FUNCTION(taa)
 {
-    auto previous = params.get_input<TextureHandle>("Previous Frame");
     auto current = params.get_input<TextureHandle>("Current Frame");
-    if (!previous) {
+    auto previous = params.has_input("Previous Frame")
+                        ? params.get_input<TextureHandle>("Previous Frame")
+                        : nullptr;
+    if (!previous || previous->getDesc().width != current->getDesc().width ||
+        previous->getDesc().height != current->getDesc().height)
         previous = current;
-    }
-    else {
-        assert(previous != current);
-    }
 
     auto cam = get_free_camera(params);
 
@@ -47,33 +46,27 @@ NODE_EXECUTION_FUNCTION(taa)
         "TAA.slang",
         reflection,
         error_string);
-    MARK_DESTROY_NVRHI_RESOURCE(compute_shader);
     nvrhi::BindingLayoutDescVector binding_layout_desc_vec =
         reflection.get_binding_layout_descs();
 
     if (!error_string.empty()) {
-        resource_allocator.destroy(output);
         spdlog::warn(error_string.c_str());
         return false;
     }
 
     auto binding_layout = resource_allocator.create(binding_layout_desc_vec[0]);
-    MARK_DESTROY_NVRHI_RESOURCE(binding_layout);
 
     ComputePipelineDesc pipeline_desc;
     pipeline_desc.CS = compute_shader;
     pipeline_desc.bindingLayouts = { binding_layout };
     auto compute_pipeline = resource_allocator.create(pipeline_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(compute_pipeline);
 
     auto command_list = resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(command_list);
 
     auto samplerDesc =
         nvrhi::SamplerDesc().setAllFilters(false).setAllAddressModes(
             nvrhi::SamplerAddressMode::Clamp);
     auto point_sampler = resource_allocator.create(samplerDesc);
-    MARK_DESTROY_NVRHI_RESOURCE(point_sampler);
 
     auto cb_desc = BufferDesc()
                        .setIsConstantBuffer(true)
@@ -81,7 +74,6 @@ NODE_EXECUTION_FUNCTION(taa)
                        .setCpuAccess(nvrhi::CpuAccessMode::Write);
 
     auto frame_constants = resource_allocator.create(cb_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(frame_constants);
 
     BindingSetDesc binding_set_desc;
     binding_set_desc.bindings = {
@@ -94,7 +86,6 @@ NODE_EXECUTION_FUNCTION(taa)
     };
     auto binding_set =
         resource_allocator.create(binding_set_desc, binding_layout.Get());
-    MARK_DESTROY_NVRHI_RESOURCE(binding_set);
 
     FrameConstants cpu_frame_constants;
     cpu_frame_constants.Resolution[0] = texture_info.width;

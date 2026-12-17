@@ -1,9 +1,10 @@
 #pragma once
 
 #include <set>
+#include <vector>
 
+#include "frame_resources.hpp"
 #include "hd_RUZINO/render_global_payload.hpp"
-#include "node_exec_eager_render.hpp"
 #include "nodes/core/node_exec.hpp"
 #include "nodes/core/node_exec_eager.hpp"
 
@@ -11,18 +12,25 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 
 class EagerNodeTreeExecutorRender : public EagerNodeTreeExecutor {
    protected:
-    bool execute_node(NodeTree* tree, Node* node) override;
-
+    void plan_built() override;
     void try_storage() override;
-    void remove_storage(const std::set<std::string>::value_type& key) override;
+    void remove_storage(const std::string& key) override;
 
    public:
-    void execute_tree(NodeTree* tree) override;
+    EagerNodeTreeExecutorRender()
+    {
+        frame_history = true;
+    }
+    ~EagerNodeTreeExecutorRender() override;
+    void execute_observed(NodeTree* tree, const StepObserver& observer) override;
     void finalize(NodeTree* tree) override;
 
-    virtual void reset_allocator();
+    void reset_allocator() override;
 
    private:
+    void execute_frame(NodeTree* tree, const StepObserver& observer);
+    FrameResources<entt::meta_any> frame;
+    std::vector<RenderResources::Pass::ReuseHints> pass_hints;
     ResourceAllocator& resource_allocator()
     {
         return global_payload.cast<RenderGlobalPayload&>().resource_allocator;

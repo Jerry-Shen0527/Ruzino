@@ -7,7 +7,7 @@
 
 #include "api.h"
 #include "nodes/core/node_exec.hpp"
-#include "utils/resource_cleaner.hpp"
+#include "RHI/internal/nvrhi_equality.hpp"
 RUZINO_NAMESPACE_OPEN_SCOPE
 class Hd_RUZINO_Camera;
 HD_RUZINO_API Hd_RUZINO_Camera* get_free_camera(
@@ -27,13 +27,18 @@ HD_RUZINO_API BufferHandle get_free_camera_planarview_cb(
 HD_RUZINO_API BufferHandle
 get_model_buffer(ExeParams& params, const pxr::GfMatrix4f& matrix);
 
+// Pooled outputs are leased to the graph for one execution. A node that
+// reuses a writable output in later frames must keep its own device handle.
+enum class OutputLifetime { Transient, Persistent };
+
 template<typename T>
 inline BufferHandle create_buffer(
     ExeParams& params,
     size_t count,
     bool is_constant_buffer = false,
     bool is_uav_buffer = false,
-    bool isVertexBuffer = false)
+    bool isVertexBuffer = false,
+    OutputLifetime lifetime = OutputLifetime::Transient)
 {
     nvrhi::BufferDesc buffer_desc = nvrhi::BufferDesc();
     buffer_desc.byteSize = count * sizeof(T);
@@ -54,9 +59,9 @@ inline BufferHandle create_buffer(
         buffer_desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     }
 
-    auto buffer = resource_allocator.create(buffer_desc);
-
-    return buffer;
+    if (lifetime == OutputLifetime::Persistent)
+        return resource_allocator.device->createBuffer(buffer_desc);
+    return resource_allocator.create(buffer_desc);
 }
 
 template<typename T>
@@ -65,10 +70,11 @@ inline BufferHandle create_buffer(
     size_t count,
     const T& init_value,
     bool is_constant_buffer = false,
-    bool is_uav_buffer = false)
+    bool is_uav_buffer = false,
+    OutputLifetime lifetime = OutputLifetime::Transient)
 {
-    auto buffer =
-        create_buffer<T>(params, count, is_constant_buffer, is_uav_buffer);
+    auto buffer = create_buffer<T>(
+        params, count, is_constant_buffer, is_uav_buffer, false, lifetime);
 
     // fill the buffer with default values
     std::vector<T> cpu_data(count, init_value);
@@ -83,9 +89,12 @@ inline BufferHandle create_buffer(
 }
 
 template<typename T>
-inline BufferHandle create_constant_buffer(ExeParams& params, const T& value)
+inline BufferHandle create_constant_buffer(
+    ExeParams& params,
+    const T& value,
+    OutputLifetime lifetime = OutputLifetime::Transient)
 {
-    return create_buffer<T>(params, 1, value, true);
+    return create_buffer<T>(params, 1, value, true, false, lifetime);
 }
 
 template<typename T>
@@ -136,7 +145,8 @@ HD_RUZINO_API unsigned counter_read_out(
 
 HD_RUZINO_API TextureHandle create_default_render_target(
     ExeParams& params,
-    nvrhi::Format format = nvrhi::Format::RGBA16_FLOAT);
+    nvrhi::Format format = nvrhi::Format::RGBA16_FLOAT,
+    OutputLifetime lifetime = OutputLifetime::Transient);
 
 HD_RUZINO_API void initialize_texture(
     ExeParams& params,
@@ -159,7 +169,6 @@ HD_RUZINO_API void shader_error(
 #define CHECK_PROGRAM_ERROR(program)                                 \
     if (!program->get_error_string().empty()) {                      \
         shader_error(#program, program->get_error_string().c_str()); \
-        resource_allocator.destroy(program);                         \
         (program) = nullptr;                                         \
         return false;                                                \
     }

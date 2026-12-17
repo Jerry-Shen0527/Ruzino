@@ -127,7 +127,6 @@ NODE_EXECUTION_FUNCTION(material_brdf_analyzer)
 
     auto program = resource_allocator.create(ray_desc);
     CHECK_PROGRAM_ERROR(program);
-    MARK_DESTROY_NVRHI_RESOURCE(program);
 
     auto create_texture = [&](uint32_t width, uint32_t height) {
         TextureDesc desc;
@@ -144,11 +143,6 @@ NODE_EXECUTION_FUNCTION(material_brdf_analyzer)
     auto sample_output = create_texture(resolution, resolution);
     auto importance_output = create_texture(resolution, resolution);
     auto delta_output = create_texture(2, 1);
-    MARK_DESTROY_NVRHI_RESOURCE(eval_output);
-    MARK_DESTROY_NVRHI_RESOURCE(pdf_output);
-    MARK_DESTROY_NVRHI_RESOURCE(sample_output);
-    MARK_DESTROY_NVRHI_RESOURCE(importance_output);
-    MARK_DESTROY_NVRHI_RESOURCE(delta_output);
 
     auto create_buffer = [&](uint32_t stride, size_t count) {
         BufferDesc desc;
@@ -167,15 +161,11 @@ NODE_EXECUTION_FUNCTION(material_brdf_analyzer)
     auto histogram = create_buffer(
         sizeof(uint32_t),
         2 * (static_cast<size_t>(resolution) * resolution + 1));
-    MARK_DESTROY_NVRHI_RESOURCE(material_params);
-    MARK_DESTROY_NVRHI_RESOURCE(eval_index);
-    MARK_DESTROY_NVRHI_RESOURCE(histogram);
 
     SamplerDesc sampler_desc;
     sampler_desc.addressU = SamplerAddressMode::Wrap;
     sampler_desc.addressV = SamplerAddressMode::Wrap;
     auto sampler = resource_allocator.create(sampler_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(sampler);
 
     AnalysisConstants constants{};
     constants.view_direction = view_direction;
@@ -230,9 +220,6 @@ NODE_EXECUTION_FUNCTION(material_brdf_analyzer)
     auto eval_cb = bind_analysis(eval_vars);
     constants.pass = 2;
     auto sample_cb = bind_analysis(sample_vars);
-    MARK_DESTROY_NVRHI_RESOURCE(resolve_cb);
-    MARK_DESTROY_NVRHI_RESOURCE(eval_cb);
-    MARK_DESTROY_NVRHI_RESOURCE(sample_cb);
 
     RaytracingContext trace(resource_allocator, resolve_vars);
     trace.announce_raygeneration("AnalyzeBRDF");
@@ -258,11 +245,9 @@ NODE_EXECUTION_FUNCTION(material_brdf_analyzer)
     normalize_desc.shaderType = ShaderType::Compute;
     auto normalize_program = resource_allocator.create(normalize_desc);
     CHECK_PROGRAM_ERROR(normalize_program);
-    MARK_DESTROY_NVRHI_RESOURCE(normalize_program);
 
     auto normalize_cb = create_constant_buffer(
         params, std::array<uint32_t, 4>{ resolution, num_samples, 0, 0 });
-    MARK_DESTROY_NVRHI_RESOURCE(normalize_cb);
     ProgramVars normalize_vars(resource_allocator, normalize_program);
     normalize_vars["normalize_params"] = normalize_cb;
     normalize_vars["histogram"] = histogram;

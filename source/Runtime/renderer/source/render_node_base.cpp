@@ -1,6 +1,7 @@
 #include <hd_RUZINO/render_node_base.h>
 #include <nvrhi/nvrhi.h>
 #include <pxr/base/vt/array.h>
+#include <stdexcept>
 
 #include "RHI/ResourceManager/resource_allocator.hpp"
 #include "RHI/internal/resources.hpp"
@@ -21,17 +22,15 @@ Hd_RUZINO_Camera* get_free_camera(
     ExeParams& params,
     const std::string& camera_name)
 {
-    auto& cameras =
-        params.get_global_payload<RenderGlobalPayload&>().get_cameras();
-
-    Hd_RUZINO_Camera* free_camera = nullptr;
-    for (auto camera : cameras) {
-        if (camera->GetId() != SdfPath::EmptyPath()) {
-            free_camera = camera;
-            break;
-        }
+    auto& scene = params.get_global_payload<RenderGlobalPayload&>();
+    for (auto* camera : scene.get_cameras()) {
+        if (!camera || (scene.active_camera && camera != scene.active_camera))
+            continue;
+        const auto size = camera->dataWindow.GetSize();
+        if (size[0] > 0 && size[1] > 0)
+            return camera;
     }
-    return free_camera;
+    throw std::runtime_error("No active render camera with a non-empty viewport");
 }
 
 ResourceAllocator& get_resource_allocator(ExeParams& params)
@@ -99,7 +98,8 @@ unsigned counter_read_out(ExeParams& params, nvrhi::IBuffer* counter)
 
 TextureHandle create_default_render_target(
     ExeParams& params,
-    nvrhi::Format format)
+    nvrhi::Format format,
+    OutputLifetime lifetime)
 {
     auto camera = get_free_camera(params);
     auto size = camera->dataWindow.GetSize();
@@ -116,8 +116,9 @@ TextureHandle create_default_render_target(
             .setClearValue(nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f))
             .setUseClearValue(true)
             .setIsRenderTarget(true);
-    auto output_texture = resource_allocator.create(desc);
-    return output_texture;
+    if (lifetime == OutputLifetime::Persistent)
+        return resource_allocator.device->createTexture(desc);
+    return resource_allocator.create(desc);
 }
 
 void initialize_texture(
@@ -131,7 +132,6 @@ void initialize_texture(
     command_list->clearTextureFloat(texture, {}, color);
     command_list->close();
     resource_allocator.device->executeCommandList(command_list);
-    resource_allocator.destroy(command_list);
 }
 
 TextureHandle create_default_depth_stencil(ExeParams& params)

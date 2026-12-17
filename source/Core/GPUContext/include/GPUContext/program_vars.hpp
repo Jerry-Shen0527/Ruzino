@@ -129,7 +129,7 @@ class GPUCONTEXT_API ProgramVars {
     nvrhi::static_vector<nvrhi::IDescriptorTable*, nvrhi::c_MaxBindingLayouts>
         descriptor_tables;
     ResourceAllocator& resource_allocator_;
-    std::vector<IProgram*> programs;
+    std::vector<ProgramHandle> programs;
 
     // Automatically created NVAPI extension buffer (for SER support)
     nvrhi::BufferHandle nvapi_ext_buffer_;
@@ -171,7 +171,7 @@ ProgramVars::ProgramVars(
     Args&&... args)
     : ProgramVars(r, std::forward<Args>(args)...)
 {
-    programs.push_back(program.Get());
+    programs.push_back(program);
     final_reflection_info += program.Get()->get_reflection_info();
 }
 

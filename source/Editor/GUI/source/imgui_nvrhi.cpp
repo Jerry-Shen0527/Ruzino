@@ -193,7 +193,10 @@ void ImGui_NVRHI::ProcessTextureRequests()
             tex->SetStatus(ImTextureStatus_OK);
         }
         else if (tex->Status == ImTextureStatus_WantDestroy) {
-            textures_.erase(tex);
+            if (auto it = textures_.find(tex); it != textures_.end()) {
+                bindings_.invalidate(it->second.Get());
+                textures_.erase(it);
+            }
             // ImGui 1.92 contract: a backend that sets Destroyed must also
             // clear TexID and BackendUserData, or ImFontAtlasUpdateNewFrame
             // asserts on the next atlas rebuild (the dynamic-font path
@@ -211,7 +214,6 @@ bool ImGui_NVRHI::init(
 {
     this->renderer = renderer;
 
-    resource_allocator_.set_device(renderer.Get());
 
     m_commandList = renderer->createCommandList();
 
@@ -271,8 +273,7 @@ bool ImGui_NVRHI::init(
 
     shaderAttribLayout = renderer->createInputLayout(
         vertexAttribLayout,
-        sizeof(vertexAttribLayout) / sizeof(vertexAttribLayout[0]),
-        vertexShader);
+        sizeof(vertexAttribLayout) / sizeof(vertexAttribLayout[0]));
 
     // Declare dynamic-texture support (see ProcessTextureRequests): ImGui
     // rasterizes glyphs on demand — any script, no glyph-range limits — and
@@ -402,7 +403,7 @@ nvrhi::BindingSetHandle ImGui_NVRHI::getBindingSet(nvrhi::ITexture* texture)
                       nvrhi::BindingSetItem::Texture_SRV(0, texture),
                       nvrhi::BindingSetItem::Sampler(0, fontSampler) };
 
-    binding = resource_allocator_.create(desc, bindingLayout);
+    auto binding = bindings_.get(renderer, desc, bindingLayout);
     assert(binding);
 
     return binding;
@@ -468,6 +469,7 @@ bool ImGui_NVRHI::render(nvrhi::IFramebuffer* framebuffer)
     m_commandList->open();
     m_commandList->beginMarker("ImGUI");
 
+    bindings_.gc();
     // Honor texture create/update/destroy requests (font atlas growth)
     // before any draw command references them.
     ProcessTextureRequests();
@@ -546,7 +548,6 @@ bool ImGui_NVRHI::render(nvrhi::IFramebuffer* framebuffer)
                     invDisplaySize, sizeof(invDisplaySize));
                 m_commandList->drawIndexed(drawArguments);
 
-                resource_allocator_.destroy(bindingSet);
             }
 
             idxOffset += pCmd->ElemCount;

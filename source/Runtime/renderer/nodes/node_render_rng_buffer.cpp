@@ -33,8 +33,8 @@ NODE_EXECUTION_FUNCTION(rng_buffer)
     bool first_attempt = stored_rng.random_number == nullptr ||
                          output_desc != stored_rng.random_number->getDesc();
     if (first_attempt) {
-        resource_allocator.destroy(stored_rng.random_number);
-        stored_rng.random_number = resource_allocator.create(output_desc);
+        stored_rng.random_number =
+            resource_allocator.device->createBuffer(output_desc);
 
         ProgramDesc program_desc;
         ProgramHandle compute_shader;
@@ -44,7 +44,6 @@ NODE_EXECUTION_FUNCTION(rng_buffer)
             .shaderType = nvrhi::ShaderType::Compute;
 
         compute_shader = resource_allocator.create(program_desc);
-        MARK_DESTROY_NVRHI_RESOURCE(compute_shader);
         CHECK_PROGRAM_ERROR(compute_shader);
 
         ProgramVars vars(resource_allocator, compute_shader);

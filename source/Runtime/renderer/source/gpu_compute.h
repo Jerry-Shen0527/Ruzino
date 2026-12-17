@@ -60,7 +60,7 @@ struct HD_RUZINO_API GPUSceneAssember {
         get_instance().shader_factory = std::make_unique<ShaderFactory>();
         get_instance().sa_resource_allocator.shader_factory =
             get_instance().shader_factory.get();
-        get_instance().sa_resource_allocator.device = RHI::get_device();
+        get_instance().sa_resource_allocator.set_device(RHI::get_device());
         get_instance().sa_resource_allocator.shader_factory->add_search_path(
             SlangShaderCompiler::get_shader_dir(ShaderDirType::GPUAssembler)
                 .string());
@@ -79,11 +79,7 @@ struct HD_RUZINO_API GPUSceneAssember {
     ResourceAllocator sa_resource_allocator;
     std::unique_ptr<ShaderFactory> shader_factory;
 
-    // Cached AABB-compute resources. The debug points pipeline calls the
-    // compute_*_aabbs helpers EVERY frame (registry version bump); creating
-    // and destroying the program per call both stalls (slang recompile +
-    // PSO recreation) and trips a use-after-free in the allocator's program
-    // cache after a few cycles. Compile once, reuse the constant buffer.
+    // Persistent programs and constant buffers survive the scratch pass.
     ProgramHandle sphere_aabb_program;
     ProgramHandle segment_aabb_program;
     nvrhi::BufferHandle sphere_aabb_params;

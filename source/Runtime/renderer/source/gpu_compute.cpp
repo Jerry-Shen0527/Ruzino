@@ -16,33 +16,6 @@
 RUZINO_NAMESPACE_OPEN_SCOPE
 using namespace pxr;
 
-// Define the macro locally if not available
-template<typename T>
-class RAII_resource_cleaner_local {
-   public:
-    RAII_resource_cleaner_local(ResourceAllocator& allocator)
-        : allocator_(allocator)
-    {
-    }
-    T set_data(T handle)
-    {
-        data = handle;
-        return data;
-    }
-    ~RAII_resource_cleaner_local()
-    {
-        allocator_.destroy(data);
-    }
-
-   private:
-    ResourceAllocator& allocator_;
-    T data;
-};
-#define MARK_DESTROY_NVRHI_RESOURCE(resource)                           \
-    RAII_resource_cleaner_local<decltype(resource)> resource##_cleaner( \
-        get_instance().sa_resource_allocator);                          \
-    resource##_cleaner.set_data(resource)
-
 GPUSceneAssember GPUSceneAssember::instance;
 
 void GPUSceneAssember::fill_instances(
@@ -68,6 +41,7 @@ void GPUSceneAssember::fill_instances(
     }
 
     std::lock_guard lock(execution_launch_mutex);
+    RenderResources::Pass pass(get_instance().sa_resource_allocator);
 
     // Pool descriptors are captured INSIDE the launch-locked section via
     // get_descriptor_unchecked(): holding execution_launch_mutex excludes
@@ -127,7 +101,6 @@ void GPUSceneAssember::fill_instances(
             filler_program->get_error_string());
     }
 
-    MARK_DESTROY_NVRHI_RESOURCE(filler_program);
 
     ProgramVars filler_program_vars(
         get_instance().sa_resource_allocator, filler_program);
@@ -143,11 +116,9 @@ void GPUSceneAssember::fill_instances(
             .setKeepInitialState(true)
             .setDebugName("instance_indices");
     auto index_buffer = get_instance().sa_resource_allocator.create(index_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(index_buffer);
 
     // Create single command list for all operations
     auto cmd = get_instance().sa_resource_allocator.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(cmd);
 
     cmd->open();
     cmd->writeBuffer(
@@ -172,7 +143,6 @@ void GPUSceneAssember::fill_instances(
             translations,
             instance_indices.size() * sizeof(GfVec3f));
     }
-    MARK_DESTROY_NVRHI_RESOURCE(translations_buffer);
 
     nvrhi::BufferHandle rotations_buffer;
     if (rotations) {
@@ -190,7 +160,6 @@ void GPUSceneAssember::fill_instances(
             rotations,
             instance_indices.size() * sizeof(GfQuatf));
     }
-    MARK_DESTROY_NVRHI_RESOURCE(rotations_buffer);
 
     nvrhi::BufferHandle scales_buffer;
     if (scales) {
@@ -206,7 +175,6 @@ void GPUSceneAssember::fill_instances(
         cmd->writeBuffer(
             scales_buffer, scales, instance_indices.size() * sizeof(GfVec3f));
     }
-    MARK_DESTROY_NVRHI_RESOURCE(scales_buffer);
 
     nvrhi::BufferHandle instance_transforms_buffer;
     if (instanceTransforms) {
@@ -225,7 +193,6 @@ void GPUSceneAssember::fill_instances(
             instanceTransforms,
             instance_indices.size() * sizeof(GfMatrix4d));
     }
-    MARK_DESTROY_NVRHI_RESOURCE(instance_transforms_buffer);
 
     cmd->close();
     device->executeCommandList(cmd);
@@ -259,7 +226,6 @@ void GPUSceneAssember::fill_instances(
             .setDebugName("instance_params");
     auto params_buffer =
         get_instance().sa_resource_allocator.create(params_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(params_buffer);
 
     cmd->open();
     cmd->writeBuffer(params_buffer, &params, sizeof(InstanceParams));
@@ -303,6 +269,7 @@ void GPUSceneAssember::fill_instances(
     compute_context.dispatch(
         {}, filler_program_vars, instance_indices.size(), 64);
     compute_context.finish();
+    pass.submitted();
 
     device->waitForIdle();
 }
@@ -319,6 +286,7 @@ void GPUSceneAssember::compute_sphere_aabbs(
     // with compute_segment_aabbs. The shared sa_resource_allocator's caches
     // are plain containers — serialize (same as fill_instances).
     std::lock_guard lock(execution_launch_mutex);
+    RenderResources::Pass pass(get_instance().sa_resource_allocator);
 
     auto& self = get_instance();
     auto& rc = self.sa_resource_allocator;
@@ -342,7 +310,7 @@ void GPUSceneAssember::compute_sphere_aabbs(
     ProgramHandle compute_program = self.sphere_aabb_program;
 
     if (!self.sphere_aabb_params) {
-        self.sphere_aabb_params = rc.create(
+        self.sphere_aabb_params = rc.device->createBuffer(
             nvrhi::BufferDesc{}
                 .setByteSize(16)
                 .setIsConstantBuffer(true)
@@ -365,7 +333,6 @@ void GPUSceneAssember::compute_sphere_aabbs(
     params.padding = 0;
 
     auto cmd = rc.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(cmd);
     cmd->open();
     cmd->writeBuffer(params_buffer, &params, sizeof(Params));
     cmd->close();
@@ -384,6 +351,7 @@ void GPUSceneAssember::compute_sphere_aabbs(
     compute_context.begin();
     compute_context.dispatch({}, program_vars, sphere_count, 64);
     compute_context.finish();
+    pass.submitted();
 }
 
 void GPUSceneAssember::compute_segment_aabbs(
@@ -396,6 +364,7 @@ void GPUSceneAssember::compute_segment_aabbs(
 {
     // See compute_sphere_aabbs: Hydra syncs prims in parallel.
     std::lock_guard lock(execution_launch_mutex);
+    RenderResources::Pass pass(get_instance().sa_resource_allocator);
 
     auto& self = get_instance();
     auto& rc = self.sa_resource_allocator;
@@ -417,7 +386,7 @@ void GPUSceneAssember::compute_segment_aabbs(
     ProgramHandle compute_program = self.segment_aabb_program;
 
     if (!self.segment_aabb_params) {
-        self.segment_aabb_params = rc.create(
+        self.segment_aabb_params = rc.device->createBuffer(
             nvrhi::BufferDesc{}
                 .setByteSize(16)
                 .setIsConstantBuffer(true)
@@ -440,7 +409,6 @@ void GPUSceneAssember::compute_segment_aabbs(
     params.radii_offset = static_cast<uint32_t>(radii_offset);
 
     auto cmd = rc.create(CommandListDesc{});
-    MARK_DESTROY_NVRHI_RESOURCE(cmd);
     cmd->open();
     cmd->writeBuffer(params_buffer, &params, sizeof(Params));
     cmd->close();
@@ -459,6 +427,7 @@ void GPUSceneAssember::compute_segment_aabbs(
     compute_context.begin();
     compute_context.dispatch({}, program_vars, segment_count, 64);
     compute_context.finish();
+    pass.submitted();
 }
 
 RUZINO_NAMESPACE_CLOSE_SCOPE

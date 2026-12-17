@@ -18,7 +18,6 @@ NODE_EXECUTION_FUNCTION(tone_mapping)
     cs_program_desc.set_path("utils/ToneMapping.slang")
         .set_entry_name("main");
     ProgramHandle cs_program = resource_allocator.create(cs_program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(cs_program);
     CHECK_PROGRAM_ERROR(cs_program);
 
     auto texture = params.get_input<nvrhi::TextureHandle>("Texture");
@@ -31,7 +30,6 @@ NODE_EXECUTION_FUNCTION(tone_mapping)
 
     auto image_size = get_size(params);
     auto size_cb = create_constant_buffer(params, image_size);
-    MARK_DESTROY_NVRHI_RESOURCE(size_cb);
 
     program_vars["ImageSize"] = size_cb;
 

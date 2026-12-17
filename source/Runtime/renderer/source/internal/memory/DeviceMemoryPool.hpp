@@ -366,7 +366,6 @@ void DeviceMemoryPool<T>::Initialize()
 {
     nvrhi::IDevice* device = RHI::get_device();
     nvrhi::CommandListParameters cmd_desc;
-    cmd_desc.enableImmediateExecution = false;
     // NOTE (2026-09-20): keep this on the Copy queue. Moving uploads to the
     // Graphics queue to fix the cross-queue read race (see
     // test_raster_mutation_consistency) instead triggers device removal:
@@ -710,12 +709,19 @@ std::vector<T> DeviceMemoryPool<T>::gather_active()
     device->waitForIdle();
 
     std::vector<T> out;
-    out.reserve(st.handles_allocated.size());
+    out.reserve(st.current_count);
     void* mapped = device->mapBuffer(staging, nvrhi::CpuAccessMode::Read);
     if (mapped) {
         const T* src = static_cast<const T*>(mapped);
-        for (const MemoryHandleData* handle : st.handles_allocated) {
-            out.push_back(src[handle->offset / sizeof(T)]);
+        // One handle can own an entire PointInstancer prototype batch.
+        // Keep stable slot order even when a newer handle reused a hole.
+        auto ranges = st.handles_allocated;
+        std::sort(ranges.begin(), ranges.end(), [](auto a, auto b) {
+            return a->offset < b->offset;
+        });
+        for (const MemoryHandleData* handle : ranges) {
+            const T* begin = src + handle->index();
+            out.insert(out.end(), begin, begin + handle->count());
         }
         device->unmapBuffer(staging);
     }

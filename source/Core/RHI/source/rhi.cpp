@@ -50,9 +50,18 @@ std::unique_ptr<DeviceManager> device_manager = nullptr;
 std::map<std::string, nvrhi_image> rhi_images{};
 static int reference_count = 0;
 static std::weak_ptr<spdlog::logger> cached_logger;
+#ifdef _WIN32
+// spdlog's wincolor sink holds the original console handle. A host can
+// restore stdout and close the redirected handle before our atexit hook.
+static HANDLE init_stdout = nullptr;
+#endif
 
 int init(bool with_window, bool use_dx12)
 {
+#ifdef _WIN32
+    if (!device_manager)
+        init_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+#endif
     // Cache the logger on first access
     if (!cached_logger.lock()) {
         cached_logger = spdlog::default_logger();
@@ -632,7 +641,12 @@ int shutdown()
     }
 
     reference_count--;
-    if (auto logger = cached_logger.lock()) {
+    auto logger = cached_logger.lock();
+#ifdef _WIN32
+    if (GetStdHandle(STD_OUTPUT_HANDLE) != init_stdout)
+        logger.reset();
+#endif
+    if (logger) {
         logger->info(
             "RHI shutdown called, reference count: {}", reference_count);
     }

@@ -59,9 +59,6 @@ class ImGui_Renderer : public IRenderPass {
    protected:
     std::unique_ptr<ImGui_NVRHI> imgui_nvrhi;
 
-    // buffer mouse click and keypress events to make sure we don't lose events
-    // which last less than a full frame
-    std::array<bool, 3> mouseDown = { false };
     std::array<bool, GLFW_KEY_LAST + 1> keyDown = { false };
 
    public:

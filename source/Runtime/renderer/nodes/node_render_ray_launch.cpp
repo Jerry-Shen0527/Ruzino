@@ -55,7 +55,6 @@ NODE_EXECUTION_FUNCTION(scene_ray_launch)
             .setKeepInitialState(true);
     auto hit_counter_buffer =
         resource_allocator.create(hit_counter_buffer_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(hit_counter_buffer);
 
     // Create a readable copy buffer for hit counter
     auto hit_counter_readback_desc =
@@ -67,7 +66,6 @@ NODE_EXECUTION_FUNCTION(scene_ray_launch)
             .setCpuAccess(nvrhi::CpuAccessMode::Read);
     auto hit_counter_readback =
         resource_allocator.create(hit_counter_readback_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(hit_counter_readback);
 
     auto miss_counter_buffer_desc =
         BufferDesc{}
@@ -78,7 +76,6 @@ NODE_EXECUTION_FUNCTION(scene_ray_launch)
             .setKeepInitialState(true);
     auto miss_counter_buffer =
         resource_allocator.create(miss_counter_buffer_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(miss_counter_buffer);
 
     // Create a readable copy buffer for miss counter
     auto miss_counter_readback_desc =
@@ -90,7 +87,6 @@ NODE_EXECUTION_FUNCTION(scene_ray_launch)
             .setCpuAccess(nvrhi::CpuAccessMode::Read);
     auto miss_counter_readback =
         resource_allocator.create(miss_counter_readback_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(miss_counter_readback);
 
     auto pixel_buffer_desc =
         BufferDesc{}
@@ -226,18 +222,9 @@ NODE_EXECUTION_FUNCTION(scene_ray_launch)
 
         m_CommandList->close();
         resource_allocator.device->executeCommandList(m_CommandList);
-
-        resource_allocator.destroy(raytracing_pipeline);
-        resource_allocator.destroy(globalBindingLayout);
-        resource_allocator.destroy(binding_set);
-        resource_allocator.destroy(raygen_shader);
-        resource_allocator.destroy(chs_shader);
-        resource_allocator.destroy(miss_shader);
     }
 
-    resource_allocator.destroy(m_CommandList);
     auto error = raytrace_compiled->get_error_string();
-    resource_allocator.destroy(raytrace_compiled);
     resource_allocator.device->waitForIdle();
     params.set_output("Hit Objects", hit_objects);
     params.set_output("Pixel Target", pixel_target_buffer);

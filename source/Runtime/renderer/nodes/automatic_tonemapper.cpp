@@ -18,7 +18,6 @@ NODE_EXECUTION_FUNCTION(automatic_tonemapper)
     cs_program_desc.shaderType = nvrhi::ShaderType::Compute;
     cs_program_desc.set_path("tonemapper.slang").set_entry_name("main");
     ProgramHandle cs_program = resource_allocator.create(cs_program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(cs_program);
     CHECK_PROGRAM_ERROR(cs_program);
 
     auto input_texture = params.get_input<nvrhi::TextureHandle>("InputTexture");
@@ -35,11 +34,9 @@ NODE_EXECUTION_FUNCTION(automatic_tonemapper)
 
     auto image_size = get_size(params);
     auto size_cb = create_constant_buffer(params, image_size);
-    MARK_DESTROY_NVRHI_RESOURCE(size_cb);
 
     float scale = params.get_input<float>("Scale");
     auto scale_cb = create_constant_buffer(params, scale);
-    MARK_DESTROY_NVRHI_RESOURCE(scale_cb);
 
     program_vars["cbToneMappingParams"] = scale_cb;
 

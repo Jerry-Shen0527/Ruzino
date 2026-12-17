@@ -39,7 +39,6 @@ NODE_EXECUTION_FUNCTION(scatter_contribution)
 
         auto atomic_scatter_program =
             resource_allocator.create(atomic_scatter_desc);
-        MARK_DESTROY_NVRHI_RESOURCE(atomic_scatter_program);
         CHECK_PROGRAM_ERROR(atomic_scatter_program);
 
         auto source_texture_size = pxr::GfVec2i(
@@ -54,19 +53,13 @@ NODE_EXECUTION_FUNCTION(scatter_contribution)
             .setKeepInitialState(true);
 
         auto bufferR = resource_allocator.create(desc);
-        MARK_DESTROY_NVRHI_RESOURCE(bufferR);
         auto bufferG = resource_allocator.create(desc);
-        MARK_DESTROY_NVRHI_RESOURCE(bufferG);
         auto bufferB = resource_allocator.create(desc);
-        MARK_DESTROY_NVRHI_RESOURCE(bufferB);
         auto bufferA = resource_allocator.create(desc);
-        MARK_DESTROY_NVRHI_RESOURCE(bufferA);
 
         auto image_size_buffer =
             create_constant_buffer(params, source_texture_size);
-        MARK_DESTROY_NVRHI_RESOURCE(image_size_buffer);
         auto length_buffer = create_constant_buffer(params, length);
-        MARK_DESTROY_NVRHI_RESOURCE(length_buffer);
 
         ProgramVars program_vars(resource_allocator, atomic_scatter_program);
         program_vars["bufferR"] = bufferR;
@@ -97,7 +90,6 @@ NODE_EXECUTION_FUNCTION(scatter_contribution)
             .set_entry_name("main")
             .set_shader_type(ShaderType::Compute);
         auto add_program = resource_allocator.create(add_desc);
-        MARK_DESTROY_NVRHI_RESOURCE(add_program);
         CHECK_PROGRAM_ERROR(add_program);
 
         ProgramVars add_program_vars(resource_allocator, add_program);

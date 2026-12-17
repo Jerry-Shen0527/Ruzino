@@ -65,7 +65,7 @@ struct hash<nvrhi::CommandListParameters> {
     std::size_t operator()(nvrhi::CommandListParameters const& s) const noexcept
     {
         std::size_t seed = 0;
-        nvrhi::hash_combine(seed, s.enableImmediateExecution);
+        nvrhi::hash_combine(seed, s.lifetimeTracker);
         nvrhi::hash_combine(seed, s.uploadChunkSize);
         nvrhi::hash_combine(seed, s.scratchChunkSize);
         nvrhi::hash_combine(seed, s.scratchMaxMemory);

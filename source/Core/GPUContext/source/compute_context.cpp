@@ -1,5 +1,7 @@
 #include "GPUContext/compute_context.hpp"
 
+#include <stdexcept>
+
 #include "nvrhi/utils.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
@@ -15,15 +17,13 @@ ComputeContext::ComputeContext(ResourceAllocator& r, ProgramVars& vars)
         program->get_shader_desc(),
         program->getBufferPointer(),
         program->getBufferSize());
+    if (!cs_shader)
+        throw std::runtime_error("Failed to create compute shader");
 
     compute_pipeline_desc.CS = cs_shader;
 }
 
-ComputeContext::~ComputeContext()
-{
-    resource_allocator_.destroy(compute_pipeline);
-    resource_allocator_.destroy(cs_shader);
-}
+ComputeContext::~ComputeContext() = default;
 
 inline int div_ceil(int dividend, int divisor)
 {
@@ -57,6 +57,8 @@ ComputeContext& ComputeContext::finish_setting_pso()
 
     compute_pipeline_desc.bindingLayouts = bindingLayouts;
     compute_pipeline = resource_allocator_.create(compute_pipeline_desc);
+    if (!compute_pipeline)
+        throw std::runtime_error("Failed to create compute pipeline");
 
     return *this;
 }

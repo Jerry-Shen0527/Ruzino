@@ -16,7 +16,6 @@ NB_MODULE(RHI_py, m)
 
     // Bind the GraphicsAPI enum
     nb::enum_<nvrhi::GraphicsAPI>(m, "GraphicsAPI")
-        .value("D3D11", nvrhi::GraphicsAPI::D3D11)
         .value("D3D12", nvrhi::GraphicsAPI::D3D12)
         .value("VULKAN", nvrhi::GraphicsAPI::VULKAN);
 

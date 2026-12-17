@@ -48,6 +48,7 @@ freely, subject to the following restrictions:
 */
 
 #include <RHI/DeviceManager/DeviceManager.h>
+#include <RHI/interaction_trace.hpp>
 #include <nvrhi/utils.h>
 #include <spdlog/spdlog.h>
 
@@ -697,11 +698,16 @@ void DeviceManager::RunMessageLoop()
     bool dumpingCrash = false;
 #endif
     while (!glfwWindowShouldClose(m_Window)) {
+        ui_trace::begin_frame();
+        ui_trace::Scope frame_time("frame", 0);
         if (m_callbacks.beforeFrame)
             m_callbacks.beforeFrame(*this);
 
-        glfwPollEvents();
-        UpdateWindowSize();
+        {
+            ui_trace::Scope events("app.poll");
+            glfwPollEvents();
+            UpdateWindowSize();
+        }
         bool presentSuccess = AnimateRenderPresent();
         if (!presentSuccess) {
 #if RUZINO_WITH_AFTERMATH
@@ -731,18 +737,32 @@ bool DeviceManager::AnimateRenderPresent()
     if (m_windowVisible) {
         if (m_callbacks.beforeAnimate)
             m_callbacks.beforeAnimate(*this);
-        Animate(elapsedTime);
+        {
+            ui_trace::Scope animate("app.animate");
+            Animate(elapsedTime);
+        }
         if (m_callbacks.afterAnimate)
             m_callbacks.afterAnimate(*this);
-        if (BeginFrame()) {
+        const bool ready = [&] {
+            ui_trace::Scope acquire("app.acquire");
+            return BeginFrame();
+        }();
+        if (ready) {
             if (m_callbacks.beforeRender)
                 m_callbacks.beforeRender(*this);
-            Render();
+            {
+                ui_trace::Scope render_time("app.render");
+                Render();
+            }
             if (m_callbacks.afterRender)
                 m_callbacks.afterRender(*this);
             if (m_callbacks.beforePresent)
                 m_callbacks.beforePresent(*this);
-            bool presentSuccess = Present();
+            bool presentSuccess;
+            {
+                ui_trace::Scope present_time("app.present");
+                presentSuccess = Present();
+            }
             if (m_callbacks.afterPresent)
                 m_callbacks.afterPresent(*this);
             if (!presentSuccess) {
@@ -753,7 +773,10 @@ bool DeviceManager::AnimateRenderPresent()
 
     std::this_thread::sleep_for(std::chrono::milliseconds(0));
 
-    GetDevice()->runGarbageCollection();
+    {
+        ui_trace::Scope collect("app.gc");
+        GetDevice()->runGarbageCollection();
+    }
 
     UpdateAverageFrameTime(elapsedTime);
     m_PreviousFrameTimestamp = curTime;

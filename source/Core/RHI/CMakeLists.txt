@@ -3,8 +3,8 @@ if(SLANG_FOUND)
         RHI
         SHARED
         WITH_CUDA
-        PUBLIC_LIBS nvrhi SLANG::slang nodes_core
-        PRIVATE_LIBS spdlog::spdlog glfw glm::glm
+        PUBLIC_LIBS nvrhi SLANG::slang spdlog::spdlog
+        PRIVATE_LIBS glfw glm::glm
         PYTHON_WRAP_DIR python
         COMPILE_DEFS
         NOMINMAX
@@ -38,7 +38,7 @@ if(SLANG_FOUND)
         install(FILES ${NVAPI_SHADER_HEADER_FILES} DESTINATION bin/rti/nvapi)
         target_compile_definitions(RHI PUBLIC RUZINO_WITH_DX12=1)
         target_compile_definitions(RHI PUBLIC RUZINO_WITH_VULKAN=0)
-        target_link_libraries(RHI PUBLIC d3d12 dxgi)
+        target_link_libraries(RHI PUBLIC d3d12 dxgi dxguid)
         # opengl32 provides wglCreateContext/wglMakeCurrent/wglGetProcAddress,
         # used by RHI::ensure_gl_driver_loaded to build a modern GL context for
         # headless Hydra (HgiGL) rendering.

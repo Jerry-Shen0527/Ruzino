@@ -27,7 +27,6 @@ NODE_EXECUTION_FUNCTION(translation_orientation_to_transforms)
             .set_shader_type(nvrhi::ShaderType::Compute);
 
     auto cs_program = resource_allocator.create(cs_program_desc);
-    MARK_DESTROY_NVRHI_RESOURCE(cs_program);
     CHECK_PROGRAM_ERROR(cs_program);
 
     auto world_position =
@@ -40,14 +39,12 @@ NODE_EXECUTION_FUNCTION(translation_orientation_to_transforms)
     program_vars["WorldDirection"] = world_direction;
     auto size = get_size(params);
     auto size_buffer = create_constant_buffer(params, size);
-    MARK_DESTROY_NVRHI_RESOURCE(size_buffer);
     program_vars["size"] = size_buffer;
 
     ComputeContext context(resource_allocator, program_vars);
 
     auto [output_buffer, counter] =
         create_counter_buffer<pxr::GfMatrix4f>(params, size[0] * size[1]);
-    MARK_DESTROY_NVRHI_RESOURCE(counter);
 
     program_vars["Transforms"] = output_buffer;
     program_vars["Counter"] = counter;
