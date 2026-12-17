@@ -65,6 +65,7 @@ render(HydraRenderer(sys.argv[2], 64, 64))
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Resource leak detected in Program" not in result.stderr, result.stderr
     assert result.stdout.count("RHI shutdown called, reference count: 1") == 1
     assert result.stdout.count("RHI shutdown called, reference count: 0") == 2
 

@@ -34,6 +34,7 @@ endif()
 target_compile_definitions(hd_RUZINO PRIVATE HOST_CODE=1 _USE_MATH_DEFINES)
 target_compile_definitions(hd_RUZINO PUBLIC RUZINO_BACKEND_NVRHI)
 target_compile_definitions(hd_RUZINO_py PRIVATE NOMINMAX)
+install(FILES python/ruzino_weather.py DESTINATION bin)
 target_link_libraries(hd_RUZINO_py PRIVATE shaders_interface OpenGL32)
 target_include_directories(hd_RUZINO PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/nodes/shaders)
 target_include_directories(hd_RUZINO PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/source)
@@ -92,9 +93,9 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/source/shaders/
 
 add_nodes(
 	TARGET_NAME render_nodes
-	SRC_DIRS nodes
 	PCH <hd_RUZINO/render_global_payload.hpp>
 	NO_PCH node_lpm node_render_ray_launch node_volumetric_fog_composite
+	SRC_DIRS nodes
 	CONVERSION_DIRS nodes/conversion
 	DEP_LIBS usd_ms RHI hd_RUZINO shaders_interface
 	COMPILE_DEFS NOMINMAX

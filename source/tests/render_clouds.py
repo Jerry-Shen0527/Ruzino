@@ -1,18 +1,11 @@
 #!/usr/bin/env python3
-"""
-Procedural path-traced cloud render test.
+"""Render procedural clouds in memory from Binaries/Release.
 
-Authors a scene with a Hosek sky + an aligned DistantLight (sun) + a
-UsdVol.Volume prim tagged volumeType="cloud" (the procedural cloud), then
-renders it with the standard path_tracing node. The cloud's density is
-generated on the GPU from fbm+Worley noise; it transmits sky/terrain behind
-it and casts soft shadows.
+    python ../../source/tests/render_clouds.py daylight
+    python ../../source/tests/render_clouds.py sunset --export
 
-Run from Binaries/Release:
-
-    python ../../source/tests/render_clouds.py
-
-Outputs land in Binaries/Release/test_output/clouds/.
+CLOUD_RES, CLOUD_HEIGHT, CLOUD_SPP and CLOUD_FRAME_SLEEP control cost.
+Without a case, render sunny and overcast on the same stage.
 """
 import os
 import sys
@@ -22,14 +15,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-BIN = ROOT / "Binaries" / "Release"
+BIN = ROOT / "Binaries" / os.getenv("RZ_BUILD_TYPE", "Release")
 
 sys.path.insert(0, str(BIN))
 sys.path.insert(0, str(ROOT / "source" / "Core" / "rznode" / "python"))
 sys.path.insert(0, str(ROOT / "source" / "Runtime" / "renderer" / "python"))
 os.environ["PXR_USD_WINDOWS_DLL_PATH"] = str(BIN)
 os.environ["PATH"] = str(BIN) + os.pathsep + os.environ.get("PATH", "")
-os.add_dll_directory(str(BIN))
+if os.name == "nt":
+    _dll_dir = os.add_dll_directory(str(BIN))
 
 
 def _locate_render_cfg():
@@ -54,27 +48,15 @@ def _look_at(eye, target, up_world=(0.0, 1.0, 0.0)):
     return m
 
 
-def _build_scene(path, coverage=0.35, density=0.06, sun_elev_deg=45.0):
-    if path.exists():
-        path.unlink()
-    stage = Usd.Stage.CreateNew(str(path))
-
-    # A ground plane so we can see soft cloud shadows. Enlarged to ±8000 so
-    # the far edge stays off-frame even for the horizon-grazing rays of the
-    # lowered camera (a ±5000 plane left a dark band right at the horizon
-    # where low-angle rays missed the ground entirely). Subdividing into a
-    # 10×10 grid satisfies "not just one quad"; the checkerboard itself is
-    # drawn by the shader below from world XZ, so mesh density doesn't change
-    # the pattern.
+def _ground(stage, half):
     plane = UsdGeom.Mesh.Define(stage, "/Ground")
     DIV = 10
-    HALF = 8000.0
-    step = (2.0 * HALF) / DIV
+    step = (2.0 * half) / DIV
     pts = []
     idx = []
     for iz in range(DIV + 1):
         for ix in range(DIV + 1):
-            pts.append((ix * step - HALF, 0.0, iz * step - HALF))
+            pts.append((ix * step - half, 0.0, iz * step - half))
     for iz in range(DIV):
         for ix in range(DIV):
             base = iz * (DIV + 1) + ix
@@ -109,82 +91,94 @@ def _build_scene(path, coverage=0.35, density=0.06, sun_elev_deg=45.0):
     plane.GetPrim().ApplyAPI("MaterialBindingAPI")
     UsdShade.MaterialBindingAPI(plane).Bind(ground_mat)
 
-    # Camera: looking up across the cloud layer.
+
+def _set_weather(stage, case):
+    # Update authored values in place so Hydra sees only property changes.
+    dusk = case == "sunset"
+    elev = math.radians({"overcast": 40, "sunset": 19, "closeup": 45}.get(case, 55))
+    sd = Gf.Vec3f(math.cos(elev), math.sin(elev), -1.15 if dusk else 0.3)
+    sd.Normalize()
+    rotation = Gf.Rotation(Gf.Vec3d.ZAxis(), Gf.Vec3d(sd))
+    stage.GetAttributeAtPath("/Sun.xformOp:transform").Set(Gf.Matrix4d().SetRotate(rotation))
+    stage.GetAttributeAtPath("/Sky.inputs:sunDirection").Set(sd)
+    # Coverage is a threshold. Lower values give more cloud.
+    threshold = {"overcast": 0.08, "closeup": 0.15,
+                 "sunset": 0.23, "cumulus": 0.22}.get(case, 0.20)
+    density = {"overcast": 0.05, "closeup": 0.2}.get(case, 0.06)
+    stage.GetAttributeAtPath("/CloudLayer.primvars:coverage").Set(threshold)
+    stage.GetAttributeAtPath("/CloudLayer.primvars:densityScale").Set(density)
+
+
+def _build_scene(case="daylight", *, unbiased=False):
+    """Author one anonymous root layer. The renderer opens the same layer."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    close = case == "closeup"
+    dusk = case == "sunset"
+    if case in ("sunny", "overcast", "closeup"):
+        _ground(stage, 20000)
+
     cam = UsdGeom.Camera.Define(stage, "/Camera")
     cam.GetFocalLengthAttr().Set(35.0)
     cam.GetHorizontalApertureAttr().Set(36.0)
     cam.GetVerticalApertureAttr().Set(20.25)
     cam.GetClippingRangeAttr().Set((0.1, 1e5))
-    # Camera at human eye height (y=8) framing physically-scaled clouds
-    # (base ~1 km up). Standing on the ground looking at 1 km-high clouds,
-    # a normal-FOV camera can't hold BOTH the ground (horizon ~0 deg) and the
-    # near cloud base (~40 deg) in one frame — near clouds are overhead. So
-    # pitch to just above the horizon: frame shows the ground in the lower
-    # portion and the cloud layer receding toward the horizon above it.
-    # eye z=1200. Camera raised to y=200 (from ground level y=8) so we look
-    # ACROSS the cloud field rather than up at it — horizon sits low, the 1 km
-    # cloud base sits mid-frame, and more of the layer's breadth is visible.
-    # Target y=450 pitches the gaze down slightly (~12 deg): the ground plane
-    # fills more of the lower frame than the old y=600 target, while the
-    # cloud layer still spans the upper two thirds.
-    UsdGeom.Xformable(cam).AddTransformOp().Set(
-        _look_at(eye=(0.0, 200.0, 1200.0), target=(0.0, 450.0, 0.0)))
+    eye, target = (0, 790, 2300), (0, 1550, 0)
+    if case in ("sunny", "overcast"):
+        eye, target = (0, 200, 1200), (0, 450, 0)
+    elif case == "study":
+        target = (0, 1260, 0)
+    elif close:
+        eye, target = (0, 4, 110), (0, 23, 0)
+    elif case in ("cumulus", "sunset"):
+        eye, target = (0, 220, 3200), (200, 1190, 0)
+    cam.AddTransformOp().Set(_look_at(eye, target))
 
-    # Hosek sky (dome-local sun dir, +Y up).
-    elev = math.radians(sun_elev_deg)
-    sd = Gf.Vec3f(math.cos(elev), math.sin(elev), 0.3)
-    sd.Normalize()
     dome = UsdLux.DomeLight.Define(stage, "/Sky")
-    dome.CreateIntensityAttr().Set(1.0)
+    dome.CreateIntensityAttr().Set(0.82 if dusk else 1.0)
     dome.GetPrim().CreateAttribute(
         "inputs:shader_path", Sdf.ValueTypeNames.String).Set(
         "callables/eval_dome_light_hosek_wilkie.slang")
-    dome.GetPrim().CreateAttribute("inputs:turbidity", Sdf.ValueTypeNames.Float).Set(3.0)
+    dome.GetPrim().CreateAttribute("inputs:turbidity", Sdf.ValueTypeNames.Float).Set(
+        3.2 if dusk else 3.0)
     dome.GetPrim().CreateAttribute("inputs:groundAlbedo", Sdf.ValueTypeNames.Float).Set(0.3)
-    dome.GetPrim().CreateAttribute("inputs:sunDirection", Sdf.ValueTypeNames.Float3).Set(sd)
+    dome.GetPrim().CreateAttribute("inputs:sunDirection", Sdf.ValueTypeNames.Float3)
 
-    # Sun (DistantLight): direction matches the sky sun (world space).
-    # The sky's sunDirection was dome-local; for the DistantLight we shine
-    # toward the scene from the same elevation/azimuth in world space.
-    sun_xf = Gf.Matrix4d(); sun_xf.SetIdentity()
-    sun_xf.SetRow(2, Gf.Vec4d(sd[0], sd[1], sd[2], 0.0))
     sun = UsdLux.DistantLight.Define(stage, "/Sun")
-    sun.CreateIntensityAttr().Set(2.0)  # was 1.5 — brightens sky/ground/cloud rims without touching the tone mapper
+    sun.CreateIntensityAttr().Set(2.5 if close else 2.0)
     sun.CreateAngleAttr().Set(0.53)
-    UsdGeom.Xformable(sun).AddTransformOp().Set(sun_xf)
+    if dusk:
+        sun.CreateColorAttr().Set(Gf.Vec3f(1.0, 0.57, 0.28))
+    sun.AddTransformOp()
 
-    # Procedural cloud volume.
     vol = UsdVol.Volume.Define(stage, "/CloudLayer")
     pv = UsdGeom.PrimvarsAPI(vol)
-    pv.CreatePrimvar("volumeType", Sdf.ValueTypeNames.Token).Set("cloud")
-    # Physically-scaled cloud layer (1 unit = 1 meter): base at 1 km (typical
-    # cumulus condensation level), top at 2.5 km (~1.5 km thick — real cumulus
-    # congestus depth). Horizontal extent ±5000 matches the ground so clouds
-    # reach the horizon.
-    pv.CreatePrimvar("boundsMin", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(-5000.0, 1000.0, -5000.0))
-    pv.CreatePrimvar("boundsMax", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(5000.0, 2500.0, 5000.0))
-    pv.CreatePrimvar("coverage", Sdf.ValueTypeNames.Float).Set(float(coverage))
-    pv.CreatePrimvar("densityScale", Sdf.ValueTypeNames.Float).Set(float(density))
-    pv.CreatePrimvar("phaseG", Sdf.ValueTypeNames.Float).Set(0.7)
-    pv.CreatePrimvar("layerTop", Sdf.ValueTypeNames.Float).Set(1.0)
-    pv.CreatePrimvar("layerBottom", Sdf.ValueTypeNames.Float).Set(0.0)
-    # Per-axis noise frequencies (.x=horizX, .y=vertical, .z=horizZ), tuned to
-    # physical cloud scale. Individual cumulus clouds are ~1 km across, and the
-    # layer is ~1.5 km thick, so: horizontal 10000m/1000m = 10 cells, vertical
-    # 1500m/~500m = 3 cells. This 10:3 anisotropy matches real cloud aspect —
-    # not the extreme 60:7 that made clouds look flat. cloud_intersection.slang
-    # multiplies each normalized axis by these.
-    pv.CreatePrimvar("noiseFreq", Sdf.ValueTypeNames.Float3).Set(
-        Gf.Vec3f(10.0, 3.0, 10.0))
-    pv.CreatePrimvar("worleyFreq", Sdf.ValueTypeNames.Float3).Set(
-        Gf.Vec3f(10.0, 3.0, 10.0))
-    pv.CreatePrimvar("detailErosion", Sdf.ValueTypeNames.Float).Set(0.6)
-
-    stage.GetRootLayer().Save()
-    return path
+    pv.CreatePrimvar("volumeType", Sdf.ValueTypeNames.Token).Set(
+        "cloud_unbiased" if unbiased else "cloud")
+    lo, hi = (-5000, 1000, -5000), (5000, 2500, 5000)
+    freq = (10, 3, 10)
+    if close:
+        lo, hi, freq = (-40, 5, -40), (40, 45, 40), (3, 2, 3)
+    detail = freq
+    if case in ("cumulus", "sunset"):
+        freq, detail = (11, 2, 11), (24, 4, 24)
+    for key, value in {"boundsMin": lo, "boundsMax": hi,
+                       "noiseFreq": freq, "worleyFreq": detail}.items():
+        pv.CreatePrimvar(key, Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*value))
+    pv.CreatePrimvar("coverage", Sdf.ValueTypeNames.Float)
+    pv.CreatePrimvar("densityScale", Sdf.ValueTypeNames.Float)
+    scalars = {
+        "phaseG": 0.7, "layerTop": 1.0, "layerBottom": 0.0,
+        "detailErosion": 0.8 if close else 0.6,
+    }
+    for key, value in scalars.items():
+        pv.CreatePrimvar(key, Sdf.ValueTypeNames.Float).Set(value)
+    _set_weather(stage, case)
+    return stage
 
 
-def _build_render_graph(hydra, samples):
+def _build_render_graph(hydra, samples, hdr_max=2.0, *, aperture=0.0, focus_distance=2.0):
     import nodes_core_py as core
     node_system = hydra.get_node_system()
     node_system.load_configuration(str(_locate_render_cfg()))
@@ -226,15 +220,10 @@ def _build_render_graph(hydra, samples):
     executor.prepare_tree(tree, present)
 
     scalar_params = {
-        (ray_gen, "Aperture"): 0.0, (ray_gen, "Focus Distance"): 2.0,
+        (ray_gen, "Aperture"): aperture, (ray_gen, "Focus Distance"): focus_distance,
         (ray_gen, "Scatter Rays"): False,
         (accumulate, "Max Samples"): samples,
-        # LPM is the sole tone mapper: it does the HDR->LDR curve AND the
-        # display gamma (no separate gamma_correction node — that would
-        # double-gamma). HDR Max=2.0 fits the wider range (sunlit ground +
-        # sky). Exposure is kept at the original 2.0 — brightness is set by
-        # the scene lighting, not the tone mapper.
-        (lpm, "HDR Max"): 2.0, (lpm, "LPM Exposure"): 2.0,
+        (lpm, "HDR Max"): hdr_max, (lpm, "LPM Exposure"): 2.0,
         (lpm, "Contrast"): 1.0, (lpm, "Shoulder"): 1.0,
         (lpm, "Shoulder Contrast"): 1.0, (lpm, "Soft Gap"): 0.0,
         (lpm, "Color Space"): 0, (lpm, "Display Mode"): 0,
@@ -247,69 +236,52 @@ def _build_render_graph(hydra, samples):
         node.get_input_socket(sn).set_default_value(val)
 
 
-def main():
+def main(*, unbiased=False, default_cases=("sunny", "overcast")):
+    import argparse
     import numpy as np
+    from PIL import Image
     import hd_RUZINO_py as renderer
 
-    out_dir = BIN / "test_output" / "clouds"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    scene_dir = BIN / "cloud_scenes"
-    scene_dir.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", nargs="?", choices=(
+        "cumulus", "daylight", "sunset", "study", "sunny", "overcast", "closeup"))
+    parser.add_argument("--export", action="store_true", help="also write the USDA scene")
+    args = parser.parse_args()
+    cases = (args.case,) if args.case else default_cases
+    width = int(os.getenv("CLOUD_RES", "640"))
+    height = int(os.getenv("CLOUD_HEIGHT", str(round(width * 9 / 16))))
+    samples = int(os.getenv("CLOUD_SPP", "64" if unbiased else "24"))
+    pause = float(os.getenv("CLOUD_FRAME_SLEEP", "0.015"))
+    if min(width, height, samples) < 1 or pause < 0:
+        parser.error("Resolution and sample count must be positive and pause nonnegative")
 
-    WIDTH = HEIGHT = int(os.environ.get("CLOUD_RES", "640"))
-    SPP = int(os.environ.get("CLOUD_SPP", "64"))
-    # Yield time between frames so the desktop compositor keeps GPU slices
-    # (single-GPU machine: a full-rate loop otherwise stutters the desktop).
-    FRAME_SLEEP = float(os.environ.get("CLOUD_FRAME_SLEEP", "0.005"))
-
-    cases = [
-        # (name, coverage, density, sun_elev_deg)
-        # NOTE: coverage is the smoothstep THRESHOLD on the base shape
-        # (cloud_intersection.slang), so LOWER coverage = MORE cloud. density
-        # is the PHYSICAL extinction coefficient sigma_t in 1/m (cumulus
-        # ~0.05/m, mean free path ~20 m) — not the old arbitrary multiplier.
-        ("cloud_sunny", 0.20, 0.06, 55.0),     # scattered cumulus
-        ("cloud_overcast", 0.08, 0.05, 40.0),  # near-full cover w/ structure
-    ]
-
-    for name, cov, dens, elev in cases:
-        scene = scene_dir / f"{name}.usda"
-        _build_scene(scene, coverage=cov, density=dens, sun_elev_deg=elev)
-        print(f"\n[{name}] coverage={cov} density={dens} elev={elev}deg")
-
-        hydra = renderer.HydraRenderer(str(scene), WIDTH, HEIGHT)
-        _build_render_graph(hydra, SPP)
-        for _ in range(SPP):
+    folder = "cloud_unbiased" if unbiased else "clouds"
+    out = BIN / "test_output" / folder
+    out.mkdir(parents=True, exist_ok=True)
+    # The default pair shares its camera, lights and volume topology.
+    # Reuse the renderer and graph, updating just the weather parameters.
+    stage = _build_scene(cases[0], unbiased=unbiased)
+    layer = stage.GetRootLayer()
+    hydra = renderer.HydraRenderer(layer.identifier, width, height)
+    _build_render_graph(hydra, samples, hdr_max=4.0 if cases[0] == "closeup" else 2.0)
+    for i, case in enumerate(cases):
+        if i:
+            _set_weather(stage, case)
+            hydra.reset_accumulation()
+        name = "closeup" if case == "closeup" else f"cloud_{'unbiased_' if unbiased else ''}{case}"
+        if args.export:
+            layer.Export(str(out / f"{name}.usda"))
+        for _ in range(samples):
             hydra.render()
-            if FRAME_SLEEP:
-                time.sleep(FRAME_SLEEP)
-        tex = hydra.get_output_texture()
-        img = np.array(tex, dtype=np.float32).reshape(HEIGHT, WIDTH, 4)
-        img = np.flipud(img)
-        rgb = np.clip(img[:, :, :3], 0, 1)
-
-        # Region analysis: top third (sky), middle (cloud), bottom (ground).
-        h = HEIGHT
-        sky = rgb[: h // 3].mean(axis=(0, 1))
-        mid = rgb[h // 3: 2 * h // 3].mean(axis=(0, 1))
-        gnd = rgb[2 * h // 3:].mean(axis=(0, 1))
-        finite = np.isfinite(img).all()
-
-        try:
-            from PIL import Image
-            Image.fromarray((rgb * 255).astype(np.uint8)).save(out_dir / f"{name}.png")
-            print(f"  saved {out_dir / (name + '.png')}")
-        except ImportError:
-            np.save(out_dir / f"{name}.npy", img)
-
-        print(f"  finite={finite}")
-        print(f"  sky mean RGB   = ({sky[0]:.3f},{sky[1]:.3f},{sky[2]:.3f})")
-        print(f"  cloud mean RGB = ({mid[0]:.3f},{mid[1]:.3f},{mid[2]:.3f})")
-        print(f"  ground mean RGB= ({gnd[0]:.3f},{gnd[1]:.3f},{gnd[2]:.3f})")
-        if not finite:
-            print(f"  !! WARNING: {name} contains NaN/Inf")
-
-    print(f"\nDone. PNGs in {out_dir}")
+            if pause:
+                time.sleep(pause)
+        img = np.asarray(hydra.get_output_texture(), dtype=np.float32).reshape(height, width, 4)
+        if not np.isfinite(img).all():
+            raise ValueError(f"{case} contains NaN/Inf")
+        rgb = np.clip(img[::-1, :, :3], 0, 1)
+        path = out / f"{name}.png"
+        Image.fromarray((rgb * 255).astype(np.uint8)).save(path)
+        print(f"{path} ({width}x{height}, {samples} spp, mean={rgb.mean():.4f})")
 
 
 if __name__ == "__main__":
