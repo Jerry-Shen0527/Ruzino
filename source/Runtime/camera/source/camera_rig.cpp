@@ -6,6 +6,7 @@
 #include <pxr/usd/usd/editContext.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usdGeom/camera.h>
+#include <pxr/usd/usdGeom/metrics.h>
 #include <pxr/usd/usdGeom/xformable.h>
 #include <spdlog/spdlog.h>
 
@@ -101,18 +102,19 @@ void CameraRig::set_mode(CameraMode mode, bool persist_pose)
     if (mode == CameraMode::ThirdPerson) {
         camera_ = std::make_unique<ThirdPersonCamera>();
         auto* third = static_cast<ThirdPersonCamera*>(camera_.get());
-        // Default orbit: 10 units in front; callers (viewport menu) refine
-        // target/distance with a raycast after switching.
-        third->LookTo(pos, dir, 10.0);
+        // Resolve the stage up axis before converting to orbit angles.
+        third->BindPersistencePrim(persist_prim_);
+        if (persist_pose)
+            third->LookTo(pos, dir, 10.0);
     }
     else {
         camera_ = std::make_unique<FirstPersonCamera>();
         auto* first = static_cast<FirstPersonCamera*>(camera_.get());
+        first->BindPersistencePrim(persist_prim_);
         first->LookTo(pos, dir, up);
     }
     camera_->SetMoveSpeed(speed);
     camera_->SetLens(lens);
-    camera_->BindPersistencePrim(persist_prim_);
     mode_ = mode;
 
     // The mode is part of the persisted view (rig:mode on the metadata
@@ -151,9 +153,9 @@ void CameraRig::EnsureMetadataPrim(const pxr::UsdStageRefPtr& stage)
     // back (persist_pose=false keeps the saved pose on the prim intact).
     int mode_i = -1;
     persist_prim_.GetAttribute(pxr::TfToken("rig:mode")).Get(&mode_i);
-    if (mode_i == static_cast<int>(CameraMode::FirstPerson) &&
-        mode_ == CameraMode::ThirdPerson) {
-        set_mode(CameraMode::FirstPerson, /*persist_pose=*/false);
+    if (mode_i == static_cast<int>(CameraMode::FirstPerson) ||
+        mode_i == static_cast<int>(CameraMode::ThirdPerson)) {
+        set_mode(static_cast<CameraMode>(mode_i), /*persist_pose=*/false);
     }
 
     if (camera_) {
@@ -174,6 +176,17 @@ void CameraRig::migrate_legacy_free_camera(const pxr::UsdStageRefPtr& stage)
     auto legacy = stage->GetPrimAtPath(kLegacyFreeCameraPath);
     if (!legacy)
         return;
+
+    // Old editor files stored a Z-up orbit on /FreeCamera but omitted
+    // upAxis. USD's Y fallback then puts the sky on its side. A camera
+    // name alone is insufficient evidence, and authored axes always win.
+    if (!stage->HasAuthoredMetadata(pxr::UsdGeomTokens->upAxis) &&
+        legacy.IsA<pxr::UsdGeomCamera>() &&
+        legacy.GetAttribute(pxr::TfToken("third_person:target"))
+            .HasAuthoredValueOpinion()) {
+        pxr::UsdEditContext edit_ctx(stage, stage->GetRootLayer());
+        pxr::UsdGeomSetStageUpAxis(stage, pxr::UsdGeomTokens->z);
+    }
 
     if (prim_has_transform_keys(legacy)) {
         // Animated legacy rig: it IS scene content now — adopt it as the

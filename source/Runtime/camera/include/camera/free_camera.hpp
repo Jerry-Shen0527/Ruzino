@@ -119,6 +119,11 @@ class CAMERA_API BaseCamera {
     {
         return m_Stage;
     }
+    bool IsYUp() const { return m_YUp; }
+    pxr::GfVec3d WorldUp() const
+    {
+        return m_YUp ? pxr::GfVec3d(0, 1, 0) : pxr::GfVec3d(0, 0, 1);
+    }
 
     // Capture/restore the pose without USD xform semantics — the lock
     // system samples scene cameras into the rig with SetPoseFromMatrix.
@@ -178,6 +183,7 @@ class CAMERA_API BaseCamera {
     // ticks; Animate() folds this into the per-tick interaction flag so
     // the camera lock still sees them as user-driven.
     bool m_PendingExternalInteraction = false;
+    bool m_YUp = false;
 
     pxr::UsdPrim m_PersistPrim;
     pxr::UsdStageWeakPtr m_Stage;
@@ -215,10 +221,11 @@ class CAMERA_API FirstPersonCamera : public BaseCamera {
         pxr::GfVec3d cameraMoveVec,
         pxr::GfRotation cameraRotation);
 
-    pxr::GfVec2d mousePos;
-    pxr::GfVec2d mousePosPrev;
-    pxr::GfVec2d mousePosDamp;
+    pxr::GfVec2d mousePos{ 0.0 };
+    pxr::GfVec2d mousePosPrev{ 0.0 };
+    pxr::GfVec2d mousePosDamp{ 0.0 };
     bool isMoving = false;
+    bool pan_drag = false;
 
     typedef enum {
         MoveUp,

@@ -10,12 +10,14 @@
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/camera.h>
+#include <pxr/usd/usdGeom/metrics.h>
 #include <pxr/usd/usdGeom/xform.h>
 #include <pxr/usd/usdGeom/xformable.h>
 
 #include <cmath>
 
 #include "camera/camera_rig.hpp"
+#include "camera/keycodes.h"
 #include "camera/xform_keyframing.h"
 
 using namespace Ruzino;
@@ -101,6 +103,7 @@ TEST(CameraRig, LegacyStaticFreeCameraMigrates)
 
     CameraRig rig;
     rig.EnsureMetadataPrim(stage);
+    EXPECT_EQ(pxr::UsdGeomGetStageUpAxis(stage), pxr::UsdGeomTokens->z);
 
     auto legacy_prim = stage->GetPrimAtPath(pxr::SdfPath("/FreeCamera"));
     ASSERT_TRUE(legacy_prim);
@@ -114,6 +117,134 @@ TEST(CameraRig, LegacyStaticFreeCameraMigrates)
     ASSERT_TRUE(rig.third_person());
     expect_vec3_near(
         rig.third_person()->GetTargetPosition(), pxr::GfVec3d(1, 2, 3));
+}
+
+TEST(CameraRig, LegacyOrbitRespectsAuthoredAxis)
+{
+    auto stage = pxr::UsdStage::CreateInMemory();
+    ASSERT_TRUE(pxr::UsdGeomSetStageUpAxis(stage, pxr::UsdGeomTokens->y));
+    auto legacy =
+        pxr::UsdGeomCamera::Define(stage, pxr::SdfPath("/FreeCamera"));
+    legacy.GetPrim()
+        .CreateAttribute(
+            pxr::TfToken("third_person:target"),
+            pxr::SdfValueTypeNames->Double3)
+        .Set(pxr::GfVec3d(0));
+    CameraRig rig;
+    rig.EnsureMetadataPrim(stage);
+    EXPECT_EQ(pxr::UsdGeomGetStageUpAxis(stage), pxr::UsdGeomTokens->y);
+}
+
+TEST(CameraRig, FirstPersonYawPreservesStageUp)
+{
+    for (auto axis : { pxr::UsdGeomTokens->y, pxr::UsdGeomTokens->z }) {
+        auto stage = pxr::UsdStage::CreateInMemory();
+        ASSERT_TRUE(pxr::UsdGeomSetStageUpAxis(stage, axis));
+        CameraRig rig;
+        rig.EnsureMetadataPrim(stage);
+        rig.set_mode(CameraMode::FirstPerson);
+        auto* cam = rig.first_person();
+        ASSERT_TRUE(cam);
+        auto up = axis == pxr::UsdGeomTokens->y ? pxr::GfVec3d(0, 1, 0)
+                                               : pxr::GfVec3d(0, 0, 1);
+        cam->LookTo(pxr::GfVec3d(0), pxr::GfVec3d(1, 0, 0), up);
+        cam->MousePosUpdate(0, 0);
+        cam->Animate(0.016);
+        cam->MouseButtonUpdate(camera_keys::kMouseMiddle, camera_keys::kPress, 0);
+        cam->MousePosUpdate(50, 0);
+        cam->Animate(0.016);
+        expect_vec3_near(cam->GetUp(), up);
+        EXPECT_LT(cam->GetDir()[0], 0.99999);
+    }
+}
+
+TEST(CameraRig, BoardwalkPanAndMovement)
+{
+    auto stage = pxr::UsdStage::CreateInMemory();
+    ASSERT_TRUE(pxr::UsdGeomSetStageUpAxis(stage, pxr::UsdGeomTokens->y));
+    CameraRig rig;
+    rig.EnsureMetadataPrim(stage);
+    rig.set_mode(CameraMode::FirstPerson);
+    auto* cam = rig.first_person();
+    ASSERT_TRUE(cam);
+    const pxr::GfVec3d up(0, 1, 0), forward(0, 0, -1);
+    const pxr::GfVec3d eye(0.46, 1.48, 6.5);
+    cam->LookTo(eye, forward, up);
+    cam->MousePosUpdate(500, 300);
+    cam->MouseButtonUpdate(
+        camera_keys::kMouseMiddle, camera_keys::kPress, camera_keys::kModShift);
+    rig.Animate(0.016);
+    expect_vec3_near(cam->GetPosition(), eye);
+    cam->MousePosUpdate(580, 340);
+    rig.Animate(0.016);
+    auto moved = cam->GetPosition();
+    EXPECT_LT(moved[0], eye[0]);
+    EXPECT_GT(moved[1], eye[1]);
+    EXPECT_NEAR(moved[2], eye[2], 1e-6);
+    expect_vec3_near(cam->GetUp(), up);
+    expect_vec3_near(cam->GetDir(), forward);
+    EXPECT_TRUE(rig.consume_user_interaction());
+    cam->MouseButtonUpdate(camera_keys::kMouseMiddle, camera_keys::kRelease, 0);
+    cam->MousePosUpdate(800, 100);
+    rig.Animate(0.016);
+    expect_vec3_near(cam->GetPosition(), moved);
+    cam->KeyboardUpdate(camera_keys::W, 0, camera_keys::kPress, 0);
+    rig.Animate(0.25);
+    cam->KeyboardUpdate(camera_keys::W, 0, camera_keys::kRelease, 0);
+    expect_vec3_near(cam->GetPosition(), moved + 0.25 * forward);
+
+    CameraRig reopened;
+    reopened.EnsureMetadataPrim(stage);
+    ASSERT_TRUE(reopened.first_person());
+    expect_vec3_near(reopened.camera()->GetPosition(), cam->GetPosition());
+    expect_vec3_near(reopened.camera()->GetUp(), up);
+}
+
+TEST(CameraRig, YUpOrbitSwitchAndResyncPreserveView)
+{
+    auto stage = pxr::UsdStage::CreateInMemory();
+    ASSERT_TRUE(pxr::UsdGeomSetStageUpAxis(stage, pxr::UsdGeomTokens->y));
+    CameraRig rig;
+    rig.EnsureMetadataPrim(stage);
+    rig.set_mode(CameraMode::FirstPerson);
+    const pxr::GfVec3d up(0, 1, 0), forward(0, 0, -1);
+    const pxr::GfVec3d eye(0.46, 1.48, 6.5);
+    rig.first_person()->LookTo(eye, forward, up);
+    rig.set_mode(CameraMode::ThirdPerson);
+    auto* cam = rig.third_person();
+    ASSERT_TRUE(cam);
+    rig.Animate(0.016);
+    expect_vec3_near(cam->GetPosition(), eye);
+    expect_vec3_near(cam->GetUp(), up);
+    expect_vec3_near(cam->GetDir(), forward);
+    const auto pivot = cam->GetTargetPosition();
+    cam->MouseScrollUpdate(0, 1);
+    rig.Animate(0.016);
+    EXPECT_LT(cam->GetPosition()[2], eye[2]);
+    expect_vec3_near(cam->GetTargetPosition(), pivot);
+    expect_vec3_near(cam->GetDir(), forward);
+    cam->MouseScrollUpdate(0, -1);
+    rig.Animate(0.016);
+    expect_vec3_near(cam->GetPosition(), eye);
+    CameraRig reopened;
+    reopened.EnsureMetadataPrim(stage);
+    ASSERT_TRUE(reopened.third_person());
+    expect_vec3_near(reopened.camera()->GetPosition(), eye);
+    expect_vec3_near(reopened.camera()->GetDir(), forward);
+    expect_vec3_near(reopened.camera()->GetUp(), up);
+    cam->SetView(rig.view_frustum(nullptr, 1.7));
+    cam->MouseButtonUpdate(
+        camera_keys::kMouseMiddle, camera_keys::kPress, camera_keys::kModShift);
+    cam->MousePosUpdate(50, 0);
+    rig.Animate(0.016);
+    EXPECT_LT(cam->GetPosition()[0], eye[0]);
+    expect_vec3_near(cam->GetDir(), forward);
+    cam->MouseButtonUpdate(camera_keys::kMouseMiddle, camera_keys::kRelease, 0);
+    cam->SetCameraStateFromMatrix(eye, forward, up);
+    rig.Animate(0.016);
+    expect_vec3_near(cam->GetPosition(), eye);
+    expect_vec3_near(cam->GetDir(), forward);
+    expect_vec3_near(cam->GetUp(), up);
 }
 
 TEST(CameraRig, LegacyKeyedFreeCameraAdoptedAsSceneCamera)
@@ -138,6 +269,7 @@ TEST(CameraRig, LegacyKeyedFreeCameraAdoptedAsSceneCamera)
     auto legacy_prim = stage->GetPrimAtPath(pxr::SdfPath("/FreeCamera"));
     ASSERT_TRUE(legacy_prim);
     // Animated legacy rig stays visible and is marked as the main camera.
+    EXPECT_FALSE(stage->HasAuthoredMetadata(pxr::UsdGeomTokens->upAxis));
     EXPECT_FALSE(legacy_prim.IsHidden());
     bool is_main = false;
     ASSERT_TRUE(

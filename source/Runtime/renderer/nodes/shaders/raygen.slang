@@ -68,8 +68,10 @@ RayInfo setupPrimaryRay(
     float2 seed2 = float2(random_float(seed), random_float(seed));
     float2 randomDisk = lensRadius * sample_disk(seed2);
     float3 offset = cameraRight * randomDisk.x + cameraUp * randomDisk.y;
-    float3 focusPoint = ray.Origin + cameraParams.focusDistance *
-                                         normalize(viewPos.xyz - ray.Origin);
+    // Focus distance is axial. Using the unit direction directly would
+    // bend the plane of sharp focus into a sphere at the frame edges.
+    float3 focusPoint = viewPos.xyz * (max(cameraParams.focusDistance, 1e-5)
+                                      / max(abs(viewPos.z), 1e-8));
 
     ray.Origin += offset;
     ray.Direction = normalize(focusPoint - ray.Origin);

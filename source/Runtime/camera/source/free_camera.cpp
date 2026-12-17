@@ -3,6 +3,7 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/usd/sdf/types.h>
 #include <pxr/usd/usd/editContext.h>
+#include <pxr/usd/usdGeom/metrics.h>
 #include <pxr/usd/usdGeom/xformCache.h>
 #include <spdlog/spdlog.h>
 
@@ -94,7 +95,9 @@ bool BaseCamera::ConsumePendingInteraction()
 void BaseCamera::BindPersistencePrim(const pxr::UsdPrim& prim)
 {
     m_PersistPrim = prim;
-    m_Stage = prim.GetStage();
+    m_Stage = prim ? prim.GetStage() : pxr::UsdStageWeakPtr();
+    m_YUp = m_Stage &&
+            pxr::UsdGeomGetStageUpAxis(m_Stage) == pxr::UsdGeomTokens->y;
     LoadMoveSpeed();
 }
 
@@ -166,6 +169,13 @@ void FirstPersonCamera::MouseButtonUpdate(int button, int action, int mods)
     }
 
     auto cameraButton = mouseButtonMap.at(button);
+    if (cameraButton == MouseButtons::Middle) {
+        // Latch the gesture until release, just like orbit mode. Discard
+        // motion from before the press (e.g. moving in from another panel).
+        pan_drag = action == camera_keys::kPress &&
+                   (mods & camera_keys::kModShift) != 0;
+        mousePosPrev = mousePos;
+    }
     if (action == camera_keys::kPress) {
         mouseButtonState[cameraButton] = true;
     }
@@ -275,17 +285,21 @@ void FirstPersonCamera::Animate(double deltaT)
     bool cameraDirty = false;
     pxr::GfRotation cameraRotation = pxr::GfRotation().SetIdentity();
 
-    // Use middle button for rotation (Blender-style)
+    pxr::GfVec3d pan(0.0);
     if (mouseButtonState[MouseButtons::Middle] &&
         (mouseMove[0] != 0 || mouseMove[1] != 0)) {
-        double yaw = m_RotateSpeed * mouseMove[0];
-        double pitch = m_RotateSpeed * mouseMove[1];
-
-        cameraRotation =
-            pxr::GfRotation(pxr::GfVec3d(0.0, 0.0, 1.0), -yaw) * cameraRotation;
-        cameraRotation =
-            pxr::GfRotation(m_CameraRight, -pitch) * cameraRotation;
-
+        if (pan_drag) {
+            // Drag the scene with the cursor. Wheel speed also controls pan.
+            pan = (mouseMove[1] * m_CameraUp - mouseMove[0] * m_CameraRight) *
+                  (m_MoveSpeed * 0.005);
+        }
+        else {
+            cameraRotation =
+                pxr::GfRotation(WorldUp(), -m_RotateSpeed * mouseMove[0]);
+            cameraRotation =
+                pxr::GfRotation(m_CameraRight, -m_RotateSpeed * mouseMove[1]) *
+                cameraRotation;
+        }
         cameraDirty = true;
     }
 
@@ -300,7 +314,7 @@ void FirstPersonCamera::Animate(double deltaT)
     const pxr::GfVec3d& cameraMoveVec = translateResult.second;
 
     if (cameraDirty) {
-        UpdateCamera(cameraMoveVec, cameraRotation);
+        UpdateCamera(cameraMoveVec + pan, cameraRotation);
     }
 
     // Track interaction for event emission / camera-lock arbitration.
@@ -311,6 +325,11 @@ void FirstPersonCamera::Animate(double deltaT)
 
 void FirstPersonCamera::AnimateSmooth(double deltaT)
 {
+    if (pan_drag) {
+        isMoving = false;
+        Animate(deltaT);
+        return;
+    }
     const double c_DampeningRate = 7.5;
     double dampenWeight = exp(-c_DampeningRate * deltaT);
 
@@ -345,7 +364,7 @@ void FirstPersonCamera::AnimateSmooth(double deltaT)
         double pitch = m_RotateSpeed * mouseMove[1];
 
         cameraRotation =
-            pxr::GfRotation(pxr::GfVec3d(0.0, 1.0, 0.0), -yaw) * cameraRotation;
+            pxr::GfRotation(WorldUp(), -yaw) * cameraRotation;
         cameraRotation =
             pxr::GfRotation(m_CameraRight, -pitch) * cameraRotation;
 
@@ -469,6 +488,8 @@ void ThirdPersonCamera::MouseButtonUpdate(int button, int action, int mods)
 
 void ThirdPersonCamera::MouseScrollUpdate(double xoffset, double yoffset)
 {
+    if (yoffset == 0.0)
+        return;
     const double scrollFactor = 1.15f;
     double oldDistance = m_Distance;
     m_Distance = std::clamp(
@@ -523,25 +544,11 @@ void ThirdPersonCamera::SetCameraStateFromMatrix(
     // This allows us to use BaseLookAt while preserving the exact orientation
     pxr::GfVec3d implicit_target = position + direction * m_Distance;
 
-    // Apply gimbal lock protection (same as Animate method)
     pxr::GfVec3d protected_up = up;
-
-    // Check if we're near the poles (direction nearly parallel to Z-axis)
-    double dir_z_component = std::abs(direction[2]);
-    if (dir_z_component > 0.98) {  // Near vertical (< ~11 degrees from pole)
-        // Use a horizontal up vector to avoid gimbal lock
-        // Calculate it perpendicular to the view direction in XY plane
-        double dir_xy_length = std::sqrt(
-            direction[0] * direction[0] + direction[1] * direction[1]);
-        if (dir_xy_length > 0.01) {
-            // Use perpendicular in XY plane
-            protected_up =
-                pxr::GfVec3d(-direction[1], direction[0], 0.0).GetNormalized();
-        }
-        else {
-            // Almost exactly at pole, use arbitrary horizontal vector
-            protected_up = pxr::GfVec3d(1.0, 0.0, 0.0);
-        }
+    if (std::abs(pxr::GfDot(direction, up)) > 0.9999) {
+        protected_up = std::abs(direction[0]) < 0.9
+                           ? pxr::GfVec3d(1, 0, 0)
+                           : pxr::GfVec3d(0, 1, 0);
     }
 
     // Use BaseLookAt to set all internal vectors properly
@@ -579,7 +586,7 @@ bool ThirdPersonCamera::AnimateFollowTarget(double deltaT)
     pxr::UsdGeomXformCache xform_cache;
     pxr::GfVec3d target =
         xform_cache.GetLocalToWorldTransform(prim).ExtractTranslation();
-    target[2] += m_FollowHeightOffset;
+    target += WorldUp() * m_FollowHeightOffset;
 
     if (!m_HadFollowTarget) {
         // Snap on (re)acquire instead of swooping across the scene.
@@ -676,29 +683,27 @@ bool ThirdPersonCamera::AnimateTranslation(const pxr::GfMatrix3d& viewMatrix)
     return false;
 }
 
+// The horizontal basis is (+X,+Y) for Z-up and (+X,-Z) for Y-up.
+// Keep this inverse paired with CartesianToSpherical and camera-lock resync.
+static pxr::GfVec3d orbit_offset(double yaw, double pitch, bool y_up)
+{
+    const double x = std::cos(pitch) * std::cos(yaw);
+    const double y = std::cos(pitch) * std::sin(yaw);
+    const double z = std::sin(pitch);
+    return y_up ? pxr::GfVec3d(x, z, -y) : pxr::GfVec3d(x, y, z);
+}
+
 void ThirdPersonCamera::UpdatePoseFromSpherical()
 {
-    // Z-up spherical coordinates: offset from target to camera
-    // pitch = 90° => camera above, pitch = -90° => camera below
-    double x = m_Distance * cos(m_Pitch) * cos(m_Yaw);
-    double y = m_Distance * cos(m_Pitch) * sin(m_Yaw);
-    double z = m_Distance * sin(m_Pitch);
-    pxr::GfVec3d offset(x, y, z);
+    auto offset = orbit_offset(m_Yaw, m_Pitch, IsYUp());
+    m_CameraPos = m_TargetPos + offset * m_Distance;
+    m_CameraDir = -offset;
 
-    m_CameraPos = m_TargetPos + offset;
-    m_CameraDir = -offset.GetNormalized();
-
-    pxr::GfVec3d world_up(0, 0, 1);
-
-    if (cos(m_Pitch) < 0) {
-        world_up = pxr::GfVec3d(0, 0, -1);
-    }
-
-    // Avoid gimbal lock when looking straight up/down (Pitch near +/- 90,
-    // 270)
-    if (std::abs(std::cos(m_Pitch)) < 0.02) {
-        world_up = pxr::GfVec3d(-sin(m_Yaw), cos(m_Yaw), 0);
-    }
+    auto world_up = WorldUp();
+    if (cos(m_Pitch) < 0)
+        world_up = -world_up;
+    if (std::abs(std::cos(m_Pitch)) < 0.02)
+        world_up = orbit_offset(m_Yaw + M_PI / 2, 0, IsYUp());
 
     m_CameraRight = pxr::GfCross(m_CameraDir, world_up).GetNormalized();
     m_CameraUp = pxr::GfCross(m_CameraRight, m_CameraDir).GetNormalized();
@@ -780,9 +785,9 @@ void ThirdPersonCamera::CartesianToSpherical(
         elevation = 0.0;
         return;
     }
-    // Z-up coordinate system
-    elevation = std::asin(cartesian[2] / length);
-    azimuth = std::atan2(cartesian[1], cartesian[0]);
+    const double vertical = IsYUp() ? cartesian[1] : cartesian[2];
+    elevation = std::asin(std::clamp(vertical / length, -1.0, 1.0));
+    azimuth = std::atan2(IsYUp() ? -cartesian[2] : cartesian[1], cartesian[0]);
 }
 
 void ThirdPersonCamera::ResyncSphericalFromPose()
@@ -792,9 +797,8 @@ void ThirdPersonCamera::ResyncSphericalFromPose()
         return;
 
     // offset direction (target -> camera) = -Dir
-    pxr::GfVec3d offsetDir = -dir;
-    double pitch = std::asin(std::max(-1.0, std::min(1.0, offsetDir[2])));
-    double yaw = std::atan2(offsetDir[1], offsetDir[0]);
+    double yaw, pitch, length;
+    CartesianToSpherical(-dir, yaw, pitch, length);
 
     // The orbit model cannot represent |pitch| beyond its gimbal-lock
     // limit (same clamp as AnimateOrbit). Clamp FIRST and derive the
@@ -804,10 +808,7 @@ void ThirdPersonCamera::ResyncSphericalFromPose()
     // a position jump would be far more visible).
     const double kPitchLimit = M_PI / 2.0 * 0.98;
     pitch = std::clamp(pitch, -kPitchLimit, kPitchLimit);
-    pxr::GfVec3d clampedOffset(
-        std::cos(pitch) * std::cos(yaw),
-        std::cos(pitch) * std::sin(yaw),
-        std::sin(pitch));
+    const auto clampedOffset = orbit_offset(yaw, pitch, IsYUp());
 
     SetTargetPosition(GetPosition() - clampedOffset * m_Distance);
     SetRotation(yaw, pitch);
