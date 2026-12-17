@@ -8,6 +8,8 @@
 #include <rzconsole/imgui_console.h>
 #include <rzconsole/spdlog_console_sink.h>
 #include <spdlog/spdlog.h>
+#include <imgui.h>
+#include <RHI/interaction_trace.hpp>
 
 #include <any>
 #include <atomic>
@@ -20,6 +22,7 @@
 #include <rzpython/interpreter.hpp>
 #include <rzpython/rzpython.hpp>
 #include <rzpython/tcp_server.hpp>
+#include <utility>
 
 #include "GCore/algorithms/intersection.h"
 #include "GCore/geom_payload.hpp"
@@ -36,6 +39,7 @@
 #include "pxr/usd/sdf/propertySpec.h"
 #include "pxr/usd/usd/stage.h"
 #include "stage/stage.hpp"
+#include "geometry_graph_execution.hpp"
 #include "usd_nodejson.hpp"
 #include "widgets/animation/animation_widget.h"
 #include "widgets/usdtree/usd_fileviewer.h"
@@ -161,30 +165,31 @@ static void create_geometry_editor(
     desc.json_path = json_path;
     desc.system = system;
     desc.stage = stage;
+    desc.execution =
+        std::make_shared<GeometryGraphExecution>(stage, window, json_path);
 
-    // Per-editor viewport-input buffers. Each editor subscribes to the
-    // broadcast events once and caches the latest snapshot here; the per-frame
-    // callback below reads (and consumes) from this buffer. Because every
-    // editor has its own buffer, there is no cross-editor starvation — this
-    // is the fix for brush_capture failing when multiple editors are open.
-    // See GUI/viewport_events.h.
-    auto brush_buf = std::make_shared<ViewportBrushState>();
-    auto pick_buf = std::make_shared<std::shared_ptr<PickEvent>>();
-
-    window->events().subscribe_any(
-        ViewportEvents::BRUSH_STATE, [brush_buf](const std::any& data) {
-            try {
-                *brush_buf = std::any_cast<ViewportBrushState>(data);
-            }
-            catch (const std::bad_any_cast&) {
+    // Each editor consumes its own snapshot. Its frame callback owns the
+    // buffers and the subscriptions, so closing the editor removes both.
+    struct ViewportInput {
+        ViewportBrushState brush;
+        std::shared_ptr<PickEvent> pick;
+        EventBus::Subscription brush_subscription;
+        EventBus::Subscription pick_subscription;
+    };
+    auto input = std::make_shared<ViewportInput>();
+    input->brush_subscription = window->events().subscribe_any_scoped(
+        ViewportEvents::BRUSH_STATE,
+        [buffer = input.get()](const std::any& data) {
+            if (const auto* brush = std::any_cast<ViewportBrushState>(&data)) {
+                buffer->brush = *brush;
             }
         });
-    window->events().subscribe_any(
-        ViewportEvents::PICK_EVENT, [pick_buf](const std::any& data) {
-            try {
-                *pick_buf = std::any_cast<std::shared_ptr<PickEvent>>(data);
-            }
-            catch (const std::bad_any_cast&) {
+    input->pick_subscription = window->events().subscribe_any_scoped(
+        ViewportEvents::PICK_EVENT,
+        [buffer = input.get()](const std::any& data) {
+            if (const auto* pick =
+                    std::any_cast<std::shared_ptr<PickEvent>>(&data)) {
+                buffer->pick = *pick;
             }
         });
 
@@ -192,8 +197,15 @@ static void create_geometry_editor(
         std::move(create_node_imgui_widget(desc));
     node_widget->set_editor_info(json_path.GetString(), "geom");
 
-    node_widget->SetCallBack([stage, json_path, system, brush_buf, pick_buf](
+    node_widget->SetCallBack([stage, json_path, system, input](
                                  Window*, IWidget*) {
+        // Pick/brush callbacks also run for hidden tabs. Never execute or
+        // clear the modifier layer behind the static scheduler's back.
+        if (stage->graph_cook_status(json_path)) {
+            input->pick.reset();
+            input->brush.new_point = false;
+            return;
+        }
         GeomPayload geom_global_params;
 #ifdef GEOM_USD_EXTENSION
         geom_global_params.stage = stage->get_usd_stage();
@@ -243,14 +255,12 @@ static void create_geometry_editor(
         // Pull the latest viewport-input snapshots into the payload, then
         // consume them (clear the per-frame flags) so this editor only
         // reacts to each event once.
-        geom_global_params.brush_point = brush_buf->point;
-        geom_global_params.brush_time = brush_buf->time;
-        geom_global_params.brush_active = brush_buf->active;
-        geom_global_params.brush_new_point = brush_buf->new_point;
-        geom_global_params.pick = *pick_buf;
-
-        brush_buf->new_point = false;
-        pick_buf->reset();
+        geom_global_params.brush_point = input->brush.point;
+        geom_global_params.brush_time = input->brush.time;
+        geom_global_params.brush_active = input->brush.active;
+        geom_global_params.brush_new_point = input->brush.new_point;
+        geom_global_params.pick = std::exchange(input->pick, nullptr);
+        input->brush.new_point = false;
 
         system->set_global_params(geom_global_params);
 
@@ -384,16 +394,9 @@ class PythonConsoleWidgetFactory : public IWidgetFactory {
     }
 };
 
-// --- Main-panel widget factories -------------------------------------------
-// Shared by the initial registration, the "stage_reloaded" recreation and the
-// Window menu reopen entries. tracker keeps the app-level handle to the live
-// UsdviewEngine (used for the per-frame finish_render() call) up to date.
-std::unique_ptr<UsdviewEngine> make_render_widget(
-    Stage* stage,
-    std::shared_ptr<UsdviewEngine*> tracker)
+std::unique_ptr<UsdviewEngine> make_render_widget(Stage* stage)
 {
     auto render = std::make_unique<UsdviewEngine>(stage);
-    *tracker = render.get();
 
     render->SetCallBack([](Window* window, IWidget* render_widget) {
         auto* engine = dynamic_cast<UsdviewEngine*>(render_widget);
@@ -409,93 +412,6 @@ std::unique_ptr<UsdviewEngine> make_render_widget(
     });
     return render;
 }
-
-class RenderViewportWidgetFactory : public IWidgetFactory {
-   public:
-    RenderViewportWidgetFactory(
-        Stage* stage,
-        std::shared_ptr<UsdviewEngine*> tracker)
-        : stage_(stage),
-          tracker_(std::move(tracker))
-    {
-    }
-
-    std::unique_ptr<IWidget> Create(
-        const std::vector<std::unique_ptr<IWidget>>&) override
-    {
-        return make_render_widget(stage_, tracker_);
-    }
-
-   private:
-    Stage* stage_;
-    std::shared_ptr<UsdviewEngine*> tracker_;
-};
-
-// The stage panels share one StagePanelsState (selection + material cache),
-// so the tree and the inspector always agree no matter which factory or
-// recreation path created them.
-class StageViewerWidgetFactory : public IWidgetFactory {
-   public:
-    StageViewerWidgetFactory(
-        Stage* stage,
-        std::shared_ptr<StagePanelsState> state)
-        : stage_(stage),
-          state_(std::move(state))
-    {
-    }
-
-    std::unique_ptr<IWidget> Create(
-        const std::vector<std::unique_ptr<IWidget>>&) override
-    {
-        return std::make_unique<StageViewerWidget>(stage_, state_);
-    }
-
-   private:
-    Stage* stage_;
-    std::shared_ptr<StagePanelsState> state_;
-};
-
-class InspectorWidgetFactory : public IWidgetFactory {
-   public:
-    InspectorWidgetFactory(
-        Stage* stage,
-        std::shared_ptr<StagePanelsState> state)
-        : stage_(stage),
-          state_(std::move(state))
-    {
-    }
-
-    std::unique_ptr<IWidget> Create(
-        const std::vector<std::unique_ptr<IWidget>>&) override
-    {
-        return std::make_unique<InspectorWidget>(stage_, state_);
-    }
-
-   private:
-    Stage* stage_;
-    std::shared_ptr<StagePanelsState> state_;
-};
-
-class AnimationWidgetFactory : public IWidgetFactory {
-   public:
-    AnimationWidgetFactory(
-        Stage* stage,
-        std::shared_ptr<StagePanelsState> state)
-        : stage_(stage),
-          state_(std::move(state))
-    {
-    }
-
-    std::unique_ptr<IWidget> Create(
-        const std::vector<std::unique_ptr<IWidget>>&) override
-    {
-        return std::make_unique<AnimationWidget>(stage_, state_);
-    }
-
-   private:
-    Stage* stage_;
-    std::shared_ptr<StagePanelsState> state_;
-};
 
 // --- Remote-script main-thread marshaling ----------------------------------
 // Stage and pxr USD objects are not thread-safe; the Python TCP server used
@@ -550,7 +466,24 @@ int main(int argc, char* argv[])
             spdlog::set_level(spdlog::level::err);
     }
     spdlog::set_pattern("%^[%T] %n: %v%$");
+    struct TraceLifetime {
+        ~TraceLifetime() { ui_trace::stop(); }
+    } trace_lifetime;
+    const bool trace_startup =
+        argc > 1 && std::string_view(argv[1]) == "--trace-ui";
+    if (trace_startup)
+        ui_trace::start();
     auto window = std::make_unique<Window>();
+    window->register_function_before_frame([](Window*) {
+        if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
+            if (ui_trace::enabled())
+                ui_trace::stop();
+            else
+                ui_trace::start();
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_F8, false))
+            ui_trace::emit("user.marker", "F8");
+    });
 
     // Set MaterialX standard library path using USD's TfSetenv (preferred
     // method)
@@ -566,9 +499,10 @@ int main(int argc, char* argv[])
     python::initialize();
     // Check for command line arguments to specify USD file
     std::unique_ptr<Stage> stage;
-    if (argc > 1) {
+    const int stage_arg = trace_startup ? 2 : 1;
+    if (argc > stage_arg) {
         // Use custom stage path from command line
-        std::string stage_path = argv[1];
+        std::string stage_path = argv[stage_arg];
         stage = create_custom_global_stage(stage_path);
     }
     else {
@@ -576,12 +510,8 @@ int main(int argc, char* argv[])
         stage = create_global_stage();
     }
 
-    // Route raw window input into the stage's gameplay input snapshot; the
-    // frame boundary callback below must be registered ahead of stage->tick
-    // so "pressed this frame" edges live for exactly one tick.
+    // Stage::tick reads the events polled before the frame.
     window->set_input_state(&stage->get_input_state());
-    window->register_function_before_frame(
-        [&stage](Window* window) { stage->get_input_state().begin_frame(); });
 
 #ifdef REAL_TIME
     window->register_function_before_frame(
@@ -591,34 +521,50 @@ int main(int argc, char* argv[])
     window->register_function_before_frame(
         [&stage](Window* window) { stage->tick(1.0f / 60.f); });
 #endif
-    // Add a sphere
-
-    auto render_tracker = std::make_shared<UsdviewEngine*>(nullptr);
     auto panels_state = std::make_shared<StagePanelsState>();
+    panels_state->listen_to_viewport(window->events());
 
-    window->register_widget(make_render_widget(stage.get(), render_tracker));
-    window->register_widget(
-        std::make_unique<StageViewerWidget>(stage.get(), panels_state));
-    window->register_widget(
-        std::make_unique<InspectorWidget>(stage.get(), panels_state));
-    window->register_widget(
-        std::make_unique<AnimationWidget>(stage.get(), panels_state));
-
-    // Panels can be closed with their X button; keep them reopenable from
-    // the Window menu.
-    window->register_openable_widget(
-        std::make_unique<RenderViewportWidgetFactory>(
-            stage.get(), render_tracker),
-        { "Window", "Hydra Renderer" });
-    window->register_openable_widget(
-        std::make_unique<StageViewerWidgetFactory>(stage.get(), panels_state),
-        { "Window", "Stage Viewer" });
-    window->register_openable_widget(
-        std::make_unique<InspectorWidgetFactory>(stage.get(), panels_state),
-        { "Window", "Inspector" });
-    window->register_openable_widget(
-        std::make_unique<AnimationWidgetFactory>(stage.get(), panels_state),
-        { "Window", "Animation" });
+    constexpr auto viewport_name = "Hydra Renderer";
+    window->register_panel(
+        {
+            .window_name = viewport_name,
+            .create = [&stage] { return make_render_widget(stage.get()); },
+            .dock = PanelDock::Center,
+            .recreate_on_reload = true,
+        });
+    window->register_panel(
+        {
+            .window_name = "Stage Viewer",
+            .create =
+                [&stage, panels_state] {
+                    return std::make_unique<StageViewerWidget>(
+                        stage.get(), panels_state);
+                },
+            .dock = PanelDock::LeftTop,
+            .recreate_on_reload = true,
+        });
+    window->register_panel(
+        {
+            .window_name = "Inspector",
+            .create =
+                [&stage, panels_state] {
+                    return std::make_unique<InspectorWidget>(
+                        stage.get(), panels_state);
+                },
+            .dock = PanelDock::LeftBottom,
+            .recreate_on_reload = true,
+        });
+    window->register_panel(
+        {
+            .window_name = "Animation",
+            .create =
+                [&stage, panels_state] {
+                    return std::make_unique<AnimationWidget>(
+                        stage.get(), panels_state);
+                },
+            .dock = PanelDock::Bottom,
+            .recreate_on_reload = true,
+        });
 
     // Register Python Console widget in menu
     auto python_console_factory =
@@ -737,34 +683,18 @@ int main(int argc, char* argv[])
         "file_save_as_selected",
         [&stage](const std::string& file_path) { stage->SaveAs(file_path); });
 
-    // Subscribe to stage reload event to recreate widgets
     window->events().subscribe(
-        "stage_reloaded",
-        [&stage, &window, render_tracker, panels_state](const std::string&) {
-            spdlog::info("Stage reloaded, recreating widgets...");
-
-            // Invalidate old render pointer to prevent use-after-free, reset
-            // the shared panel state (old selection/materials are stale), then
-            // recreate the widgets - the old ones are replaced because they
-            // keep the same unique names.
-            *render_tracker = nullptr;
-            *panels_state = StagePanelsState{};
-            window->register_widget(
-                make_render_widget(stage.get(), render_tracker));
-            window->register_widget(
-                std::make_unique<StageViewerWidget>(stage.get(), panels_state));
-            window->register_widget(
-                std::make_unique<InspectorWidget>(stage.get(), panels_state));
-            window->register_widget(
-                std::make_unique<AnimationWidget>(stage.get(), panels_state));
-
-            spdlog::info("Widgets recreated successfully");
+        "stage_reloaded", [&window, panels_state](const std::string&) {
+            panels_state->reset_scene();
+            window->reload_panels();
         });
 
     // Subscribe to material editor events
     window->events().subscribe(
         "material_editor_requested",
         [&stage, &window](const std::string& material_path_str) {
+            ui_trace::Scope open(
+                "material.open_editor", 0, material_path_str.c_str());
             create_material_editor(
                 stage.get(), window.get(), material_path_str);
         });
@@ -773,6 +703,8 @@ int main(int argc, char* argv[])
     window->events().subscribe(
         "materialx_graph_changed",
         [&stage](const std::string& material_path_str) {
+            ui_trace::Scope refresh(
+                "material.usd_refresh", 0, material_path_str.c_str());
             spdlog::info("MaterialX graph changed for: {}", material_path_str);
 
             pxr::SdfPath material_path(material_path_str);
@@ -947,20 +879,17 @@ int main(int argc, char* argv[])
             }
         });
 
-    window->register_function_after_frame([](Window* window) {
-        // Resolve the LIVE viewport every frame instead of trusting the
-        // cached tracker pointer: the panel can be closed with its X
-        // button (which destroys the widget) and the tracker is only
-        // reset on stage_reloaded — a cached pointer would dangle in
-        // between.
+    window->register_function_after_frame([viewport_name](Window* window) {
         if (auto* engine = dynamic_cast<UsdviewEngine*>(
-                window->get_widget("Hydra Renderer"))) {
+                window->get_widget(viewport_name))) {
             engine->finish_render();
         }
     });
 
-    window->register_function_after_frame(
-        [&stage](Window* window) { stage->finish_tick(); });
+    window->register_function_after_frame([&stage](Window*) {
+        stage->finish_tick();
+        stage->get_input_state().begin_frame();
+    });
     window->SetMaximized(true);
 
     // Restore editors that were open in the previous session
@@ -994,7 +923,9 @@ int main(int argc, char* argv[])
         }
     }
 
+    ui_trace::emit("app.ready");
     window->run();
+    ui_trace::stop();
 
     // Main loop is gone: run anything still queued (so a waiting TCP thread
     // is not joined while blocked on a task that will never run), then let

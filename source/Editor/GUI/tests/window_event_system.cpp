@@ -119,6 +119,26 @@ TEST_F(WindowEventSystemTest, EmitWithNoSubscribersIsSafe) {
     });
 }
 
+TEST_F(WindowEventSystemTest, ScopedSubscribersExpireAndCanBeReplaced)
+{
+    int persistent_calls = 0;
+    int panel_calls = 0;
+    events.subscribe_any(
+        "selection", [&](const std::any&) { ++persistent_calls; });
+
+    for (int i = 0; i < 3; ++i) {
+        {
+            auto subscription = events.subscribe_any_scoped(
+                "selection", [&](const std::any&) { ++panel_calls; });
+            events.emit_any("selection", 1);
+        }
+        events.emit_any("selection", 2);
+    }
+
+    EXPECT_EQ(persistent_calls, 6);
+    EXPECT_EQ(panel_calls, 3);
+}
+
 // --- Registration order is delivery order ----------------------------------
 // Subscribers fire in the order they were registered (push-back order). The
 // geometry-editor fix relies on every editor seeing the event, but not on a

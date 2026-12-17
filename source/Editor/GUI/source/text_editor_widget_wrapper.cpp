@@ -80,8 +80,7 @@ bool TextEditorWidget::BuildUI()
     }
 
     // Check for Ctrl+S to save
-    if (ImGui::IsWindowFocused() && ImGui::IsKeyDown(ImGuiKey_LeftCtrl) &&
-        ImGui::IsKeyPressed(ImGuiKey_S)) {
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S)) {
         ApplyChanges();
     }
 

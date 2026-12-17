@@ -2,6 +2,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include "widgets/usdview/usdview_widget.hpp"
+#include "RHI/interaction_trace.hpp"
 
 #include <pxr/imaging/hd/driver.h>
 #include <spdlog/spdlog.h>
@@ -41,6 +42,7 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 class NodeTree;
 
 struct UsdviewEnginePrivateData {
+    bool top_left_origin = false;
     nvrhi::TextureHandle nvrhi_texture = nullptr;
     nvrhi::StagingTextureHandle staging = nullptr;
     nvrhi::Format present_format = nvrhi::Format::RGBA32_FLOAT;
@@ -92,6 +94,8 @@ void UsdviewEngine::ChooseRenderer(
     const pxr::TfTokenVector& available_renderers,
     unsigned i)
 {
+    RZ_UI_EVENT("viewport.renderer", "{}", available_renderers[i].GetText());
+    ui_trace::Scope change_renderer("viewport.switch", 0);
     renderer_->SetRendererPlugin(available_renderers[i]);
     spdlog::info(
         "Switching to renderer {}", available_renderers[i].GetString().c_str());
@@ -104,6 +108,7 @@ void UsdviewEngine::ChooseRenderer(
 
     renderer_->SetEnablePresentation(false);
     data_->nvrhi_texture = nullptr;
+    data_->top_left_origin = false;
 
     this->engine_status.renderer_id = i;
 
@@ -127,20 +132,26 @@ void UsdviewEngine::sync_cam_type_from_rig()
 
 void UsdviewEngine::DrawMenuBar()
 {
-    ImGui::BeginMenuBar();
+    if (!ImGui::BeginMenuBar()) {
+        return;
+    }
     if (ImGui::BeginMenu("Camera")) {
         if (ImGui::BeginMenu("Camera Type")) {
             if (ImGui::MenuItem(
-                    "First Personal",
+                    "First Person",
                     0,
                     this->engine_status.cam_type == CamType::First)) {
                 if (engine_status.cam_type != CamType::First && rig_) {
+                    ui_trace::emit("ui.first_person");
                     rig_->set_mode(camera::CameraMode::FirstPerson);
                     sync_cam_type_from_rig();
                 }
             }
+            ImGui::SetItemTooltip(
+                "Middle drag to look, Shift + middle drag to pan.\n"
+                "WASD to move, Q/E down/up. Scroll to change speed.");
             if (ImGui::MenuItem(
-                    "Third Personal",
+                    "Free Camera (Orbit)",
                     0,
                     this->engine_status.cam_type == CamType::Third)) {
                 if (engine_status.cam_type != CamType::Third && rig_) {
@@ -167,6 +178,7 @@ void UsdviewEngine::DrawMenuBar()
                             1.0 / render_buffer_size_[1]));
 
                     UsdPrim root = stage_->get_usd_stage()->GetPseudoRoot();
+                    ui_trace::Scope pick("viewport.orbit_pick", 0);
                     if (renderer_->TestIntersection(
                             narrowed.ComputeViewMatrix(),
                             narrowed.ComputeProjectionMatrix(),
@@ -186,6 +198,7 @@ void UsdviewEngine::DrawMenuBar()
                         target = current_pos + current_dir * 10.0;
                     }
 
+                    ui_trace::emit("ui.third_person");
                     rig_->set_mode(camera::CameraMode::ThirdPerson);
                     if (auto* third = rig_->third_person()) {
                         third->SetTargetPosition(target);
@@ -199,6 +212,9 @@ void UsdviewEngine::DrawMenuBar()
                     sync_cam_type_from_rig();
                 }
             }
+            ImGui::SetItemTooltip(
+                "Middle drag to orbit, Shift + middle drag to pan.\n"
+                "Scroll to move toward or away from the orbit center.");
             ImGui::EndMenu();
         }
 
@@ -234,12 +250,14 @@ void UsdviewEngine::DrawMenuBar()
                 bool selected = rig_ && rig_->locked_to() == path;
                 if (ImGui::MenuItem(
                         path.GetName().c_str(), nullptr, selected)) {
+                    RZ_UI_EVENT("ui.camera_lock", "{}", path.GetText());
                     rig_->lock_to(path);
                 }
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
                     "Unlock", nullptr, false, rig_ && rig_->locked())) {
+                ui_trace::emit("ui.camera_unlock");
                 rig_->unlock();
             }
             ImGui::EndMenu();
@@ -248,6 +266,7 @@ void UsdviewEngine::DrawMenuBar()
             bool locked = rig_ && rig_->locked();
             if (ImGui::MenuItem(
                     "Create Camera From View", nullptr, false, !locked)) {
+                ui_trace::emit("ui.create_camera");
                 stage_->create_camera_from_view();  // also locks the rig
             }
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
@@ -334,10 +353,9 @@ void UsdviewEngine::DrawMenuBar()
 
     // Brush mode toggle
     if (ImGui::BeginMenu("Brush")) {
-        if (ImGui::MenuItem("Brush Mode (B)", "B", brush_mode_)) {
+        if (ImGui::MenuItem("Brush Mode", "B", brush_mode_)) {
+            finish_brush_stroke();
             brush_mode_ = !brush_mode_;
-            is_drawing_ = false;
-            brush_new_point_ = false;
         }
         ImGui::EndMenu();
     }
@@ -406,19 +424,7 @@ void UsdviewEngine::OnFrame(float delta_time)
         return;
     }
 
-    // Handle Gizmo operation shortcuts (T, E, R)
-    if (is_active) {
-        if (ImGui::IsKeyPressed(ImGuiKey_T)) {
-            gizmo_operation_ = ImGuizmo::TRANSLATE;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_E)) {
-            gizmo_operation_ = ImGuizmo::ROTATE;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_R)) {
-            gizmo_operation_ = ImGuizmo::SCALE;
-        }
-    }
-
+    sync_cam_type_from_rig();
     DrawMenuBar();
 
     auto previous = data_->nvrhi_texture.Get();
@@ -507,26 +513,36 @@ void UsdviewEngine::OnFrame(float delta_time)
     UsdPrim root = stage_->get_usd_stage()->GetPseudoRoot();
 
     // First try is there a hack?
-    renderer_->Render(root, _renderParams);
+    {
+        ui_trace::Scope hydra_time("viewport.hydra");
+        renderer_->Render(root, _renderParams);
+    }
 
     auto imgui_frame_size =
         ImVec2(render_buffer_size_[0], render_buffer_size_[1]);
 
-    ImGui::BeginChild("ViewPort", imgui_frame_size, 0, ImGuiWindowFlags_NoMove);
+    if (!ImGui::BeginChild(
+            "ViewPort",
+            imgui_frame_size,
+            0,
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+                ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::EndChild();
+        return;
+    }
 
     if (data_->nvrhi_texture.Get()) {
         persistent_texture = data_->nvrhi_texture;
         ImGui::Image(
             reinterpret_cast<ImTextureID>(persistent_texture.Get()),
             imgui_frame_size,
-            ImVec2(0.0f, 1.0f),
-            ImVec2(1.0f, 0.0f));
+            ImVec2(0.0f, data_->top_left_origin ? 0.0f : 1.0f),
+            ImVec2(1.0f, data_->top_left_origin ? 1.0f : 0.0f));
     }
-    // else {
-    //     spdlog::warn("No image!");
-    // }
-    is_active = ImGui::IsWindowFocused();
-    is_hovered = ImGui::IsItemHovered();
+    else {
+        ImGui::Dummy(imgui_frame_size);
+    }
+    const bool image_hovered = ImGui::IsItemHovered();
 
     // Save the viewport rect for Gizmo and ViewManipulate
     ImVec2 viewport_pos = ImGui::GetItemRectMin();
@@ -534,36 +550,83 @@ void UsdviewEngine::OnFrame(float delta_time)
     cached_viewport_pos_ = viewport_pos;
     cached_viewport_size_ = viewport_size;
 
-    // Set ImGuizmo rect early so IsOver/IsViewManipulateHovered checks use
-    // correct coordinates
     ImGuizmo::SetRect(
         viewport_pos.x, viewport_pos.y, viewport_size.x, viewport_size.y);
 
-    // Prevent picking if Gizmo is being hovered/used
-    bool gizmo_hovered =
-        ImGuizmo::IsOver() || ImGuizmo::IsViewManipulateHovered();
-
-    // Key Fix: If we are hovering the viewport but NOT the gizmo/manipulator,
-    // tell ImGui we don't want to capture the mouse. This allows the
-    // application to process picking (which usually checks !WantCaptureMouse).
-    // If we ARE hovering the gizmo, we leave WantCaptureMouse as true (default
-    // for window) so ImGui/ImGuizmo handles the input.
-    if (is_hovered && !gizmo_hovered) {
-        ImGui::GetIO().WantCaptureMouse = false;
+    const auto& io = ImGui::GetIO();
+    if (ImGui::IsWindowFocused() && !io.WantTextInput) {
+        if (ImGui::Shortcut(ImGuiKey_T)) {
+            gizmo_operation_ = ImGuizmo::TRANSLATE;
+        }
+        if (ImGui::Shortcut(ImGuiKey_E)) {
+            gizmo_operation_ = ImGuizmo::ROTATE;
+        }
+        if (ImGui::Shortcut(ImGuiKey_R)) {
+            gizmo_operation_ = ImGuizmo::SCALE;
+        }
+        if (ImGui::Shortcut(ImGuiKey_B)) {
+            finish_brush_stroke();
+            brush_mode_ = !brush_mode_;
+        }
+        if (ImGui::Shortcut(ImGuiKey_Space)) {
+            stage_->set_playing(!stage_->is_playing());
+        }
     }
 
-    if (gizmo_hovered) {
-        if (left_mouse_pressed)
-            spdlog::info("Picking blocked because Gizmo is hovered");
-        left_mouse_pressed = false;
+    DrawViewManipulate(viewport_pos, viewport_size);
+    DrawGizmo(viewport_pos, viewport_size);
+    const bool overlay_hovered =
+        DrawCameraLockOverlay(viewport_pos, viewport_size);
+    const bool can_interact = image_hovered && !overlay_hovered &&
+                              !ImGuizmo::IsOver() && !ImGuizmo::IsUsing() &&
+                              !ImGuizmo::IsViewManipulateHovered();
+
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        finish_brush_stroke();
+    }
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Middle)) {
+        rig_->camera()->MouseButtonUpdate(
+            camera_keys::kMouseMiddle, camera_keys::kRelease, 0);
+    }
+    if (can_interact) {
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+            // ImGui normally only focuses on left/right clicks. Keyboard
+            // navigation should work immediately after a middle drag too.
+            ImGui::SetWindowFocus();
+            is_focused = true;
+            ui_trace::emit("viewport.drag", io.KeyShift ? "pan" : "rotate");
+            rig_->camera()->MouseButtonUpdate(
+                camera_keys::kMouseMiddle,
+                camera_keys::kPress,
+                io.KeyShift ? camera_keys::kModShift : 0);
+        }
+        if (io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f) {
+            rig_->camera()->MouseScrollUpdate(io.MouseWheelH, io.MouseWheel);
+        }
     }
 
-    // Left click picking
-    if (left_mouse_pressed && is_hovered) {
-        left_mouse_pressed = false;  // Reset flag
-
-        auto mouse_pos_rel = ImGui::GetMousePos() - ImGui::GetItemRectMin();
-
+    const bool left_clicked =
+        can_interact && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const ImVec2 mouse_pos_rel = ImGui::GetMousePos() - viewport_pos;
+    if (brush_mode_ && left_clicked) {
+        is_drawing_ = true;
+        stroke_start_time_ = ImGui::GetTime();
+        brush_point_ = pick_world_pos(mouse_pos_rel.x, mouse_pos_rel.y);
+        brush_time_ = 0.0f;
+        brush_active_ = true;
+        brush_new_point_ = true;
+        emit_brush_state();
+    }
+    if (!brush_mode_ && can_interact &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        on_prim_selected(pxr::SdfPath());
+        if (window) {
+            window->events().emit_any("viewport_prim_picked", pxr::SdfPath());
+        }
+    }
+    if (!brush_mode_ && left_clicked) {
+        ui_trace::emit("ui.pick");
+        ui_trace::Scope pick_time("viewport.pick", 0);
         // Normalize the mouse position to be in the range [0, 1]
         ImVec2 mousePosNorm = ImVec2(
             mouse_pos_rel.x / render_buffer_size_[0],
@@ -636,15 +699,6 @@ void UsdviewEngine::OnFrame(float delta_time)
         }
     }
 
-    // Draw ViewManipulate first (always visible)
-    DrawViewManipulate(viewport_pos, viewport_size);
-
-    // Draw Gizmo for selected object
-    DrawGizmo(viewport_pos, viewport_size);
-
-    // Camera-lock padlock overlay (top-left, drawn last = on top)
-    DrawCameraLockOverlay(viewport_pos, viewport_size);
-
     //// Update bounding box for selected prim to match current animation
     //// time/transform
     // if (!current_selected_path_.IsEmpty()) {
@@ -679,7 +733,6 @@ void UsdviewEngine::OnFrame(float delta_time)
     //}
 
     ImGui::EndChild();
-    time_controller();
 }
 
 pxr::GfFrustum UsdviewEngine::live_camera_frustum(pxr::UsdTimeCode time)
@@ -708,39 +761,6 @@ pxr::GfFrustum UsdviewEngine::live_camera_frustum(pxr::UsdTimeCode time)
     return rig_->view_frustum(lens_override, aspect);
 }
 
-void UsdviewEngine::time_controller()
-{
-    // The slider displays TIME CODES directly (labeled seconds — the
-    // editor's tc-as-seconds convention; frames = tc * tps exist only as
-    // the dope sheet's display layer) over the SAME range Stage::tick
-    // advances through. Playback advance lives in Stage::tick (one time
-    // code per wall-clock second, real elapsed dt, headless parity); this
-    // UI only scrubs and toggles.
-    auto range_tc = stage_->playback_time_code_range();
-    float range_min = static_cast<float>(range_tc.first);
-    float range_max = static_cast<float>(range_tc.second);
-
-    timecode = stage_->get_render_time().GetValue();
-
-    if (is_active && ImGui::IsKeyReleased(ImGuiKey_Space)) {
-        stage_->set_playing(!stage_->is_playing());
-    }
-    if (stage_->is_playing()) {
-        // Show the tick-driven playhead while playing (slider is read-only
-        // then; scrubbing pauses first).
-        ImGui::ProgressBar(
-            (timecode - range_min) / std::max(1e-6f, (range_max - range_min)),
-            ImVec2(ImGui::GetContentRegionAvail().x, 0.0f));
-    }
-    else {
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-        if (ImGui::SliderFloat(
-                "##timecode", &timecode, range_min, range_max, "%.2f s")) {
-            stage_->set_render_time(timecode);
-        }
-    }
-}
-
 bool UsdviewEngine::JoystickButtonUpdate(int button, bool pressed)
 {
     rig_->camera()->JoystickButtonUpdate(button, pressed);
@@ -755,16 +775,12 @@ bool UsdviewEngine::JoystickAxisUpdate(int axis, float value)
 
 bool UsdviewEngine::KeyboardUpdate(int key, int scancode, int action, int mods)
 {
-    // 'B' key toggles brush mode
-    if (key == camera_keys::B && action == camera_keys::kPress) {
-        brush_mode_ = !brush_mode_;
-        is_drawing_ = false;
-        brush_new_point_ = false;
-        spdlog::info("Brush mode: {}", brush_mode_ ? "ON" : "OFF");
-        return true;
+    if (action == camera_keys::kRelease) {
+        camera_keys_down_.erase(key);
+        rig_->camera()->KeyboardUpdate(key, scancode, action, mods);
     }
-
-    if (is_active) {
+    else if (is_focused && !ImGui::GetIO().WantTextInput) {
+        camera_keys_down_.insert(key);
         rig_->camera()->KeyboardUpdate(key, scancode, action, mods);
     }
     return false;
@@ -774,14 +790,10 @@ bool UsdviewEngine::MousePosUpdate(double xpos, double ypos)
 {
     rig_->camera()->MousePosUpdate(xpos, ypos);
 
-    // Brush mode: sample the brush position during a drag (pen down). We do
-    // NOT gate on is_hovered here — ImGui::IsItemHovered() returns false
-    // while the mouse button is held down (ImGui treats it as active/drag,
-    // not hover), so requiring hover would suppress every point after the
-    // initial mouse-down point. is_drawing_ (set on left-press, cleared on
-    // left-release) is the correct pen-down guard.
+    // An active stroke keeps its input until release, even outside the image.
     if (brush_mode_ && is_drawing_) {
-        auto mouse_pos_rel = ImGui::GetMousePos() - cached_viewport_pos_;
+        auto mouse_pos_rel =
+            ImVec2(float(xpos), float(ypos)) - cached_viewport_pos_;
         glm::vec3 world_pos = pick_world_pos(mouse_pos_rel.x, mouse_pos_rel.y);
 
         // Only signal new point if it moved enough
@@ -801,90 +813,29 @@ bool UsdviewEngine::MousePosUpdate(double xpos, double ypos)
     return false;
 }
 
-bool UsdviewEngine::MouseScrollUpdate(double xoffset, double yoffset)
+bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
 {
-    if (is_hovered) {
-        rig_->camera()->MouseScrollUpdate(xoffset, yoffset);
+    // Releases can arrive after another panel takes focus or the viewport
+    // becomes hidden. The tools that started the gesture still need them.
+    if (action == camera_keys::kRelease) {
+        if (button == camera_keys::kMouseLeft) {
+            finish_brush_stroke();
+        }
+        if (button == camera_keys::kMouseMiddle) {
+            rig_->camera()->MouseButtonUpdate(button, action, mods);
+        }
     }
     return false;
 }
 
-bool UsdviewEngine::MouseButtonUpdate(int button, int action, int mods)
+void UsdviewEngine::finish_brush_stroke()
 {
-    // Middle button: camera control (orbit or pan based on Shift)
-    // PRESS only inside widget, RELEASE anywhere to prevent stuck state
-    if (button == camera_keys::kMouseMiddle) {
-        if (action == camera_keys::kPress && is_hovered) {
-            rig_->camera()->MouseButtonUpdate(button, action, mods);
-        }
-        else if (action == camera_keys::kRelease) {
-            rig_->camera()->MouseButtonUpdate(button, action, mods);
-        }
-        return false;
+    if (is_drawing_) {
+        is_drawing_ = false;
+        brush_active_ = false;
+        brush_new_point_ = true;
+        emit_brush_state();
     }
-
-    ImGuiIO& io = ImGui::GetIO();
-
-    // If ImGui wants the mouse (including ImGuizmo), don't process picking
-    if (io.WantCaptureMouse)
-        return false;
-
-    bool shift_pressed = io.KeyShift;
-
-    // Brush mode: left click starts/stops stroke
-    if (brush_mode_) {
-        if (button == camera_keys::kMouseLeft &&
-            action == camera_keys::kPress && is_hovered) {
-            is_drawing_ = true;
-            stroke_start_time_ = ImGui::GetTime();
-
-            // First point
-            auto mouse_pos_rel = ImGui::GetMousePos() - cached_viewport_pos_;
-            brush_point_ = pick_world_pos(mouse_pos_rel.x, mouse_pos_rel.y);
-            brush_time_ = 0.0f;
-            brush_active_ = true;
-            brush_new_point_ = true;
-            emit_brush_state();
-            return false;
-        }
-        if (button == camera_keys::kMouseLeft &&
-            action == camera_keys::kRelease) {
-            if (is_drawing_) {
-                spdlog::info("Brush pen up at time={:.3f}", brush_time_);
-                brush_active_ = false;
-                brush_new_point_ = true;  // signal pen-up
-                emit_brush_state();
-            }
-            is_drawing_ = false;
-            return false;
-        }
-        return false;
-    }
-
-    // Normal mode: left button picking/selection only
-    if (button == camera_keys::kMouseLeft && action == camera_keys::kPress &&
-        is_hovered) {
-        // Trigger picking
-        left_mouse_pressed = true;
-        return false;
-    }
-    if (button == camera_keys::kMouseLeft && action == camera_keys::kRelease) {
-        left_mouse_pressed = false;
-        return false;
-    }
-
-    // Right button: clear selection
-    if (button == camera_keys::kMouseRight && action == camera_keys::kPress &&
-        is_hovered) {
-        // Clear selection
-        on_prim_selected(pxr::SdfPath());  // Empty path clears selection
-        if (window) {
-            window->events().emit_any("viewport_prim_picked", pxr::SdfPath());
-        }
-        return false;
-    }
-
-    return false;
 }
 
 void UsdviewEngine::Animate(float elapsed_time_seconds)
@@ -916,8 +867,15 @@ void UsdviewEngine::CreateGLContext()
 
 UsdviewEngine::~UsdviewEngine()
 {
-    // Rig state (Stage-owned) persists through SavePose on interaction
-    // ticks; nothing to flush here — the rig outlives the viewport.
+    // The Stage's camera survives a closed or replaced viewport.
+    finish_brush_stroke();
+    if (rig_) {
+        for (int key : camera_keys_down_) {
+            rig_->camera()->KeyboardUpdate(key, 0, camera_keys::kRelease, 0);
+        }
+        rig_->camera()->MouseButtonUpdate(
+            camera_keys::kMouseMiddle, camera_keys::kRelease, 0);
+    }
     command_list_ = nullptr;
     data_.reset();
     assert(RHI::get_device());
@@ -937,8 +895,6 @@ bool UsdviewEngine::BuildUI()
 
     if (size_changed) {
         auto size = ImGui::GetContentRegionAvail();
-        if (size.y > 26)
-            size.y -= 26;
         RenderBackBufferResized(size.x, size.y);
     }
 
@@ -976,11 +932,15 @@ void UsdviewEngine::set_renderer_setting(
 
 void UsdviewEngine::finish_render()
 {
+    ui_trace::Scope finish_time("viewport.finish");
     if (!renderer_) {
         return;
     }
 
-    renderer_->StopRenderer();
+    {
+        ui_trace::Scope stop_render("viewport.stop_renderer", 250);
+        renderer_->StopRenderer();
+    }
     auto hacked_handle =
         renderer_->GetRendererSetting(pxr::TfToken("VulkanColorAov"));
 
@@ -991,16 +951,28 @@ void UsdviewEngine::finish_render()
             const_cast<nvrhi::ITexture*>(static_cast<const nvrhi::ITexture*>(
                 hacked_handle.Get<const void*>()));
         if (rendered) {
+            const auto origin = renderer_->GetRendererSetting(
+                pxr::TfToken("VulkanColorAovTopLeft"));
+            const bool top_left = origin.IsHolding<bool>() && origin.Get<bool>();
+            if (!data_->nvrhi_texture || data_->top_left_origin != top_left) {
+                ui_trace::emit(
+                    "viewport.origin", top_left ? "top-left" : "bottom-left");
+            }
+            data_->top_left_origin = top_left;
             if (!command_list_) {
                 command_list_ = RHI::get_device()->createCommandList();
             }
             RHI::copy_from_texture(
                 data_->nvrhi_texture, rendered, command_list_.Get());
         }
-        RHI::get_device()->waitForIdle();
+        {
+            ui_trace::Scope wait("viewport.gpu_wait", 250);
+            RHI::get_device()->waitForIdle();
+        }
         RHI::get_device()->runGarbageCollection();
     }
     else {
+        data_->top_left_origin = false;
         copy_to_presentation();
     }
 
@@ -1017,7 +989,7 @@ void UsdviewEngine::finish_render()
 ImGuiWindowFlags UsdviewEngine::GetWindowFlag()
 {
     return ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoCollapse |
-           ImGuiWindowFlags_NoScrollbar;
+           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 }
 
 const char* UsdviewEngine::GetWindowName()
@@ -1073,6 +1045,7 @@ void UsdviewEngine::emit_pick_event(const std::shared_ptr<PickEvent>& event)
 
 glm::vec3 UsdviewEngine::pick_world_pos(double screen_x, double screen_y)
 {
+    ui_trace::Scope pick("viewport.pick_world");
     using namespace pxr;
 
     if (render_buffer_size_[0] <= 0 || render_buffer_size_[1] <= 0 ||
@@ -1167,22 +1140,11 @@ glm::vec3 UsdviewEngine::screen_to_world(double screen_x, double screen_y)
 }
 void UsdviewEngine::subscribe_to_selection_events()
 {
-    if (!selection_event_subscribed_ && window) {
-        selection_event_subscribed_ = true;
-        // The bus never unsubscribes and this panel can be closed and
-        // recreated — guard the callback with a weak marker so it no-ops
-        // after destruction instead of calling into freed memory.
-        std::weak_ptr<bool> alive = lifetime_marker_;
-        window->events().subscribe_any(
-            "prim_selected", [this, alive](const std::any& event_data) {
-                if (alive.expired())
-                    return;
-                try {
-                    const auto& path = std::any_cast<pxr::SdfPath>(event_data);
-                    on_prim_selected(path);
-                }
-                catch (const std::bad_any_cast&) {
-                    // Silently ignore invalid event data
+    if (!selection_subscription_ && window) {
+        selection_subscription_ = window->events().subscribe_any_scoped(
+            "prim_selected", [this](const std::any& data) {
+                if (const auto* path = std::any_cast<pxr::SdfPath>(&data)) {
+                    on_prim_selected(*path);
                 }
             });
     }
@@ -1190,6 +1152,7 @@ void UsdviewEngine::subscribe_to_selection_events()
 
 void UsdviewEngine::on_prim_selected(const pxr::SdfPath& path)
 {
+    RZ_UI_EVENT("viewport.selected", "{}", path.GetText());
     current_selected_path_ = path;
 
     // Highlight the selected prim in the viewport
@@ -1313,6 +1276,9 @@ void UsdviewEngine::DrawGizmo(
         UsdTimeCode write_time =
             stage_->is_auto_key() ? current_time : UsdTimeCode::Default();
 
+        RZ_UI_EVENT("ui.gizmo", "{} operation={} auto_key={}",
+                    current_selected_path_.GetText(), int(gizmo_operation_),
+                    stage_->is_auto_key());
         bool op_set = true;
         if (animation_keys::IsAuthorableStack(xformable)) {
             // Author on the decomposed channels so keyed transforms
@@ -1337,7 +1303,7 @@ void UsdviewEngine::DrawGizmo(
     }
 }
 
-void UsdviewEngine::DrawCameraLockOverlay(
+bool UsdviewEngine::DrawCameraLockOverlay(
     const ImVec2& viewport_pos,
     const ImVec2& viewport_size)
 {
@@ -1347,7 +1313,7 @@ void UsdviewEngine::DrawCameraLockOverlay(
     // unlocked = free camera that never touches scene cameras. Top-LEFT
     // corner — the top-right hosts the axis gizmo.
     if (!rig_ || !stage_)
-        return;
+        return false;
 
     pxr::SdfPath lock_target = stage_->get_main_camera();
     if (lock_target.IsEmpty()) {
@@ -1462,6 +1428,7 @@ void UsdviewEngine::DrawCameraLockOverlay(
     }
 
     ImGui::PopID();
+    return ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
 }
 
 void UsdviewEngine::DrawViewManipulate(
@@ -1501,8 +1468,9 @@ void UsdviewEngine::DrawViewManipulate(
         viewport_pos.x, viewport_pos.y, viewport_size.x, viewport_size.y);
     ImGuizmo::SetDrawlist();
 
-    if (draw_z_up_view_cube(
+    if (draw_view_cube(
             viewMatrix,
+            rig_->camera()->IsYUp(),
             distance,
             ImVec2(
                 view_manipulate_right - view_manipulate_size_ - 10,

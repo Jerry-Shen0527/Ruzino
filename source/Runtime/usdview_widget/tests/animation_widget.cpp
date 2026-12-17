@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "GUI/window.h"
+#include "imgui_internal.h"
 #include "pxr/base/gf/math.h"
 #include "pxr/base/gf/rotation.h"
 #include "pxr/usd/usd/stage.h"
@@ -227,6 +228,61 @@ TEST(AnimationKeys, LegacyMatrixOpMigrates)
     EXPECT_NEAR(out.ExtractTranslation()[1], 5.0, 1e-9);
     pxr::GfVec3d x_axis = out.TransformDir(pxr::GfVec3d(1, 0, 0));
     EXPECT_NEAR(GfDot(x_axis, pxr::GfVec3d(1, 0, 0)), 0.0, 1e-4);
+}
+
+TEST(AnimationWidget, DragFrameRangeCommitsOnRelease)
+{
+    const auto output =
+        std::filesystem::path("test_output") / "animation_widget";
+    std::filesystem::create_directories(output);
+    auto stage = create_global_stage((output / "frame_range.usda").string());
+    stage->save_on_destruct = false;
+    animation_keys::SetFrameRange(stage.get(), 10.0, 200.0);
+    AnimationWidget widget(stage.get(), std::make_shared<StagePanelsState>());
+
+    const std::unique_ptr<ImGuiContext, decltype(&ImGui::DestroyContext)>
+        context(ImGui::CreateContext(), ImGui::DestroyContext);
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(900, 600);
+    io.Fonts->AddFontDefault();
+    io.Fonts->Build();
+
+    const auto frame = [&](bool open_options = false) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(20, 20));
+        ImGui::SetNextWindowSize(ImVec2(800, 500));
+        ImGui::Begin("Animation range test");
+        if (open_options) {
+            ImGui::OpenPopup("animation_options");
+        }
+        widget.BuildUI();
+        ImGui::End();
+        ImGui::Render();
+    };
+
+    frame(true);
+    frame();
+    ASSERT_FALSE(context->OpenPopupStack.empty());
+    const auto* popup = context->OpenPopupStack.back().Window;
+    ASSERT_NE(popup, nullptr);
+    const auto origin = popup->DC.CursorStartPos;
+    const ImVec2 start_drag(
+        origin.x + 16.0f, origin.y + ImGui::GetFrameHeight() * 0.5f);
+
+    io.AddMousePosEvent(start_drag.x, start_drag.y);
+    frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    frame();
+    io.AddMousePosEvent(start_drag.x + 30.0f, start_drag.y);
+    frame();
+    EXPECT_NEAR(animation_keys::GetFrameRange(stage.get()).first, 10.0, 1e-9);
+
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    frame();
+    const auto range = animation_keys::GetFrameRange(stage.get());
+    EXPECT_GT(range.first, 10.0);
+    EXPECT_NEAR(range.second, 200.0, 1e-9);
 }
 
 TEST(AnimationWidget, CreateWidgetSmoke)

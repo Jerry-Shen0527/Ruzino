@@ -7,11 +7,13 @@
 #include <imgui_internal.h>
 
 #include <RHI/rhi.hpp>
+#include <RHI/interaction_trace.hpp>
 #include <any>
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <utility>
 
 #include "GUI/ImGuiFileDialog.h"
 #include "RHI/DeviceManager/DeviceManager.h"
@@ -22,25 +24,52 @@ RUZINO_NAMESPACE_OPEN_SCOPE
 
 namespace {
 
-// Window panel names the default layout refers to: the two stage panels
-// (StageViewerWidget / InspectorWidget) and the renderer viewport
-// (UsdviewEngine). New always-on panels should be docked here too.
-constexpr const char* kPanelStageViewer = "Stage Viewer";
-constexpr const char* kPanelInspector = "Inspector";
-constexpr const char* kPanelHydraRenderer = "Hydra Renderer";
-constexpr const char* kPanelAnimation = "Animation";
-
-// Default dock layout: left column (Stage Viewer over Inspector), renderer
-// viewport in the center, editor area along the bottom. Runs only when the
-// dockspace has no settings yet (first run / wiped ini) or after an explicit
-// Reset Layout, so a user's saved arrangement always wins.
-void BuildDefaultDockLayout(ImGuiID dockspace_id, const ImVec2& size)
+// Only editor commands, never characters from the text input callback.
+void trace_key(int key, int action, int mods, bool captured)
 {
-    for (const char* panel : { kPanelStageViewer,
-                               kPanelInspector,
-                               kPanelHydraRenderer,
-                               kPanelAnimation }) {
-        ImGui::ClearWindowSettings(panel);
+    if (!ui_trace::enabled() || action == GLFW_REPEAT ||
+        ImGui::GetIO().WantTextInput)
+        return;
+    const char* name = nullptr;
+    switch (key) {
+        case GLFW_KEY_ENTER: name = "Enter"; break;
+        case GLFW_KEY_ESCAPE: name = "Escape"; break;
+        case GLFW_KEY_DELETE: name = "Delete"; break;
+        case GLFW_KEY_SPACE: name = "Space"; break;
+        case GLFW_KEY_TAB: name = "Tab"; break;
+        case GLFW_KEY_LEFT: name = "Left"; break;
+        case GLFW_KEY_RIGHT: name = "Right"; break;
+        case GLFW_KEY_UP: name = "Up"; break;
+        case GLFW_KEY_DOWN: name = "Down"; break;
+    }
+    if (!name && !((mods & (GLFW_MOD_CONTROL | GLFW_MOD_ALT)) &&
+                   key >= GLFW_KEY_A && key <= GLFW_KEY_Z) &&
+        !(key >= GLFW_KEY_A && key <= GLFW_KEY_Z &&
+          std::string_view("WASDQEBRFGT").find(char(key)) !=
+              std::string_view::npos))
+        return;
+    RZ_UI_EVENT("input.key", "{} key={} ctrl={} shift={} alt={} captured={}",
+                action == GLFW_PRESS ? "down" : "up",
+                name ? std::string(name) : std::string(1, char(key)),
+                bool(mods & GLFW_MOD_CONTROL), bool(mods & GLFW_MOD_SHIFT),
+                bool(mods & GLFW_MOD_ALT), captured);
+}
+
+const char* hovered_panel()
+{
+    auto* hovered = ImGui::GetCurrentContext()->HoveredWindow;
+    return hovered ? hovered->Name : "-";
+}
+
+void BuildDefaultDockLayout(
+    ImGuiID dockspace_id,
+    const ImVec2& size,
+    const std::vector<PanelDescriptor>& panels)
+{
+    for (const auto& panel : panels) {
+        if (panel.dock != PanelDock::Floating) {
+            ImGui::ClearWindowSettings(panel.window_name.c_str());
+        }
     }
 
     ImGui::DockBuilderRemoveNode(dockspace_id);
@@ -49,18 +78,43 @@ void BuildDefaultDockLayout(ImGuiID dockspace_id, const ImVec2& size)
         ImGuiDockNodeFlags_DockSpace | ImGuiDockNodeFlags_PassthruCentralNode);
     ImGui::DockBuilderSetNodeSize(dockspace_id, size);
 
-    ImGuiID main_id = dockspace_id;
-    ImGuiID left_id = ImGui::DockBuilderSplitNode(
-        main_id, ImGuiDir_Left, 0.20f, nullptr, &main_id);
-    ImGuiID bottom_id = ImGui::DockBuilderSplitNode(
-        main_id, ImGuiDir_Down, 0.32f, nullptr, &main_id);
-    ImGuiID left_top_id = ImGui::DockBuilderSplitNode(
-        left_id, ImGuiDir_Up, 0.55f, nullptr, &left_id);
+    const auto has_panel = [&](PanelDock dock) {
+        return std::any_of(
+            panels.begin(), panels.end(), [dock](const auto& panel) {
+                return panel.dock == dock;
+            });
+    };
+    const bool left_top = has_panel(PanelDock::LeftTop);
+    const bool left_bottom = has_panel(PanelDock::LeftBottom);
+    ImGuiID center = dockspace_id;
+    ImGuiID left = 0;
+    ImGuiID bottom = 0;
+    if (left_top || left_bottom) {
+        left = ImGui::DockBuilderSplitNode(
+            center, ImGuiDir_Left, 0.20f, nullptr, &center);
+    }
+    if (has_panel(PanelDock::Bottom)) {
+        bottom = ImGui::DockBuilderSplitNode(
+            center, ImGuiDir_Down, 0.32f, nullptr, &center);
+    }
+    const ImGuiID upper_left =
+        left_top && left_bottom ? ImGui::DockBuilderSplitNode(
+                                      left, ImGuiDir_Up, 0.55f, nullptr, &left)
+                                : left;
 
-    ImGui::DockBuilderDockWindow(kPanelStageViewer, left_top_id);
-    ImGui::DockBuilderDockWindow(kPanelInspector, left_id);
-    ImGui::DockBuilderDockWindow(kPanelHydraRenderer, main_id);
-    ImGui::DockBuilderDockWindow(kPanelAnimation, bottom_id);
+    for (const auto& panel : panels) {
+        ImGuiID target = 0;
+        switch (panel.dock) {
+            case PanelDock::Floating: break;
+            case PanelDock::Center: target = center; break;
+            case PanelDock::LeftTop: target = upper_left; break;
+            case PanelDock::LeftBottom: target = left; break;
+            case PanelDock::Bottom: target = bottom; break;
+        }
+        if (target) {
+            ImGui::DockBuilderDockWindow(panel.window_name.c_str(), target);
+        }
+    }
     ImGui::DockBuilderFinish(dockspace_id);
 }
 
@@ -74,6 +128,10 @@ void SetupImGuiFontsAndStyle(float dpi_scale)
 {
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowPadding = ImVec2(8.0f, 8.0f);
+    style.FramePadding = ImVec2(7.0f, 4.0f);
+    style.ItemSpacing = ImVec2(8.0f, 5.0f);
+    style.CellPadding = ImVec2(6.0f, 4.0f);
     style.WindowRounding = 6.0f;
     style.ChildRounding = 6.0f;
     style.FrameRounding = 4.0f;
@@ -81,6 +139,29 @@ void SetupImGuiFontsAndStyle(float dpi_scale)
     style.GrabRounding = 4.0f;
     style.TabRounding = 6.0f;
     style.ScrollbarRounding = 8.0f;
+
+    auto* colors = style.Colors;
+    const ImVec4 panel(0.10f, 0.11f, 0.13f, 1.0f);
+    const ImVec4 control(0.16f, 0.18f, 0.21f, 1.0f);
+    const ImVec4 hover(0.23f, 0.28f, 0.34f, 1.0f);
+    const ImVec4 focused(0.23f, 0.34f, 0.47f, 1.0f);
+    colors[ImGuiCol_WindowBg] = colors[ImGuiCol_ChildBg] = panel;
+    colors[ImGuiCol_PopupBg] = control;
+    colors[ImGuiCol_MenuBarBg] = colors[ImGuiCol_TitleBg] =
+        colors[ImGuiCol_TitleBgActive] = panel;
+    colors[ImGuiCol_FrameBg] = colors[ImGuiCol_Button] =
+        colors[ImGuiCol_Header] = control;
+    colors[ImGuiCol_FrameBgHovered] = colors[ImGuiCol_ButtonHovered] =
+        colors[ImGuiCol_HeaderHovered] = hover;
+    colors[ImGuiCol_FrameBgActive] = colors[ImGuiCol_ButtonActive] =
+        colors[ImGuiCol_HeaderActive] = focused;
+    colors[ImGuiCol_Tab] = colors[ImGuiCol_TabDimmed] = panel;
+    colors[ImGuiCol_TabDimmedSelected] = control;
+    colors[ImGuiCol_TabHovered] = hover;
+    colors[ImGuiCol_TabSelected] = focused;
+    colors[ImGuiCol_Border] = colors[ImGuiCol_Separator] =
+        ImVec4(0.29f, 0.32f, 0.37f, 0.45f);
+    colors[ImGuiCol_TableRowBgAlt] = ImVec4(1.0f, 1.0f, 1.0f, 0.025f);
     style.ScaleAllSizes(dpi_scale);
 
     // Prefer a real UI font over the 13px built-in bitmap; falls back to the
@@ -172,12 +253,19 @@ class DockingImguiRenderer final : public ImGui_Renderer {
 
    private:
     void register_widget(std::unique_ptr<IWidget> widget);
+    void register_panel(PanelDescriptor panel);
+    void reload_panels();
+    void queue_panel(const std::string& window_name);
+    void process_pending_widgets();
     void drawMenuBar();
     void buildUI() override;
 
     std::vector<std::unique_ptr<IWidget>> widgets_;
     std::vector<std::unique_ptr<IWidget>> pending_widgets_;
+    std::vector<PanelDescriptor> panels_;
+    std::vector<std::string> pending_panels_;
     Window* window_;
+    ImVec2 cursor_{};
     std::vector<std::function<void(Window*)>> callbacks_before_frame_;
     std::vector<std::function<void(Window*)>> callbacks_after_frame_;
     bool layout_reset_requested_ = false;
@@ -248,65 +336,94 @@ bool DockingImguiRenderer::KeyboardUpdate(
     int action,
     int mods)
 {
-    // Publish raw key events into the gameplay input snapshot before any
-    // widget can consume them. Skipped while ImGui owns the keyboard (text
-    // fields / console), mirroring standard game-engine input routing.
-    if (window_ && window_->get_input_state() &&
-        !ImGui::GetIO().WantCaptureKeyboard) {
-        window_->get_input_state()->set_key(key, action);
+    const bool captured =
+        ImGui_Renderer::KeyboardUpdate(key, scancode, action, mods);
+    trace_key(key, action, mods, captured);
+    auto* input = window_->get_input_state();
+    const bool released = action == GLFW_RELEASE;
+    if (input && released) {
+        input->set_key(key, action);
     }
 
+    bool handled = false;
     for (auto&& widget : widgets_) {
         if (widget->KeyboardUpdate(key, scancode, action, mods)) {
-            return true;
+            handled = true;
+            if (!released) {
+                return true;
+            }
         }
     }
-    return ImGui_Renderer::KeyboardUpdate(key, scancode, action, mods);
+    if (input && !captured && !released) {
+        input->set_key(key, action);
+    }
+    return handled || captured;
 }
 
 bool DockingImguiRenderer::KeyboardCharInput(unsigned unicode, int mods)
 {
+    const bool captured = ImGui_Renderer::KeyboardCharInput(unicode, mods);
     for (auto&& widget : widgets_) {
         if (widget->KeyboardCharInput(unicode, mods)) {
             return true;
         }
     }
-    return ImGui_Renderer::KeyboardCharInput(unicode, mods);
+    return captured;
 }
 
 bool DockingImguiRenderer::MousePosUpdate(double xpos, double ypos)
 {
+    cursor_ = ImVec2(float(xpos), float(ypos));
+    const bool captured = ImGui_Renderer::MousePosUpdate(xpos, ypos);
     for (auto&& widget : widgets_) {
         if (widget->MousePosUpdate(xpos, ypos)) {
             return true;
         }
     }
-    return ImGui_Renderer::MousePosUpdate(xpos, ypos);
+    return captured;
 }
 
 bool DockingImguiRenderer::MouseScrollUpdate(double xoffset, double yoffset)
 {
+    RZ_UI_EVENT("input.wheel", "dx={:.2f} dy={:.2f} panel={}",
+                xoffset, yoffset, hovered_panel());
+    const bool captured = ImGui_Renderer::MouseScrollUpdate(xoffset, yoffset);
     for (auto&& widget : widgets_) {
         if (widget->MouseScrollUpdate(xoffset, yoffset)) {
             return true;
         }
     }
-    return ImGui_Renderer::MouseScrollUpdate(xoffset, yoffset);
+    return captured;
 }
 
 bool DockingImguiRenderer::MouseButtonUpdate(int button, int action, int mods)
 {
-    if (window_ && window_->get_input_state() &&
-        !ImGui::GetIO().WantCaptureMouse) {
-        window_->get_input_state()->set_mouse_button(button, action);
+    const bool captured =
+        ImGui_Renderer::MouseButtonUpdate(button, action, mods);
+    RZ_UI_EVENT("input.mouse",
+                "{} button={} x={:.0f} y={:.0f} mods={} hover_id={} panel={}",
+                action == GLFW_PRESS ? "down" : "up", button, cursor_.x,
+                cursor_.y, mods, ImGui::GetCurrentContext()->HoveredId,
+                hovered_panel());
+    auto* input = window_->get_input_state();
+    const bool released = action == GLFW_RELEASE;
+    if (input && released) {
+        input->set_mouse_button(button, action);
     }
 
+    bool handled = false;
     for (auto&& widget : widgets_) {
         if (widget->MouseButtonUpdate(button, action, mods)) {
-            return true;
+            handled = true;
+            if (!released) {
+                return true;
+            }
         }
     }
-    return ImGui_Renderer::MouseButtonUpdate(button, action, mods);
+    if (input && !captured && !released) {
+        input->set_mouse_button(button, action);
+    }
+    return handled || captured;
 }
 
 void DockingImguiRenderer::Animate(float elapsedTimeSeconds)
@@ -343,9 +460,6 @@ void DockingImguiRenderer::register_widget(std::unique_ptr<IWidget> widget)
         return;
     }
 
-    // Set the owner here so EVERY registration path reaches the widget —
-    // Window::register_widget does it too, but widgets opened from the
-    // Window menu enter through this function directly.
     widget->SetWindow(window_);
 
     // Queue everything. Replacing a same-name slot in place would run the
@@ -356,14 +470,63 @@ void DockingImguiRenderer::register_widget(std::unique_ptr<IWidget> widget)
     pending_widgets_.push_back(std::move(widget));
 }
 
+void DockingImguiRenderer::register_panel(PanelDescriptor panel)
+{
+    if (panel.window_name.empty() || !panel.create ||
+        std::any_of(panels_.begin(), panels_.end(), [&](const auto& existing) {
+            return existing.window_name == panel.window_name;
+        })) {
+        spdlog::warn(
+            "Invalid or duplicate panel registration: {}", panel.window_name);
+        return;
+    }
+    if (panel.open_by_default) {
+        queue_panel(panel.window_name);
+    }
+    panels_.push_back(std::move(panel));
+}
+
+void DockingImguiRenderer::reload_panels()
+{
+    for (const auto& panel : panels_) {
+        if (panel.recreate_on_reload) {
+            auto* widget = window_->get_widget(panel.window_name);
+            if (widget && widget->IsOpen()) {
+                queue_panel(panel.window_name);
+            }
+        }
+    }
+}
+
+void DockingImguiRenderer::queue_panel(const std::string& window_name)
+{
+    if (std::find(
+            pending_panels_.begin(), pending_panels_.end(), window_name) ==
+        pending_panels_.end()) {
+        pending_panels_.push_back(window_name);
+    }
+}
+
 void DockingImguiRenderer::drawMenuBar()
 {
     if (ImGui::BeginMenuBar()) {
-        // Reset padding for menu items to default size
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 4.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 4.0f));
-
-        // File menu
+        // Route file commands throughout the editor, with focused tools
+        // (such as the code editor's Save) taking priority.
+        if (!ImGui::GetIO().WantTextInput) {
+            if (ImGui::Shortcut(
+                    ImGuiMod_Ctrl | ImGuiKey_O, ImGuiInputFlags_RouteGlobal)) {
+                window_->trigger_menu_action("file_open");
+            }
+            if (ImGui::Shortcut(
+                    ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) {
+                window_->trigger_menu_action("file_save");
+            }
+            if (ImGui::Shortcut(
+                    ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S,
+                    ImGuiInputFlags_RouteGlobal)) {
+                window_->trigger_menu_action("file_save_as");
+            }
+        }
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open", "Ctrl+O")) {
                 window_->trigger_menu_action("file_open");
@@ -385,22 +548,35 @@ void DockingImguiRenderer::drawMenuBar()
         // panels registered as factories under {"Window", ...}.
         if (ImGui::BeginMenu("Window")) {
             if (ImGui::MenuItem("Reset Layout")) {
+                ui_trace::emit("ui.reset_layout");
                 window_->request_layout_reset();
             }
-            ImGui::Separator();
+            if (!panels_.empty()) {
+                ImGui::Separator();
+            }
+            for (const auto& panel : panels_) {
+                auto* widget = window_->get_widget(panel.window_name);
+                const bool open = widget && widget->IsOpen();
+                if (ImGui::MenuItem(panel.window_name.c_str(), nullptr, open)) {
+                    RZ_UI_EVENT("ui.panel", "{} {}", open ? "close" : "open",
+                                panel.window_name);
+                    if (open) {
+                        widget->RequestClose();
+                    }
+                    else {
+                        queue_panel(panel.window_name);
+                    }
+                }
+            }
             for (auto& widget : widgets_) {
-                if (!widget) {
+                if (!widget || !widget->panel_window_name_.empty()) {
                     continue;
                 }
-                std::string label = widget->GetWindowUniqueName();
-                const auto separator = label.find("##");
-                if (separator != std::string::npos) {
-                    label.resize(separator);
-                }
-                if (label.empty()) {
-                    label = "Widget";
-                }
-                if (ImGui::MenuItem(label.c_str(), nullptr, widget->IsOpen())) {
+                if (ImGui::MenuItem(
+                        widget->WindowName().c_str(),
+                        nullptr,
+                        widget->IsOpen())) {
+                    RZ_UI_EVENT("ui.panel", "close {}", widget->WindowName());
                     widget->RequestClose();
                 }
             }
@@ -424,39 +600,47 @@ void DockingImguiRenderer::drawMenuBar()
             }
         }
 
-        ImGui::PopStyleVar(2);
+        if (ui_trace::enabled())
+            ImGui::TextColored(
+                ImVec4(1.f, 0.55f, 0.25f, 1.f),
+                "Recording UI   F8 mark   F9 stop");
         ImGui::EndMenuBar();
+    }
+}
+
+void DockingImguiRenderer::process_pending_widgets()
+{
+    for (const auto& name : std::exchange(pending_panels_, {})) {
+        auto panel =
+            std::find_if(panels_.begin(), panels_.end(), [&](const auto& p) {
+                return p.window_name == name;
+            });
+        auto create = panel->create;
+        if (auto widget = create()) {
+            widget->panel_window_name_ = name;
+            register_widget(std::move(widget));
+        }
+    }
+
+    // Replacement can destroy a widget, so apply it outside panel drawing.
+    for (auto& widget : std::exchange(pending_widgets_, {})) {
+        const auto name = widget->WindowName();
+        auto existing =
+            std::find_if(widgets_.begin(), widgets_.end(), [&](const auto& w) {
+                return w->WindowName() == name;
+            });
+        if (existing != widgets_.end()) {
+            *existing = std::move(widget);
+        }
+        else {
+            widgets_.push_back(std::move(widget));
+        }
     }
 }
 
 void DockingImguiRenderer::buildUI()
 {
-    // Process pending widgets before frame callbacks. A pending widget
-    // whose unique name matches a live one REPLACES it (the deferred
-    // same-name contract of register_widget — e.g. the stage_reloaded
-    // recreation and material editor reopening); otherwise it is appended.
-    if (!pending_widgets_.empty()) {
-        for (auto& widget : pending_widgets_) {
-            if (!widget) {
-                continue;
-            }
-            const std::string unique_name = widget->GetWindowUniqueName();
-            auto existing = std::find_if(
-                widgets_.begin(),
-                widgets_.end(),
-                [&unique_name](const std::unique_ptr<IWidget>& w) {
-                    return w && w->GetWindowUniqueName() == unique_name;
-                });
-            if (existing != widgets_.end()) {
-                *existing = std::move(widget);
-            }
-            else {
-                widgets_.push_back(std::move(widget));
-            }
-        }
-        pending_widgets_.clear();
-    }
-
+    process_pending_widgets();
     for (auto&& callback : callbacks_before_frame_) {
         callback(window_);
     }
@@ -489,21 +673,22 @@ void DockingImguiRenderer::buildUI()
     if (layout_reset_requested_ ||
         ImGui::DockBuilderGetNode(dockspace_id) == nullptr) {
         layout_reset_requested_ = false;
-        BuildDefaultDockLayout(dockspace_id, viewport->WorkSize);
+        BuildDefaultDockLayout(dockspace_id, viewport->WorkSize, panels_);
     }
 
     ImGui::DockSpace(
         dockspace_id,
         ImVec2(0.0f, 0.0f),
         ImGuiDockNodeFlags_PassthruCentralNode);
-    std::vector<IWidget*> widget_to_remove;
     for (auto& widget : widgets_) {
-        if (!widget) {
-            spdlog::warn("Empty widget encountered!");
+        if (!widget->IsOpen()) {
             continue;
         }
 
         if (widget->Begin()) {
+            const auto panel = ui_trace::enabled() ? widget->WindowName()
+                                                   : std::string{};
+            ui_trace::Scope panel_time("ui.draw", 1000, panel.c_str());
             // Draw widget-specific menu bar if it has one
             if (widget->HasMenuBar()) {
                 if (ImGui::BeginMenuBar()) {
@@ -513,31 +698,27 @@ void DockingImguiRenderer::buildUI()
             }
 
             if (widget->SizeChanged()) {
+                RZ_UI_EVENT("ui.resize", "{}x{} panel={}", widget->Width(),
+                            widget->Height(), panel);
                 widget->BackBufferResized(widget->Width(), widget->Height(), 1);
             }
 
             widget->BuildUI();
             widget->SetStatus();
         }
+        else {
+            widget->is_focused = false;
+        }
 
         widget->End();
-
-        if (!widget->IsOpen()) {
-            widget_to_remove.push_back(widget.get());
-        }
     }
 
-    for (auto widget : widget_to_remove) {
-        widgets_.erase(
-            std::remove_if(
-                widgets_.begin(),
-                widgets_.end(),
-                [widget](const std::unique_ptr<IWidget>& w) {
-                    return w.get() == widget;
-                }),
-            widgets_.end());
-    }
+    std::erase_if(
+        widgets_, [](const auto& widget) { return !widget->IsOpen(); });
     for (size_t i = 0; i < widgets_.size(); ++i) {
+        const auto panel = ui_trace::enabled() ? widgets_[i]->WindowName()
+                                               : std::string{};
+        ui_trace::Scope callback_time("ui.callback", 1000, panel.c_str());
         widgets_[i]->CallBack();
     }
 
@@ -572,6 +753,7 @@ void DockingImguiRenderer::recursive_draw(MenuNode& node)
     for (auto& [name, child] : node.children) {
         if (child->children.empty()) {
             if (ImGui::MenuItem(name.c_str())) {
+                RZ_UI_EVENT("ui.menu", "{}", name);
                 auto widget = child->widget_factory->Create(widgets_);
                 register_widget(std::move(widget));
             }
@@ -636,8 +818,17 @@ void Window::run()
 
 void Window::register_widget(std::unique_ptr<IWidget> unique)
 {
-    unique->SetWindow(this);
     imguiRenderPass->register_widget(std::move(unique));
+}
+
+void Window::register_panel(PanelDescriptor panel)
+{
+    imguiRenderPass->register_panel(std::move(panel));
+}
+
+void Window::reload_panels()
+{
+    imguiRenderPass->reload_panels();
 }
 
 void Window::register_function_before_frame(
@@ -661,7 +852,7 @@ void Window::register_openable_widget(
 IWidget* Window::get_widget(const std::string& unique_name) const
 {
     for (auto& widget : imguiRenderPass->widgets_) {
-        if (widget->GetWindowUniqueName() == unique_name) {
+        if (widget->WindowName() == unique_name) {
             return widget.get();
         }
     }
@@ -734,6 +925,8 @@ void Window::register_menu_action(
 
 void Window::trigger_menu_action(const std::string& action_name)
 {
+    RZ_UI_EVENT("ui.command", "{}", action_name);
+    ui_trace::Scope command_time("ui.command_done", 0, action_name.c_str());
     auto it = menu_actions_.find(action_name);
     if (it != menu_actions_.end()) {
         it->second();

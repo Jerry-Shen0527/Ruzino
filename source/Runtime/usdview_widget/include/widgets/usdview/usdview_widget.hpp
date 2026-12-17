@@ -3,6 +3,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "GUI/ImGuizmo.h"
@@ -73,10 +74,7 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     } engine_status;
 
     bool is_editing_ = false;
-    bool is_active = false;
-    bool is_hovered = false;
 
-    bool left_mouse_pressed = false;
 
     // Stage-owned view camera rig (pose, lock, lens). Not owned: survives
     // viewport close/reopen.
@@ -99,7 +97,6 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
 
     void DrawMenuBar();
     void OnFrame(float delta_time);
-    void time_controller();
 
     static void CreateGLContext();
 
@@ -111,26 +108,20 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     bool JoystickButtonUpdate(int button, bool pressed) override;
     bool JoystickAxisUpdate(int axis, float value) override;
     bool KeyboardUpdate(int key, int scancode, int action, int mods) override;
+    std::unordered_set<int> camera_keys_down_;
     bool MousePosUpdate(double xpos, double ypos) override;
-    bool MouseScrollUpdate(double xoffset, double yoffset) override;
     bool MouseButtonUpdate(int button, int action, int mods) override;
     void Animate(float elapsed_time_seconds) override;
 
     void copy_to_presentation();
     std::unique_ptr<UsdviewEnginePrivateData> data_;
 
-    float timecode = 0;
-    pxr::UsdTimeCode last_render_time_ = pxr::UsdTimeCode(0.0);
 
     // Selection highlight support
-    bool selection_event_subscribed_ = false;
+    EventBus::Subscription selection_subscription_;
     void subscribe_to_selection_events();
     void on_prim_selected(const pxr::SdfPath& path);
     pxr::SdfPath current_selected_path_;  // Track current selection
-    // Lifetime marker for the event-bus subscription: the bus has no
-    // unsubscribe, so the callback captures a weak_ref to this and no-ops
-    // once the widget (the marker's only strong owner) is destroyed.
-    std::shared_ptr<bool> lifetime_marker_ = std::make_shared<bool>(false);
 
     // Live viewport frustum: lens from the LOCKED scene camera when locked,
     // else the rig's own lens; the transform always comes from the rig's
@@ -141,7 +132,7 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     // Blender-style padlock overlay on the render frame: toggles the camera
     // lock (lock to the main scene camera / unlock). Drawn by hand on the
     // window drawlist — the build has no icon font.
-    void DrawCameraLockOverlay(
+    bool DrawCameraLockOverlay(
         const ImVec2& viewport_pos,
         const ImVec2& viewport_size);
 
@@ -151,6 +142,7 @@ class USDVIEW_WIDGET_API UsdviewEngine final : public IWidget {
     // Brush stroke capture state
     bool brush_mode_ = false;
     bool is_drawing_ = false;
+    void finish_brush_stroke();
     double stroke_start_time_ = 0.0;
 
     // Brush tool state. Updated by the mouse callbacks and broadcast to

@@ -38,8 +38,7 @@ bool IWidget::Begin()
     if (borderless()) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     }
-    auto ret =
-        ImGui::Begin(GetWindowUniqueName().c_str(), &is_open, GetWindowFlag());
+    auto ret = ImGui::Begin(WindowName().c_str(), &is_open, GetWindowFlag());
     draw_list = ImGui::GetWindowDrawList();
     window_pos = ImGui::GetWindowPos();
     return ret;
@@ -156,6 +155,12 @@ std::string IWidget::GetWindowUniqueName()
            std::to_string(instance_serial_);
 }
 
+std::string IWidget::WindowName()
+{
+    return panel_window_name_.empty() ? GetWindowUniqueName()
+                                      : panel_window_name_;
+}
+
 ImGuiWindowFlags IWidget::GetWindowFlag()
 {
     return ImGuiWindowFlags_None;
@@ -169,7 +174,8 @@ void IWidget::SetWindow(Window* window)
 void IWidget::SetStatus()
 {
     size_changed = false;
-    is_focused = ImGui::IsWindowFocused();
+    is_focused = ImGui::IsWindowFocused(
+        ImGuiFocusedFlags_ChildWindows | ImGuiFocusedFlags_NoPopupHierarchy);
     if (width != static_cast<unsigned>(ImGui::GetWindowWidth()) ||
         height != static_cast<unsigned>(ImGui::GetWindowHeight())) {
         size_changed = true;

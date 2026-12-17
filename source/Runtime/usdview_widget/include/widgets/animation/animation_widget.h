@@ -70,8 +70,10 @@ class USDVIEW_WIDGET_API AnimationWidget : public IWidget {
 
     // --- drawing ---
     void draw_toolbar();
-    void draw_channel_list(float list_width, float row_h, float ruler_h);
+    void draw_frame_range();
+    void draw_channel_list(float list_width, float ruler_h);
     void draw_timeline(float row_h, float ruler_h);
+    void sync_vertical_scroll();
 
     // --- interaction helpers ---
     void key_target_prim();      // ◆ Key on selection (or the camera)
@@ -89,10 +91,10 @@ class USDVIEW_WIDGET_API AnimationWidget : public IWidget {
     Stage* stage;
     std::shared_ptr<StagePanelsState> state;
 
-    // Shared with the event-bus subscriptions (captured by value so they
-    // survive widget close/recreation).
-    std::shared_ptr<bool> rows_dirty = std::make_shared<bool>(true);
-    bool events_subscribed = false;
+    bool rows_dirty = true;
+    EventBus::Subscription selection_subscription;
+    EventBus::Subscription keyframes_subscription;
+    EventBus::Subscription reload_subscription;
     // Last-seen Stage::animation_revision — lock-driven auto-key writes
     // have no window event, the widget polls this each frame.
     uint64_t last_animation_revision = 0;
@@ -104,6 +106,8 @@ class USDVIEW_WIDGET_API AnimationWidget : public IWidget {
     bool force_rebuild = false;
 
     std::optional<KeyRef> selected_key;
+    std::optional<int> edited_start_frame;
+    std::optional<int> edited_end_frame;
     int selected_channel_row = -1;
     bool scrubbing = false;
     bool dragging_key = false;

@@ -5,6 +5,7 @@
 #include "GUI/text_editor_widget.hpp"
 #include "GUI/widget.h"
 #include "GUI/window.h"
+#include "RHI/DeviceManager/DeviceManager.h"
 #include "RHI/rhi.hpp"
 #include "imgui.h"
 
@@ -83,6 +84,103 @@ TEST(CreateRHI, widget_factory)
     });
     window.register_openable_widget(
         std::make_unique<WidgetFactory>(), { "File", "Open", "widget" });
+    window.run();
+}
+
+TEST(CreateRHI, panel_reload_preserves_visibility)
+{
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
+
+    int scene_creations = 0;
+    int tools_creations = 0;
+    Window window;
+    window.register_panel(
+        {
+            .window_name = "Test Scene",
+            .create =
+                [&] {
+                    ++scene_creations;
+                    return std::make_unique<Widget>("scene");
+                },
+            .dock = PanelDock::Center,
+            .recreate_on_reload = true,
+        });
+    window.register_panel(
+        {
+            .window_name = "Test Tools",
+            .create =
+                [&] {
+                    ++tools_creations;
+                    return std::make_unique<Widget>("tools");
+                },
+            .dock = PanelDock::Bottom,
+            .recreate_on_reload = true,
+        });
+
+    window.register_function_after_frame([&, frame = 0](Window*) mutable {
+        if (++frame == 1) {
+            EXPECT_NE(window.get_widget("Test Scene"), nullptr);
+            auto* tools = window.get_widget("Test Tools");
+            EXPECT_NE(tools, nullptr);
+            if (tools) {
+                tools->RequestClose();
+            }
+            window.reload_panels();
+            window.reload_panels();
+        }
+        else {
+            EXPECT_EQ(scene_creations, 2);
+            EXPECT_EQ(tools_creations, 1);
+            EXPECT_EQ(window.get_widget("Test Tools"), nullptr);
+            EXPECT_EQ(window.get_widgets().size(), 1);
+            window.close();
+        }
+    });
+    window.run();
+}
+
+TEST(CreateRHI, imgui_receives_consumed_key_and_gameplay_releases)
+{
+    if (is_headless())
+        GTEST_SKIP() << "Skipping: headless environment";
+
+    class KeyConsumer : public Widget {
+       public:
+        KeyConsumer() : Widget("Key consumer")
+        {
+        }
+
+       protected:
+        bool KeyboardUpdate(int key, int, int, int) override
+        {
+            return key == GLFW_KEY_B;
+        }
+    };
+
+    input::InputState input;
+    Window window;
+    window.set_input_state(&input);
+    window.register_widget(std::make_unique<KeyConsumer>());
+    auto* manager = RHI::internal::get_device_manager();
+    window.register_function_after_frame([&, frame = 0](Window*) mutable {
+        if (++frame == 1) {
+            auto& io = ImGui::GetIO();
+            io.WantCaptureKeyboard = false;
+            manager->KeyboardUpdate(GLFW_KEY_B, 0, GLFW_PRESS, 0);
+            EXPECT_FALSE(input.is_down(GLFW_KEY_B));
+            manager->KeyboardUpdate(GLFW_KEY_W, 0, GLFW_PRESS, 0);
+            EXPECT_TRUE(input.is_down(GLFW_KEY_W));
+            io.WantCaptureKeyboard = true;
+            manager->KeyboardUpdate(GLFW_KEY_W, 0, GLFW_RELEASE, 0);
+            EXPECT_FALSE(input.is_down(GLFW_KEY_W));
+        }
+        else {
+            EXPECT_TRUE(ImGui::IsKeyDown(ImGuiKey_B));
+            manager->KeyboardUpdate(GLFW_KEY_B, 0, GLFW_RELEASE, 0);
+            window.close();
+        }
+    });
     window.run();
 }
 

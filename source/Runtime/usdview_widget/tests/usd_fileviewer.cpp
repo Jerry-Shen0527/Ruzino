@@ -13,6 +13,7 @@
 #include "pxr/usd/usd/stage.h"
 #include "pxr/usd/usdGeom/sphere.h"
 #include "pxr/usd/usdGeom/xformable.h"
+#include "pxr/usd/usdLux/domeLight.h"
 #include "stage/hosek_sky.h"
 #include "stage/stage.hpp"
 #include "widgets/usdview/usdview_widget.hpp"
@@ -22,6 +23,30 @@
 #endif
 
 using namespace Ruzino;
+
+TEST(SkyInspector, LegacyShaderEditPreservesKeysAndAuthorsLightInput)
+{
+    auto stage = pxr::UsdStage::CreateInMemory();
+    auto dome = pxr::UsdLuxDomeLight::Define(stage, pxr::SdfPath("/Sky")).GetPrim();
+    auto old = dome.CreateAttribute(
+        pxr::TfToken("shader_path"), pxr::SdfValueTypeNames->String, false);
+    ASSERT_TRUE(old.Set(std::string("old")));
+    ASSERT_TRUE(old.Set(std::string("first"), 1.0));
+    ASSERT_TRUE(sun_ui::set_dome_shader(dome, "second", 2.0));
+    auto input = dome.GetAttribute(pxr::TfToken("inputs:shader_path"));
+    std::string value;
+    ASSERT_TRUE(input.Get(&value));
+    EXPECT_EQ(value, "old");
+    ASSERT_TRUE(input.Get(&value, 1.0));
+    EXPECT_EQ(value, "first");
+    ASSERT_TRUE(input.Get(&value, 2.0));
+    EXPECT_EQ(value, "second");
+    ASSERT_TRUE(sun_ui::set_dome_shader(dome, "", 2.0));
+    ASSERT_TRUE(input.Get(&value, 2.0));
+    EXPECT_TRUE(value.empty());
+    ASSERT_TRUE(old.Get(&value));
+    EXPECT_EQ(value, "old");
+}
 
 TEST(USDWIDGET, create_widget)
 {
@@ -118,15 +143,15 @@ TEST(USDWIDGET, create_sky_rig_and_inspector_smoke)
         sky.GetPath().AppendChild(pxr::TfToken("Sun"))));
     stage->tick(1.0f / 60.0f);
 
-    // Self-consistent whatever the stage up axis is: the child light's
-    // travel direction (row 2) is exactly away from the reported sun.
+    // Row 2 is the child's +Z axis and points toward the sun. USD distant
+    // lights emit along -Z, so the light travels away from it.
     pxr::GfVec3f world_sun;
     ASSERT_TRUE(world_sun_direction(
         stage->get_usd_stage(), sky.GetPath(), world_sun));
     auto row2 = child_row2(stage.get(), sky.GetPath());
-    EXPECT_NEAR(row2[0] + world_sun[0], 0.0, 1e-3);
-    EXPECT_NEAR(row2[1] + world_sun[1], 0.0, 1e-3);
-    EXPECT_NEAR(row2[2] + world_sun[2], 0.0, 1e-3);
+    EXPECT_NEAR(row2[0], world_sun[0], 1e-3);
+    EXPECT_NEAR(row2[1], world_sun[1], 1e-3);
+    EXPECT_NEAR(row2[2], world_sun[2], 1e-3);
 
     // Inspector smoke with the sky selected: exercises the polar sun
     // control, the shader_path combo and the doc tooltip draw paths.

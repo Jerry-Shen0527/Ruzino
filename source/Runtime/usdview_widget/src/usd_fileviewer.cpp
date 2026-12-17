@@ -1,25 +1,14 @@
 #include <pxr/usd/usdGeom/pointInstancer.h>
+#include "RHI/interaction_trace.hpp"
 #include <pxr/usd/usdGeom/points.h>
 
 #include <cinttypes>
+#include <cfloat>
 
 #include "RHI/shaderCompiler.h"
 #define IMGUI_DEFINE_MATH_OPERATORS
 
 #include <spdlog/spdlog.h>
-
-// Cross-platform string copy macro
-#ifdef _WIN32
-#define STRNCPY_SAFE(dest, src, size) strncpy_s(dest, size, src, _TRUNCATE)
-#else
-#define STRNCPY_SAFE(dest, src, size)     \
-    do {                                  \
-        if (size > 0) {                   \
-            strncpy(dest, src, size - 1); \
-            dest[size - 1] = '\0';        \
-        }                                 \
-    } while (0)
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +22,7 @@
 #include "GUI/viewport_events.h"
 #include "GUI/window.h"
 #include "imgui.h"
+#include "imgui_stdlib.h"
 #include "pxr/base/gf/math.h"
 #include "pxr/base/gf/matrix4f.h"
 #include "pxr/base/gf/rotation.h"
@@ -65,6 +55,31 @@ bool is_geometry_prim(const pxr::UsdPrim& prim)
            prim.IsA<pxr::UsdGeomPointInstancer>();
 }
 
+bool draw_property_label(const std::string& label)
+{
+    const float width = ImGui::GetContentRegionAvail().x;
+    const bool truncated = ImGui::CalcTextSize(label.c_str()).x > width;
+    ImGui::AlignTextToFramePadding();
+    if (truncated) {
+        const char* end = label.data();
+        const float text_width =
+            std::max(0.0f, width - ImGui::CalcTextSize("…").x);
+        ImGui::GetFont()->CalcTextSizeA(
+            ImGui::GetFontSize(),
+            text_width,
+            0.0f,
+            label.data(),
+            label.data() + label.size(),
+            &end);
+        const auto shortened = std::string(label.data(), end) + "…";
+        ImGui::TextUnformatted(shortened.c_str());
+    }
+    else {
+        ImGui::TextUnformatted(label.c_str());
+    }
+    return ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal);
+}
+
 // Update the shared selection and broadcast the "prim_selected" event.
 // Shared by both panels: tree clicks and Inspector relationship navigation.
 void select_prim(
@@ -73,6 +88,7 @@ void select_prim(
     const pxr::SdfPath& path)
 {
     if (state.selected != path) {
+        RZ_UI_EVENT("ui.select", "{}", path.GetText());
         state.selected = path;
         if (window) {
             window->events().emit_any("prim_selected", state.selected);
@@ -83,6 +99,35 @@ void select_prim(
 }  // namespace
 
 namespace sun_ui {
+
+bool set_dome_shader(
+    const pxr::UsdPrim& dome,
+    const std::string& path,
+    pxr::UsdTimeCode time)
+{
+    const pxr::TfToken input("inputs:shader_path");
+    auto attr = dome.GetAttribute(input);
+    if (!attr) {
+        // Legacy scenes only have shader_path. Upgrade on the first edit,
+        // without removing opinions from other layers or losing keyframes.
+        const auto old = dome.GetAttribute(pxr::TfToken("shader_path"));
+        attr = dome.CreateAttribute(input, pxr::SdfValueTypeNames->String, false);
+        if (!attr)
+            return false;
+        if (old) {
+            std::string value;
+            if (old.Get(&value) && !attr.Set(value))
+                return false;
+            std::vector<double> samples;
+            old.GetTimeSamples(&samples);
+            for (double sample : samples) {
+                if (!old.Get(&value, sample) || !attr.Set(value, sample))
+                    return false;
+            }
+        }
+    }
+    return attr.Set(path, time);
+}
 
 pxr::GfVec3f direction_from_elevation_azimuth(
     float elevation_deg,
@@ -203,6 +248,9 @@ bool draw_sun_direction_control(
         float len =
             std::sqrt(xyz[0] * xyz[0] + xyz[1] * xyz[1] + xyz[2] * xyz[2]);
         if (len >= 1e-6f) {
+            RZ_UI_EVENT("ui.sun_direction", "{} xyz=({:.4f},{:.4f},{:.4f})",
+                        attr.GetPath().GetText(), xyz[0] / len, xyz[1] / len,
+                        xyz[2] / len);
             attr.Set(
                 pxr::GfVec3f(xyz[0] / len, xyz[1] / len, xyz[2] / len),
                 write_time);
@@ -526,15 +574,21 @@ void InspectorWidget::EditValue()
     using namespace pxr;
     UsdPrim prim = stage->get_usd_stage()->GetPrimAtPath(state->selected);
     if (!prim) {
-        ImGui::TextDisabled("No prim selected");
+        ImGui::TextWrapped(
+            "Select a prim in the stage or viewport to edit its properties.");
         return;
     }
 
     // Prim Info Section
     if (ImGui::CollapsingHeader("Prim Info", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Text("Path: %s", prim.GetPath().GetString().c_str());
-        ImGui::Text("Type: %s", prim.GetTypeName().GetText());
-        ImGui::Text("Active: %s", prim.IsActive() ? "Yes" : "No");
+        ImGui::TextUnformatted(prim.GetName().GetText());
+        ImGui::TextDisabled(
+            "%s%s",
+            prim.GetTypeName().GetText(),
+            prim.IsActive() ? "" : "  (Inactive)");
+        if (draw_property_label(prim.GetPath().GetString())) {
+            ImGui::SetTooltip("%s", prim.GetPath().GetText());
+        }
 
         // Show references
         if (prim.HasAuthoredReferences()) {
@@ -583,12 +637,6 @@ void InspectorWidget::EditValue()
             ImGui::Unindent();
         }
 
-        ImGui::Separator();
-
-        // Show material binding UI for geometry prims
-        if (is_geometry_prim(prim)) {
-            show_material_binding_ui(prim);
-        }
     }
 
     // Transform controls in a collapsible section
@@ -736,9 +784,12 @@ void InspectorWidget::EditValue()
                                        static_cast<float>(translation[1]),
                                        static_cast<float>(translation[2]) };
 
-                float availWidth = ImGui::GetContentRegionAvail().x;
-                float itemWidth =
-                    (availWidth - 120.0f) / 3.0f;  // 120 for labels and spacing
+                const auto& style = ImGui::GetStyle();
+                const float labels_width = 3.0f * ImGui::CalcTextSize("Z:").x +
+                                           5.0f * style.ItemSpacing.x;
+                float itemWidth = std::max(
+                    1.0f,
+                    (ImGui::GetContentRegionAvail().x - labels_width) / 3.0f);
 
                 ImGui::PushItemWidth(itemWidth);
                 bool transModified = false;
@@ -896,6 +947,11 @@ void InspectorWidget::EditValue()
                                 stage->is_auto_key()
                                     ? stage->get_render_time()
                                     : pxr::UsdTimeCode::Default();
+                            RZ_UI_EVENT("ui.transform",
+                                        "{} auto_key={} rotation_xyz_deg=({:.3f},{:.3f},{:.3f})",
+                                        prim.GetPath().GetText(),
+                                        stage->is_auto_key(), eulerXYZ[0],
+                                        eulerXYZ[1], eulerXYZ[2]);
                             animation_keys::AuthorLocalTransform(
                                 xformable, newMat, write_time);
                             // Editors (dope sheet) poll the animation
@@ -927,16 +983,29 @@ void InspectorWidget::EditValue()
         }
     }
 
-    // Attributes in a collapsible section
+    if (is_geometry_prim(prim) &&
+        ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+        show_material_binding_ui(prim);
+    }
+
+    // Geometry can carry large arrays and graph state. Keep the common
+    // transform and material editors visible above these USD properties.
     if (prim) {
         if (ImGui::CollapsingHeader(
-                "Attributes", ImGuiTreeNodeFlags_DefaultOpen)) {
+                "USD Attributes",
+                is_geometry_prim(prim) ? ImGuiTreeNodeFlags_None
+                                       : ImGuiTreeNodeFlags_DefaultOpen)) {
             auto attributes = prim.GetAttributes();
 
             // Group attributes by category
             std::map<std::string, std::vector<UsdAttribute>> attributeGroups;
             for (auto&& attr : attributes) {
                 std::string attrName = attr.GetName().GetString();
+
+                if (attrName == "shader_path" &&
+                    prim.IsA<pxr::UsdLuxDomeLight>() &&
+                    prim.HasAttribute(pxr::TfToken("inputs:shader_path")))
+                    continue;
 
                 // Skip xformOp attributes as they're handled in Transform
                 // section
@@ -961,6 +1030,18 @@ void InspectorWidget::EditValue()
 
                 if (ImGui::TreeNodeEx(
                         category.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (!ImGui::BeginTable(
+                            "properties",
+                            2,
+                            ImGuiTableFlags_SizingStretchProp |
+                                ImGuiTableFlags_RowBg)) {
+                        ImGui::TreePop();
+                        continue;
+                    }
+                    ImGui::TableSetupColumn(
+                        "Property", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                    ImGui::TableSetupColumn(
+                        "Value", ImGuiTableColumnFlags_WidthStretch, 0.58f);
                     // Attribute edits follow the Transform section's
                     // keyframing semantics: auto-key on authors the sample
                     // at the playhead, off writes the static default.
@@ -982,13 +1063,21 @@ void InspectorWidget::EditValue()
                             attr.Get(&v, pxr::UsdTimeCode::Default());
                         }
                         std::string attrName = attr.GetName().GetString();
-                        std::string label = attrName + "##" + attrName;
-
-                        ImGui::PushID(label.c_str());
-                        ImGui::AlignTextToFramePadding();
-                        ImGui::Text("%s", attrName.c_str());
-                        ImGui::SameLine(200);
-                        ImGui::SetNextItemWidth(-1);
+                        ImGui::PushID(attr.GetPath().GetText());
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        if (draw_property_label(attrName)) {
+                            const std::string doc = attr.GetDocumentation();
+                            if (doc.empty()) {
+                                ImGui::SetTooltip("%s", attrName.c_str());
+                            }
+                            else {
+                                ImGui::SetTooltip(
+                                    "%s\n%s", attrName.c_str(), doc.c_str());
+                            }
+                        }
+                        ImGui::TableNextColumn();
+                        ImGui::SetNextItemWidth(-FLT_MIN);
 
                         // Namespace-stripped name: the custom-control key
                         // and the shader_path special case both match on
@@ -1038,7 +1127,7 @@ void InspectorWidget::EditValue()
                             // show as a dropdown. Works for dome lights and
                             // materials alike (inputs:shader_path on the
                             // HosekWilkieSky schema, bare shader_path on
-                            // editor-created domes, config:shader_path for
+                            // legacy domes, config:shader_path for
                             // USD 26.x material forwarding).
                             if (baseName == "shader_path") {
                                 std::vector<std::string> shaderFiles;
@@ -1120,7 +1209,15 @@ void InspectorWidget::EditValue()
                                                     selectedPath.substr(
                                                         0, customPos);
                                             }
-                                            attr.Set(selectedPath, write_time);
+                                            const bool written = isPrimDomeLight
+                                                ? sun_ui::set_dome_shader(
+                                                      prim, selectedPath, write_time)
+                                                : attr.Set(selectedPath, write_time);
+                                            RZ_UI_EVENT(
+                                                "ui.shader",
+                                                "{} choice={} written={}",
+                                                attr.GetPath().GetText(),
+                                                selectedPath, written);
                                         }
                                         if (isSelected) {
                                             ImGui::SetItemDefaultFocus();
@@ -1129,39 +1226,37 @@ void InspectorWidget::EditValue()
                                     ImGui::EndCombo();
                                 }
                             }
-                            else {
-                                // Normal string input
-                                char buffer[512];
-                                STRNCPY_SAFE(
-                                    buffer, value.c_str(), sizeof(buffer));
-                                if (ImGui::InputText(
-                                        "##value", buffer, sizeof(buffer))) {
-                                    attr.Set(std::string(buffer), write_time);
+                            else if (baseName == "node_json") {
+                                if (ImGui::TreeNode("Raw JSON")) {
+                                    if (ImGui::InputTextMultiline(
+                                            "##json",
+                                            &value,
+                                            ImVec2(
+                                                -FLT_MIN,
+                                                ImGui::GetTextLineHeight() *
+                                                    6))) {
+                                        attr.Set(value, write_time);
+                                    }
+                                    ImGui::TreePop();
                                 }
+                            }
+                            else if (ImGui::InputText("##value", &value)) {
+                                attr.Set(value, write_time);
                             }
                         }
                         else if (v.IsHolding<SdfAssetPath>())
                         {
                             SdfAssetPath assetPath = v.Get<SdfAssetPath>();
                             std::string pathStr = assetPath.GetAssetPath();
-                            char buffer[512];
-                            STRNCPY_SAFE(
-                                buffer, pathStr.c_str(), sizeof(buffer));
-                            if (ImGui::InputText(
-                                    "##value", buffer, sizeof(buffer))) {
-                                attr.Set(SdfAssetPath(std::string(buffer)), write_time);
+                            if (ImGui::InputText("##value", &pathStr)) {
+                                attr.Set(SdfAssetPath(pathStr), write_time);
                             }
                         }
                         else if (v.IsHolding<TfToken>())
                         {
-                            TfToken token = v.Get<TfToken>();
-                            std::string tokenStr = token.GetString();
-                            char buffer[512];
-                            STRNCPY_SAFE(
-                                buffer, tokenStr.c_str(), sizeof(buffer));
-                            if (ImGui::InputText(
-                                    "##value", buffer, sizeof(buffer))) {
-                                attr.Set(TfToken(std::string(buffer)), write_time);
+                            std::string token = v.Get<TfToken>().GetString();
+                            if (ImGui::InputText("##value", &token)) {
+                                attr.Set(TfToken(token), write_time);
                             }
                         }
                         else
@@ -1175,17 +1270,20 @@ void InspectorWidget::EditValue()
                                     typeName = "Unknown";
                                 }
 
-                                ImGui::TextDisabled(
-                                    "%s [%zu elements]",
-                                    typeName.c_str(),
-                                    arraySize);
+                                if (!ImGui::TreeNodeEx(
+                                        "##array",
+                                        ImGuiTreeNodeFlags_SpanAvailWidth,
+                                        "%s [%zu]",
+                                        typeName.c_str(),
+                                        arraySize)) {
+                                    ImGui::PopID();
+                                    continue;
+                                }
 
                                 // Show preview of elements (first 3 and last 3)
                                 size_t previewCount =
                                     std::min<size_t>(3, arraySize);
                                 bool hasMore = arraySize > 6;
-
-                                ImGui::Indent();
 
                                 if (false) {
                                 }  // Start the else-if chain
@@ -1265,7 +1363,7 @@ void InspectorWidget::EditValue()
                                         typeName.c_str());
                                 }
 
-                                ImGui::Unindent();
+                                ImGui::TreePop();
                             }
                             else {
                                 // For scalar unsupported types, show type name
@@ -1277,18 +1375,13 @@ void InspectorWidget::EditValue()
                             }
                         }
 
-                        // Schema-documented attributes (the RuzinoSky
-                        // schema carries doc strings) explain themselves
-                        // on hover.
-                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-                            std::string doc = attr.GetDocumentation();
-                            if (!doc.empty()) {
-                                ImGui::SetTooltip("%s", doc.c_str());
-                            }
-                        }
-
+                        if (ui_trace::enabled() && ImGui::IsItemEdited())
+                            RZ_UI_EVENT("ui.property", "{} active={}",
+                                        attr.GetPath().GetText(),
+                                        ImGui::IsItemActive());
                         ImGui::PopID();
                     }
+                    ImGui::EndTable();
                     ImGui::TreePop();
                 }
             }
@@ -1297,21 +1390,31 @@ void InspectorWidget::EditValue()
 
     // Relationships in a collapsible section
     if (prim) {
-        if (ImGui::CollapsingHeader(
-                "Relationships", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("Relationships")) {
             auto relationships = prim.GetRelationships();
 
             if (relationships.empty()) {
                 ImGui::TextDisabled("No relationships");
             }
-            else {
+            else if (
+                ImGui::BeginTable(
+                    "relationships",
+                    2,
+                    ImGuiTableFlags_SizingStretchProp |
+                        ImGuiTableFlags_RowBg)) {
+                ImGui::TableSetupColumn(
+                    "Relationship", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                ImGui::TableSetupColumn(
+                    "Target", ImGuiTableColumnFlags_WidthStretch, 0.58f);
                 for (auto&& rel : relationships) {
                     std::string relName = rel.GetName().GetString();
-                    ImGui::PushID(relName.c_str());
-
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::Text("%s", relName.c_str());
-                    ImGui::SameLine(200);
+                    ImGui::PushID(rel.GetPath().GetText());
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (draw_property_label(relName)) {
+                        ImGui::SetTooltip("%s", relName.c_str());
+                    }
+                    ImGui::TableNextColumn();
 
                     // Get relationship targets
                     SdfPathVector targets;
@@ -1322,32 +1425,22 @@ void InspectorWidget::EditValue()
                     }
                     else {
                         // Display targets as clickable links
-                        for (size_t i = 0; i < targets.size(); ++i) {
-                            if (i > 0) {
-                                ImGui::SameLine();
-                                ImGui::TextDisabled(",");
-                                ImGui::SameLine();
+                        for (const auto& target : targets) {
+                            if (ImGui::TextLink(target.GetText())) {
+                                select_prim(window, *state, target);
                             }
-
-                            std::string targetStr = targets[i].GetString();
-                            ImGui::PushStyleColor(
-                                ImGuiCol_Text, ImVec4(0.4f, 0.7f, 1.0f, 1.0f));
-                            if (ImGui::SmallButton(targetStr.c_str())) {
-                                // Navigate to the target prim
-                                select_prim(window, *state, targets[i]);
-                            }
-                            ImGui::PopStyleColor();
 
                             if (ImGui::IsItemHovered()) {
                                 ImGui::SetTooltip(
                                     "Click to navigate to %s",
-                                    targetStr.c_str());
+                                    target.GetText());
                             }
                         }
                     }
 
                     ImGui::PopID();
                 }
+                ImGui::EndTable();
             }
         }
     }
@@ -1410,14 +1503,21 @@ void StageViewerWidget::remove_prim_logic()
 void StageViewerWidget::show_right_click_menu()
 {
     if (ImGui::BeginPopupContextWindow("Prim Operation")) {
+        auto action = [&](const char* label) {
+            if (!ImGui::MenuItem(label))
+                return false;
+            RZ_UI_EVENT("ui.prim_action", "target={} command={}",
+                        state->selected.GetText(), label);
+            return true;
+        };
         if (ImGui::BeginMenu("Create Geometry")) {
-            if (ImGui::MenuItem("Mesh")) {
+            if (action("Mesh")) {
                 stage->create_mesh(state->selected);
             }
-            if (ImGui::MenuItem("Cylinder")) {
+            if (action("Cylinder")) {
                 stage->create_cylinder(state->selected);
             }
-            if (ImGui::MenuItem("Sphere")) {
+            if (action("Sphere")) {
                 stage->create_sphere(state->selected);
             }
 
@@ -1425,7 +1525,7 @@ void StageViewerWidget::show_right_click_menu()
         }
 
         if (ImGui::BeginMenu("Create Light")) {
-            if (ImGui::MenuItem("Sky Rig (Hosek)")) {
+            if (action("Sky Rig (Hosek)")) {
                 // Atmosphere entry: HosekWilkieSky + synced child sun.
                 // Select it so the Inspector's polar sun control is
                 // immediately on screen.
@@ -1434,19 +1534,19 @@ void StageViewerWidget::show_right_click_menu()
                     select_prim(window, *state, sky.GetPath());
                 }
             }
-            if (ImGui::MenuItem("Dome Light")) {
+            if (action("Dome Light")) {
                 stage->create_dome_light(state->selected);
             }
-            if (ImGui::MenuItem("Disk Light")) {
+            if (action("Disk Light")) {
                 stage->create_disk_light(state->selected);
             }
-            if (ImGui::MenuItem("Distant Light")) {
+            if (action("Distant Light")) {
                 stage->create_distant_light(state->selected);
             }
-            if (ImGui::MenuItem("Rect Light")) {
+            if (action("Rect Light")) {
                 stage->create_rect_light(state->selected);
             }
-            if (ImGui::MenuItem("Sphere Light")) {
+            if (action("Sphere Light")) {
                 stage->create_sphere_light(state->selected);
             }
             ImGui::EndMenu();
@@ -1454,11 +1554,11 @@ void StageViewerWidget::show_right_click_menu()
 
         // create_material
         if (ImGui::BeginMenu("Create Material")) {
-            if (ImGui::MenuItem("Material")) {
+            if (action("Material")) {
                 stage->create_material(state->selected);
                 state->materials_cache_dirty = true;
             }
-            if (ImGui::MenuItem("Scratch Material")) {
+            if (action("Scratch Material")) {
                 auto material = stage->create_material(state->selected);
                 state->materials_cache_dirty = true;
             }
@@ -1470,20 +1570,20 @@ void StageViewerWidget::show_right_click_menu()
         auto prim = stage->get_usd_stage()->GetPrimAtPath(state->selected);
         if (prim && is_material_prim(prim)) {
             ImGui::Separator();
-            if (ImGui::MenuItem("Edit MaterialX Node Graph")) {
+            if (action("Edit MaterialX Node Graph")) {
                 open_material_editor(state->selected);
             }
-            if (ImGui::MenuItem("View MaterialX Document")) {
+            if (action("View MaterialX Document")) {
                 open_material_document_viewer(state->selected);
             }
         }
 
         if (state->selected != pxr::SdfPath("/")) {
-            if (ImGui::MenuItem("Import...")) {
+            if (action("Import...")) {
                 is_selecting_file = true;
                 selecting_file_base = state->selected;
             }
-            if (ImGui::MenuItem("Edit")) {
+            if (action("Edit")) {
                 // Broadcast an editor-creation request on the event bus so
                 // any subscriber can open the editor (see
                 // GUI/viewport_events.h).
@@ -1494,7 +1594,7 @@ void StageViewerWidget::show_right_click_menu()
                 }
             }
 
-            if (ImGui::MenuItem("Delete")) {
+            if (action("Delete")) {
                 to_delete = state->selected;
                 delete_pass_id = 3;
             }
@@ -1570,29 +1670,32 @@ void StageViewerWidget::DrawChild(const pxr::UsdPrim& prim, bool is_root)
     }
 }
 
-bool StageViewerWidget::BuildUI()
+void StagePanelsState::listen_to_viewport(EventBus& events)
 {
-    // Subscribe to viewport pick events on first frame. The subscription
-    // holds the shared state (not this) so it stays safe if the widget is
-    // closed and recreated from the Window menu.
-    if (!viewport_event_subscribed && window) {
-        viewport_event_subscribed = true;
-        window->events().subscribe_any(
-            "viewport_prim_picked",
-            [state = this->state](const std::any& event_data) {
-                try {
-                    const auto& path = std::any_cast<pxr::SdfPath>(event_data);
-                    // Update selection without emitting event (avoid loop)
-                    if (state->selected != path) {
-                        state->selected = path;
-                    }
-                }
-                catch (const std::bad_any_cast&) {
-                    // Silently ignore invalid event data
+    if (!viewport_pick_subscription) {
+        viewport_pick_subscription = events.subscribe_any_scoped(
+            "viewport_prim_picked", [this, &events](const std::any& data) {
+                const auto* path = std::any_cast<pxr::SdfPath>(&data);
+                if (path && selected != *path) {
+                    selected = *path;
+                    events.emit_any("prim_selected", selected);
                 }
             });
     }
+}
 
+void StagePanelsState::reset_scene()
+{
+    selected = pxr::SdfPath();
+    all_materials.clear();
+    materials_cache_dirty = true;
+}
+
+bool StageViewerWidget::BuildUI()
+{
+    if (window) {
+        state->listen_to_viewport(window->events());
+    }
     ShowFileTree();
     remove_prim_logic();
 
@@ -1601,6 +1704,9 @@ bool StageViewerWidget::BuildUI()
 
 bool InspectorWidget::BuildUI()
 {
+    if (window) {
+        state->listen_to_viewport(window->events());
+    }
     EditValue();
 
     return true;
@@ -1636,6 +1742,7 @@ void InspectorWidget::collect_all_materials()
         return;
     }
 
+    ui_trace::Scope collect("material.list_refresh", 0);
     state->all_materials.clear();
     auto stage_ref = stage->get_usd_stage();
 
@@ -1671,17 +1778,6 @@ void InspectorWidget::show_material_binding_ui(pxr::UsdPrim& prim)
 {
     using namespace pxr;
 
-    ImGui::Separator();
-    ImGui::Text("Material Binding");
-
-    // Apply MaterialBindingAPI if not already applied
-    if (!prim.HasAPI<UsdShadeMaterialBindingAPI>()) {
-        UsdShadeMaterialBindingAPI::Apply(prim);
-        spdlog::debug(
-            "Applied MaterialBindingAPI to {}", prim.GetPath().GetString());
-    }
-
-    // Get current bound material
     UsdShadeMaterialBindingAPI bindingAPI(prim);
     auto boundMaterial = bindingAPI.GetDirectBinding().GetMaterial();
     std::string current_material = "None";
@@ -1693,10 +1789,14 @@ void InspectorWidget::show_material_binding_ui(pxr::UsdPrim& prim)
     // Collect all available materials
     collect_all_materials();
 
-    // Create combo box for material selection
-    if (ImGui::BeginCombo("Material", current_material.c_str())) {
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::BeginCombo("##material_binding", current_material.c_str())) {
         // "None" option to unbind
-        if (ImGui::Selectable("None", current_material == "None")) {
+        if (ImGui::Selectable("None", current_material == "None") &&
+            boundMaterial) {
+            RZ_UI_EVENT("ui.unbind", "{} from={}",
+                        prim.GetPath().GetText(), current_material);
+            ui_trace::Scope unbind("material.unbind", 0);
             bindingAPI.UnbindAllBindings();
         }
 
@@ -1708,12 +1808,20 @@ void InspectorWidget::show_material_binding_ui(pxr::UsdPrim& prim)
                 auto material_prim =
                     stage->get_usd_stage()->GetPrimAtPath(mat_path);
                 if (material_prim) {
-                    UsdShadeMaterial material(material_prim);
-                    bindingAPI.Bind(material);
-                    spdlog::info(
-                        "Bound material {} to {}",
-                        mat_path.GetString(),
-                        prim.GetPath().GetString());
+                    if (!prim.HasAPI<UsdShadeMaterialBindingAPI>()) {
+                        bindingAPI = UsdShadeMaterialBindingAPI::Apply(prim);
+                    }
+                    if (bindingAPI) {
+                        RZ_UI_EVENT("ui.bind", "{} from={} to={}",
+                                    prim.GetPath().GetText(), current_material,
+                                    mat_path.GetText());
+                        ui_trace::Scope bind("material.bind", 0);
+                        bindingAPI.Bind(UsdShadeMaterial(material_prim));
+                        spdlog::info(
+                            "Bound material {} to {}",
+                            mat_path.GetString(),
+                            prim.GetPath().GetString());
+                    }
                 }
             }
 
@@ -1725,11 +1833,8 @@ void InspectorWidget::show_material_binding_ui(pxr::UsdPrim& prim)
         ImGui::EndCombo();
     }
 
-    // Show bound material info
-    if (boundMaterial) {
-        ImGui::Text(
-            "Bound Material: %s",
-            boundMaterial.GetPrim().GetPath().GetString().c_str());
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        ImGui::SetTooltip("%s", current_material.c_str());
     }
 }
 

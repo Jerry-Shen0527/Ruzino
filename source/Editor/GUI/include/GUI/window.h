@@ -21,6 +21,18 @@ class DockingImguiRenderer;
 // this alias keeps every existing emit/subscribe call site unchanged.
 using WindowEventSystem = EventBus;
 
+enum class PanelDock { Floating, Center, LeftTop, LeftBottom, Bottom };
+
+struct PanelDescriptor {
+    // ImGui window name used for both lookup and layout persistence. New
+    // panels may use "Display Title###stable_id".
+    std::string window_name;
+    std::function<std::unique_ptr<IWidget>()> create;
+    PanelDock dock = PanelDock::Floating;
+    bool open_by_default = true;
+    bool recreate_on_reload = false;
+};
+
 // Represents a window in a GUI application, providing basic functionalities
 // such as initialization and rendering.
 class GUI_API Window {
@@ -34,6 +46,8 @@ class GUI_API Window {
     float get_elapsed_time();
     void run();
     void register_widget(std::unique_ptr<IWidget> unique);
+    void register_panel(PanelDescriptor panel);
+    void reload_panels();
 
     void register_function_before_frame(
         const std::function<void(Window*)>& callback);
@@ -64,10 +78,8 @@ class GUI_API Window {
 
     void close();
 
-    // Gameplay input plumbing: the window layer publishes every raw
-    // key/mouse event it receives into this snapshot (before dispatching to
-    // widgets), so consumers like the character controllers see input even
-    // though they live outside the widget tree. The Stage owns the state.
+    // Stage-owned gameplay snapshot. The window sends unconsumed presses
+    // and always clears released keys and buttons.
     void set_input_state(input::InputState* state)
     {
         input_state_ = state;

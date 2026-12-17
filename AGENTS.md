@@ -159,10 +159,10 @@ Per-frame accumulation across ticks is driven by the **simulation-zone feedback 
   on should call `set_unique_id()` (or override `GetWindowUniqueName()` as
   `Display Name##stable_id`); unnamed widgets fall back to a per-run
   construction serial.
-- First run (or Window → Reset Layout) builds the default dock layout via
-  `BuildDefaultDockLayout()` in `source/Editor/GUI/source/window.cpp`; the
-  panel names it docks are the `kPanel*` constants at the top of that file.
-  New always-on panels should be added there.
+- First run (or Window → Reset Layout) builds the default dock layout from
+  `PanelDescriptor::dock`. Register editor panels once in
+  `tests/application/Ruzino.cpp` with `Window::register_panel()` so startup,
+  the Window menu, docking and stage reload share the same factory.
 - The stage panels are two top-level widgets sharing a
   `StagePanelsState` (selection + material cache):
   `StageViewerWidget` ("Stage Viewer") and `InspectorWidget` ("Inspector") in
@@ -226,7 +226,7 @@ Per-frame accumulation across ticks is driven by the **simulation-zone feedback 
   summary rows + one row per keyed attribute) beside a frame ruler with
   keyframe diamonds, connector lines and a scrub playhead. Keys can be
   selected, dragged to retime, deleted; right-click a row inserts a key at
-  the playhead. Docked at the `bottom_id` node of `BuildDefaultDockLayout`.
+  the playhead. Registered at `PanelDock::Bottom`.
   Its Camera group lists the SCENE cameras (Stage discovery, main first) —
   the view camera itself is never a row.
 - **Timeline ownership is Stage, not the GUI.** `Stage::tick` advances the

@@ -1,4 +1,5 @@
 #include "widgets/usdview/ruzino_engine.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <pxr/base/tf/notice.h>
 #include <pxr/usd/usdShade/material.h>
@@ -35,6 +36,17 @@ void RuzinoEngine::_OnObjectsChanged(
         return;
     }
 
+    if (ui_trace::enabled()) {
+        // Bound the cost when opening or recomposing a large stage.
+        size_t count = 0;
+        for (const auto& path : notice.GetResyncedPaths()) {
+            if (++count <= 12)
+                RZ_UI_EVENT("usd.resync", "{}", path.GetText());
+        }
+        if (count > 12)
+            RZ_UI_EVENT("usd.resync_count", "{}", count);
+    }
+
     // Collect material prim paths that had config:* property changes.
     // In USD 26.x, config:* attributes are forwarded to
     // HdMaterialNetworkMap::config (data works) but do NOT trigger
@@ -49,6 +61,11 @@ void RuzinoEngine::_OnObjectsChanged(
         }
 
         const std::string propNameStr = path.GetNameToken().GetString();
+        if (ui_trace::enabled() &&
+            (propNameStr.starts_with("inputs:") ||
+             propNameStr.starts_with("material:binding") ||
+             propNameStr.starts_with("outputs:")))
+            RZ_UI_EVENT("usd.property", "{}", path.GetText());
         if (propNameStr.size() < 7 ||
             propNameStr.substr(0, 7) != "config:") {
             continue;
@@ -60,6 +77,7 @@ void RuzinoEngine::_OnObjectsChanged(
             continue;
         }
 
+        RZ_UI_EVENT("material.config_notice", "{}", path.GetText());
         dirtyMaterials.insert(primPath);
     }
 
@@ -73,6 +91,7 @@ void RuzinoEngine::_OnObjectsChanged(
             continue;
         }
 
+        RZ_UI_EVENT("material.force_dirty", "{}", primPath.GetText());
         pxr::UsdShadeMaterial material(prim);
         auto dirtyInput = material.GetInput(pxr::TfToken("__ruzino_dirty"));
         if (!dirtyInput) {

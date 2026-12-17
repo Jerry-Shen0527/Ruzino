@@ -3,11 +3,14 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/prim.h>
+#include <pxr/usd/usd/timeCode.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "GUI/widget.h"
+#include "events/event_bus.h"
 #include "widgets/api.h"
 
 RUZINO_NAMESPACE_OPEN_SCOPE
@@ -15,6 +18,12 @@ class Stage;
 class NodeSystem;
 
 namespace sun_ui {
+
+// Write the light input observed by Hydra, preserving legacy animated domes.
+USDVIEW_WIDGET_API bool set_dome_shader(
+    const pxr::UsdPrim& dome,
+    const std::string& path,
+    pxr::UsdTimeCode time);
 
 // Elevation/azimuth <-> dome-local sun direction (+Y up), the convention of
 // the HosekWilkieSky rig's inputs:sunDirection. Pure math, no UI — the
@@ -43,6 +52,12 @@ struct USDVIEW_WIDGET_API StagePanelsState {
     pxr::SdfPath selected;
     std::vector<pxr::SdfPath> all_materials;
     bool materials_cache_dirty = true;
+
+    void listen_to_viewport(EventBus& events);
+    void reset_scene();
+
+   private:
+    EventBus::Subscription viewport_pick_subscription;
 };
 
 // Left panel: stage file tree, selection, prim creation/deletion/import via
@@ -78,7 +93,6 @@ class USDVIEW_WIDGET_API StageViewerWidget : public IWidget {
     bool is_selecting_file = false;
     pxr::SdfPath selecting_file_base;
 
-    bool viewport_event_subscribed = false;
 };
 
 // Right panel: property editor for the selected prim (attributes, transform,

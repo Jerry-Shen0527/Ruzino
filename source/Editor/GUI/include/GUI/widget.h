@@ -60,7 +60,7 @@ class GUI_API IWidget {
 
    protected:
     /**
-     * End() is only called if Begin() returns true.
+     * End() is called after every Begin(), including collapsed windows.
      */
     virtual void End();
 
@@ -114,12 +114,14 @@ class GUI_API IWidget {
 
    private:
     bool is_open = true;
+    std::string panel_window_name_;
     std::string editor_prim_path_;
     std::string editor_type_;
 
     friend class Window;
     friend class DockingImguiRenderer;
     void SetWindow(Window* window);
+    std::string WindowName();
 
     void SetStatus();
     bool SizeChanged();

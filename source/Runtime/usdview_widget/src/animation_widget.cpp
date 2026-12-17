@@ -2,6 +2,7 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #include "widgets/animation/animation_widget.h"
+#include "RHI/interaction_trace.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -241,7 +242,7 @@ void AnimationWidget::key_target_prim()
     if (window)
         window->events().emit_any("keyframes_changed", std::any());
     force_rebuild = true;
-    *rows_dirty = true;
+    rows_dirty = true;
 }
 
 void AnimationWidget::delete_selected_key()
@@ -267,7 +268,7 @@ void AnimationWidget::delete_selected_key()
     if (deleted && window)
         window->events().emit_any("keyframes_changed", std::any());
     force_rebuild = true;
-    *rows_dirty = true;
+    rows_dirty = true;
 }
 
 std::optional<AnimationWidget::KeyRef> AnimationWidget::pick_key(
@@ -308,15 +309,17 @@ std::optional<AnimationWidget::KeyRef> AnimationWidget::pick_key(
 
 bool AnimationWidget::BuildUI()
 {
-    if (!events_subscribed && window) {
-        events_subscribed = true;
-        auto dirty = rows_dirty;
-        window->events().subscribe_any(
-            "prim_selected", [dirty](const std::any&) { *dirty = true; });
-        window->events().subscribe_any(
-            "keyframes_changed", [dirty](const std::any&) { *dirty = true; });
-        window->events().subscribe(
-            "stage_reloaded", [dirty](const std::string&) { *dirty = true; });
+    if (!selection_subscription && window) {
+        auto& events = window->events();
+        state->listen_to_viewport(events);
+        selection_subscription = events.subscribe_any_scoped(
+            "prim_selected", [this](const std::any&) { rows_dirty = true; });
+        keyframes_subscription = events.subscribe_any_scoped(
+            "keyframes_changed",
+            [this](const std::any&) { rows_dirty = true; });
+        reload_subscription = events.subscribe_scoped(
+            "stage_reloaded",
+            [this](const std::string&) { rows_dirty = true; });
     }
 
     // Lock-driven auto-key writes carry no window event; poll the stage's
@@ -325,11 +328,11 @@ bool AnimationWidget::BuildUI()
         uint64_t rev = stage->animation_revision();
         if (rev != last_animation_revision) {
             last_animation_revision = rev;
-            *rows_dirty = true;
+            rows_dirty = true;
         }
     }
 
-    if (*rows_dirty) {
+    if (rows_dirty) {
         double now = ImGui::GetTime();
         // The full stage rescan is throttled; explicit key edits force an
         // immediate rebuild.
@@ -337,18 +340,19 @@ bool AnimationWidget::BuildUI()
             rebuild_rows();
             last_rebuild_time = now;
             force_rebuild = false;
-            *rows_dirty = false;
+            rows_dirty = false;
         }
     }
 
     draw_toolbar();
 
     float avail = ImGui::GetContentRegionAvail().x;
-    float list_w = std::clamp(avail * 0.30f, 200.0f, 400.0f);
+    float list_w =
+        std::clamp(avail * 0.30f, 1.0f, ImGui::GetFontSize() * 25.0f);
     float row_h = ImGui::GetTextLineHeightWithSpacing();
     float ruler_h = std::max(24.0f, row_h + 8.0f);
 
-    draw_channel_list(list_w, row_h, ruler_h);
+    draw_channel_list(list_w, ruler_h);
     ImGui::SameLine();
     draw_timeline(row_h, ruler_h);
 
@@ -359,135 +363,180 @@ bool AnimationWidget::BuildUI()
 
 void AnimationWidget::draw_toolbar()
 {
-    double tps = animation_keys::GetTimeCodesPerSecond(stage);
-    double cur_frame = stage->get_render_time().GetValue() * tps;
-    auto range = animation_keys::GetFrameRange(stage);
-
-    if (ImGui::Button("|<"))
-        scrub_to_frame(range.first);
-    ImGui::SameLine();
-    if (ImGui::Button("<"))
-        scrub_to_frame(cur_frame - 1.0);
-    ImGui::SameLine();
-    if (ImGui::Button(stage->is_playing() ? "Pause" : "Play"))
-        stage->set_playing(!stage->is_playing());
-    ImGui::SameLine();
-    if (ImGui::Button(">"))
-        scrub_to_frame(cur_frame + 1.0);
-    ImGui::SameLine();
-    if (ImGui::Button(">|"))
-        scrub_to_frame(range.second);
-    ImGui::SameLine();
-
-    // Jump to the previous / next displayed key (quarter-frame dead zone so
-    // repeated clicks step instead of sticking to the current key). Key
-    // times are time CODES — convert to frames before comparing against
-    // cur_frame / passing to scrub_to_frame, which both live in frames.
-    {
-        auto keys_tc = all_displayed_keys();
-        std::vector<double> keys;
-        keys.reserve(keys_tc.size());
-        for (double t : keys_tc)
-            keys.push_back(t * tps);
-        double dead = 0.25;
-        auto prev =
-            std::lower_bound(keys.begin(), keys.end(), cur_frame - dead);
-        auto next =
-            std::upper_bound(keys.begin(), keys.end(), cur_frame + dead);
-        if (ImGui::Button("key<")) {
-            if (prev != keys.begin())
-                scrub_to_frame(*std::prev(prev));
+    const double tps = animation_keys::GetTimeCodesPerSecond(stage);
+    const double cur_frame = stage->get_render_time().GetValue() * tps;
+    const auto range = animation_keys::GetFrameRange(stage);
+    const float font_size = ImGui::GetFontSize();
+    const bool compact = ImGui::GetContentRegionAvail().x < font_size * 36.0f;
+    const auto& style = ImGui::GetStyle();
+    const auto same_line_if_fits = [&](float width) {
+        const float right =
+            ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) {
+            ImGui::SameLine();
         }
+    };
+    const auto step = [&](const char* label, const char* hint, double target) {
+        if (ImGui::Button(label)) {
+            scrub_to_frame(target);
+        }
+        ImGui::SetItemTooltip("%s", hint);
+    };
+
+    if (!compact) {
+        step("|<", "First frame", range.first);
         ImGui::SameLine();
-        if (ImGui::Button(">key")) {
-            if (next != keys.end())
-                scrub_to_frame(*next);
-        }
+        step("<", "Previous frame", cur_frame - 1.0);
+        ImGui::SameLine();
     }
-    ImGui::SameLine();
+    if (ImGui::Button(
+            stage->is_playing() ? "Pause###play" : "Play###play",
+            ImVec2(font_size * 3.8f, 0))) {
+        RZ_UI_EVENT("timeline.play", "{}", !stage->is_playing());
+        stage->set_playing(!stage->is_playing());
+    }
+    if (!compact) {
+        ImGui::SameLine();
+        step(">", "Next frame", cur_frame + 1.0);
+        ImGui::SameLine();
+        step(">|", "Last frame", range.second);
+    }
 
     int frame_i = (int)std::llround(cur_frame);
-    ImGui::SetNextItemWidth(72);
+    same_line_if_fits(font_size * 8.5f);
+    ImGui::SetNextItemWidth(font_size * 5.0f);
     if (ImGui::DragInt(
             "Frame", &frame_i, 1.0f, (int)range.first, (int)range.second)) {
         scrub_to_frame((double)frame_i);
     }
-    ImGui::SameLine();
 
-    int start_i = (int)std::llround(range.first);
-    int end_i = (int)std::llround(range.second);
-    bool range_edited = false;
-    // DragInt returns false on the release frame (imgui clears the active
-    // id before the drag math), so the commit check must be a SEPARATE
-    // IsItemDeactivatedAfterEdit() — combining them with && never fires.
-    ImGui::SetNextItemWidth(60);
-    ImGui::DragInt("Start", &start_i, 1.0f, 0, 100000);
-    if (ImGui::IsItemDeactivatedAfterEdit())
-        range_edited = true;
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(60);
-    ImGui::DragInt("End", &end_i, 1.0f, 1, 100000);
-    if (ImGui::IsItemDeactivatedAfterEdit())
-        range_edited = true;
-    if (range_edited)
-        animation_keys::SetFrameRange(stage, start_i, end_i);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%.0f fps", tps);
-    ImGui::SameLine();
-
-    // Auto-key toggle (Blender's record dot). Snapshot the state ONCE: the
-    // toggle flips between the push and the pop, and mismatched push/pop
-    // counts corrupt (or underflow) the ImGui color stack for the session.
+    same_line_if_fits(font_size * 6.0f);
     const bool auto_key = stage->is_auto_key();
     if (auto_key) {
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(200, 60, 40, 255));
-        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(255, 255, 255, 255));
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(165, 57, 49, 255));
+        ImGui::PushStyleColor(
+            ImGuiCol_ButtonHovered, IM_COL32(192, 72, 59, 255));
+        ImGui::PushStyleColor(
+            ImGuiCol_ButtonActive, IM_COL32(150, 49, 42, 255));
     }
-    if (ImGui::Button(auto_key ? "● Auto" : "○ Auto"))
+    if (ImGui::Button(
+            auto_key ? "● Auto-key###record" : "○ Auto-key###record")) {
+        RZ_UI_EVENT("timeline.auto_key", "{}", !auto_key);
         stage->set_auto_key(!auto_key);
-    if (auto_key)
-        ImGui::PopStyleColor(2);
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-        ImGui::SetTooltip(
-            "Auto-key: viewport navigation and transform edits author time "
-            "samples at the playhead.\nOff (default): navigation is free, "
-            "keyframes are only created by the key buttons.");
     }
-    ImGui::SameLine();
+    if (auto_key) {
+        ImGui::PopStyleColor(3);
+    }
+    ImGui::SetItemTooltip(
+        "Record transform edits and locked-camera navigation at the playhead");
 
-    if (ImGui::Button("◆ Key"))
+    same_line_if_fits(font_size * 4.0f);
+    if (ImGui::Button("◆ Key")) {
+        ui_trace::emit("timeline.key");
         key_target_prim();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-        ImGui::SetTooltip(
-            "Key the selected prim's transform at the playhead\n(the camera "
-            "when nothing is selected)");
     }
+    ImGui::SetItemTooltip("Key the selected prim or camera at the playhead");
+
+    same_line_if_fits(font_size * 4.0f);
+    if (ImGui::Button("More")) {
+        ImGui::OpenPopup("animation_options");
+    }
+    if (ImGui::BeginPopup("animation_options")) {
+        draw_frame_range();
+        ImGui::TextDisabled("%.0f fps", tps);
+        ImGui::Separator();
+        if (compact) {
+            if (ImGui::MenuItem("First frame"))
+                scrub_to_frame(range.first);
+            if (ImGui::MenuItem("Previous frame"))
+                scrub_to_frame(cur_frame - 1.0);
+            if (ImGui::MenuItem("Next frame"))
+                scrub_to_frame(cur_frame + 1.0);
+            if (ImGui::MenuItem("Last frame"))
+                scrub_to_frame(range.second);
+            ImGui::Separator();
+        }
+        const auto keys = all_displayed_keys();
+        const auto prev = std::lower_bound(
+            keys.begin(), keys.end(), (cur_frame - 0.25) / tps);
+        const auto next = std::upper_bound(
+            keys.begin(), keys.end(), (cur_frame + 0.25) / tps);
+        if (ImGui::MenuItem(
+                "Previous key", nullptr, false, prev != keys.begin())) {
+            scrub_to_frame(*std::prev(prev) * tps);
+        }
+        if (ImGui::MenuItem("Next key", nullptr, false, next != keys.end())) {
+            scrub_to_frame(*next * tps);
+        }
+        if (ImGui::MenuItem("Delete key")) {
+            delete_selected_key();
+        }
+        ImGui::EndPopup();
+    }
+    else {
+        edited_start_frame.reset();
+        edited_end_frame.reset();
+    }
+}
+
+void AnimationWidget::draw_frame_range()
+{
+    const auto range = animation_keys::GetFrameRange(stage);
+    int start = edited_start_frame.value_or(int(std::llround(range.first)));
+    int end = edited_end_frame.value_or(int(std::llround(range.second)));
+
+    const auto drag_bound = [&](const char* label,
+                                int& value,
+                                int minimum,
+                                std::optional<int>& edited) {
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.0f);
+        if (ImGui::DragInt(label, &value, 1.0f, minimum, 100000)) {
+            edited = value;
+        }
+        if (ImGui::IsItemDeactivated()) {
+            if (edited && ImGui::IsItemDeactivatedAfterEdit()) {
+                animation_keys::SetFrameRange(stage, start, end);
+            }
+            edited.reset();
+        }
+    };
+
+    drag_bound("Start", start, 0, edited_start_frame);
     ImGui::SameLine();
-    if (ImGui::Button("◇ Del"))
-        delete_selected_key();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-        ImGui::SetTooltip(
-            "Delete the selected key, or the key at the playhead\nfor the "
-            "selected prim's transform (the camera when nothing is "
-            "selected)");
-    }
+    drag_bound("End", end, 1, edited_end_frame);
 }
 
 // --- channel list (left) ---
 
-void AnimationWidget::draw_channel_list(
-    float list_w,
-    float row_h,
-    float ruler_h)
+void AnimationWidget::sync_vertical_scroll()
 {
-    ImGui::BeginChild(
-        "##anim_channels", ImVec2(list_w, 0), ImGuiChildFlags_Borders);
-    ImGui::SetScrollY(scroll_sync);
+    if (ImGui::IsWindowHovered(
+            ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) ||
+        (ImGui::IsWindowFocused() &&
+         ImGui::IsMouseDown(ImGuiMouseButton_Left))) {
+        scroll_sync = ImGui::GetScrollY();
+    }
+    else if (std::abs(ImGui::GetScrollY() - scroll_sync) > 0.5f) {
+        ImGui::SetScrollY(scroll_sync);
+    }
+}
 
-    // Header spacer aligned with the timeline ruler.
-    ImGui::Dummy(ImVec2(0, ruler_h - ImGui::GetTextLineHeightWithSpacing()));
-    ImGui::TextDisabled("Channels");
-    ImGui::Separator();
+void AnimationWidget::draw_channel_list(float list_w, float ruler_h)
+{
+    if (!ImGui::BeginChild(
+            "##anim_channels", ImVec2(list_w, 0), ImGuiChildFlags_Borders)) {
+        ImGui::EndChild();
+        return;
+    }
+    sync_vertical_scroll();
+
+    const ImVec2 content = ImGui::GetCursorScreenPos();
+    const ImVec2 header(content.x, content.y + ImGui::GetScrollY());
+    const float right = header.x + ImGui::GetContentRegionAvail().x;
+    const ImVec2 bottom = ImGui::GetWindowPos() + ImGui::GetWindowSize();
+    ImGui::Dummy(ImVec2(0, ruler_h - ImGui::GetStyle().ItemSpacing.y));
+    ImGui::PushClipRect(
+        ImVec2(header.x, header.y + ruler_h), ImVec2(right, bottom.y), true);
 
     for (int i = 0; i < (int)rows.size(); ++i) {
         Row& row = rows[i];
@@ -504,7 +553,7 @@ void AnimationWidget::draw_channel_list(
                     // these maps — without the rebuild the toggle shows no
                     // effect until some unrelated event fires one.
                     force_rebuild = true;
-                    *rows_dirty = true;
+                    rows_dirty = true;
                 }
                 break;
             }
@@ -516,7 +565,7 @@ void AnimationWidget::draw_channel_list(
                 if (ImGui::SmallButton(open ? "▼" : "▶")) {
                     prim_open[row.open_key] = !open;
                     force_rebuild = true;
-                    *rows_dirty = true;
+                    rows_dirty = true;
                 }
                 ImGui::SameLine();
                 bool selected = (row.prim == state->selected);
@@ -525,7 +574,7 @@ void AnimationWidget::draw_channel_list(
                     if (window)
                         window->events().emit_any("prim_selected", row.prim);
                     force_rebuild = true;
-                    *rows_dirty = true;
+                    rows_dirty = true;
                 }
                 if (row.is_camera &&
                     ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
@@ -545,9 +594,20 @@ void AnimationWidget::draw_channel_list(
         ImGui::PopID();
     }
 
-    float s = ImGui::GetScrollY();
-    if (std::fabs(s - scroll_sync) > 0.5f)
-        scroll_sync = s;
+    ImGui::PopClipRect();
+    auto* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(
+        header,
+        ImVec2(right, header.y + ruler_h),
+        ImGui::GetColorU32(ImGuiCol_MenuBarBg));
+    dl->AddLine(
+        ImVec2(header.x, header.y + ruler_h),
+        ImVec2(right, header.y + ruler_h),
+        ImGui::GetColorU32(ImGuiCol_Border));
+    dl->AddText(
+        ImVec2(header.x, header.y + 2.0f),
+        ImGui::GetColorU32(ImGuiCol_TextDisabled),
+        "Channels");
     ImGui::EndChild();
 }
 
@@ -555,7 +615,6 @@ void AnimationWidget::draw_channel_list(
 
 void AnimationWidget::draw_timeline(float row_h, float ruler_h)
 {
-    auto* dl = ImGui::GetWindowDrawList();
     double tps = animation_keys::GetTimeCodesPerSecond(stage);
     auto range = animation_keys::GetFrameRange(stage);
     double f0 = range.first;
@@ -563,21 +622,30 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
 
     ImGui::PushStyleColor(
         ImGuiCol_ChildBg, ImGui::GetColorU32(ImGuiCol_WindowBg));
-    ImGui::BeginChild("##anim_timeline", ImVec2(0, 0), ImGuiChildFlags_Borders);
-    ImGui::SetScrollY(scroll_sync);
+    if (!ImGui::BeginChild(
+            "##anim_timeline", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        return;
+    }
+    auto* dl = ImGui::GetWindowDrawList();
+    sync_vertical_scroll();
 
     ImVec2 cpos = ImGui::GetCursorScreenPos();
     float scroll = ImGui::GetScrollY();
     ImVec2 vtop(cpos.x, cpos.y + scroll);  // visible content top edge
     ImVec2 vbtm = ImGui::GetWindowPos() + ImGui::GetWindowSize();
-    float w = ImGui::GetContentRegionAvail().x;
+    float w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     double pxpf = w / (f1 - f0);
     auto x_of = [&](double frame) {
         return (float)(vtop.x + (frame - f0) * pxpf);
     };
     auto frame_of = [&](float x) { return f0 + (x - vtop.x) / pxpf; };
     auto row_at_y = [&](float y) {
-        float rel = y - (vtop.y + ruler_h);
+        if (y < vtop.y + ruler_h) {
+            return -1;
+        }
+        float rel = y - (cpos.y + ruler_h);
         int index = (int)std::floor(rel / row_h);
         if (index < 0 || index >= (int)rows.size())
             return -1;
@@ -585,7 +653,8 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
     };
     double cur_frame = stage->get_render_time().GetValue() * tps;
 
-    float total_h = ruler_h + (float)rows.size() * row_h + row_h;
+    float total_h =
+        ruler_h + float(rows.size()) * row_h - ImGui::GetStyle().ItemSpacing.y;
 
     // Interaction surface over the whole timeline area.
     ImGui::InvisibleButton(
@@ -606,7 +675,7 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
         drag_start_pos = mp;
         bool in_ruler = mp.y < vtop.y + ruler_h;
         auto hit = in_ruler ? std::nullopt
-                            : pick_key(mp, row_h, ruler_h, vtop, pxpf, f0, tps);
+                            : pick_key(mp, row_h, ruler_h, cpos, pxpf, f0, tps);
         if (in_ruler) {
             scrubbing = true;
             scrub_to_frame(frame_of(mp.x));
@@ -638,7 +707,7 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
                 selected_key->time =
                     animation_keys::SnapToFrame(stage, new_frame / tps);
                 force_rebuild = true;
-                *rows_dirty = true;
+                rows_dirty = true;
                 if (window)
                     window->events().emit_any("keyframes_changed", std::any());
             }
@@ -656,8 +725,9 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
 
     // Right-click context menu.
     if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        auto hit = pick_key(mp, row_h, ruler_h, vtop, pxpf, f0, tps);
         int ri = row_at_y(mp.y);
+        auto hit = ri >= 0 ? pick_key(mp, row_h, ruler_h, cpos, pxpf, f0, tps)
+                           : std::nullopt;
         if (hit) {
             ctx_hit = CtxHit::Key;
             ctx_attr = hit->attr;
@@ -697,7 +767,7 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
                 }
                 selected_key.reset();
                 force_rebuild = true;
-                *rows_dirty = true;
+                rows_dirty = true;
             }
         }
         else if (ctx_hit == CtxHit::ChannelRow || ctx_hit == CtxHit::PrimRow) {
@@ -709,7 +779,7 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
                 if (window)
                     window->events().emit_any("keyframes_changed", std::any());
                 force_rebuild = true;
-                *rows_dirty = true;
+                rows_dirty = true;
             }
         }
         ImGui::EndPopup();
@@ -718,6 +788,8 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
     // --- drawing ---
 
     double label_step = pick_label_step(pxpf);
+    dl->PushClipRect(
+        ImVec2(vtop.x, vtop.y + ruler_h), ImVec2(vtop.x + w, vbtm.y), true);
 
     // Frame grid.
     for (double fr = std::ceil(f0 / label_step) * label_step; fr <= f1;
@@ -725,7 +797,7 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
         float x = x_of(fr);
         dl->AddLine(
             ImVec2(x, vtop.y + ruler_h),
-            ImVec2(x, vtop.y + total_h),
+            ImVec2(x, cpos.y + total_h),
             IM_COL32(255, 255, 255, 16));
     }
 
@@ -733,7 +805,7 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
     bool any_key = false;
     for (int i = 0; i < (int)rows.size(); ++i) {
         const Row& row = rows[i];
-        float y0 = vtop.y + ruler_h + (float)i * row_h;
+        float y0 = cpos.y + ruler_h + (float)i * row_h;
         float cy = y0 + row_h * 0.5f;
 
         if (i % 2 == 0) {
@@ -783,6 +855,8 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
         }
     }
 
+    dl->PopClipRect();
+
     // Ruler.
     dl->AddRectFilled(
         vtop,
@@ -824,8 +898,10 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
         double ghost_frame =
             animation_keys::SnapToFrame(stage, frame_of(mp.x) / tps);
         float gx = x_of(ghost_frame * tps);
-        float gy = vtop.y + ruler_h + std::max(0, row_at_y(mp.y)) * row_h +
-                   row_h * 0.5f;
+        float gy = std::max(
+            vtop.y + ruler_h,
+            cpos.y + ruler_h + std::max(0, row_at_y(mp.y)) * row_h +
+                row_h * 0.5f);
         dl->AddLine(
             ImVec2(gx, vtop.y + ruler_h),
             ImVec2(gx, vbtm.y),
@@ -845,9 +921,6 @@ void AnimationWidget::draw_timeline(float row_h, float ruler_h)
             hint);
     }
 
-    float s = ImGui::GetScrollY();
-    if (std::fabs(s - scroll_sync) > 0.5f)
-        scroll_sync = s;
     ImGui::EndChild();
     ImGui::PopStyleColor();
 }
