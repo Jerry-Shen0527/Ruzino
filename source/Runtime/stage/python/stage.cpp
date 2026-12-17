@@ -275,6 +275,59 @@ NB_MODULE(stage_py, m)
     // Stage class binding
     nb::class_<Stage>(m, "Stage")
         .def(nb::init<>(), "Create an empty stage")
+        .def("graph_cook_count", &Stage::graph_cook_count)
+        .def("graph_cook_error", &Stage::graph_cook_error)
+        .def(
+            "graph_outputs",
+            [](Stage& stage, const std::string& path) {
+                nb::dict outputs;
+                if (auto report = stage.graph_cook_status(pxr::SdfPath(path))) {
+                    for (const auto& [port, output] : report->outputs) {
+                        nb::dict info;
+                        info["type"] = output.type;
+                        info["revision"] = output.revision;
+                        info["can_export"] = output.can_export;
+                        outputs[nb::str(port.c_str())] = info;
+                    }
+                }
+                return outputs;
+            })
+        .def(
+            "export_graph_output",
+            [](Stage& stage,
+               const std::string& path,
+               const std::string& port,
+               const std::string& attribute) {
+                return stage.export_graph_output(
+                    pxr::SdfPath(path), port, attribute);
+            },
+            nb::arg("path"),
+            nb::arg("port"),
+            nb::arg("attribute"))
+        .def(
+            "request_graph_cook",
+            [](Stage& stage, const std::string& path) {
+                return stage.request_graph_cook(pxr::SdfPath(path));
+            })
+        .def(
+            "graph_cook_nodes",
+            [](Stage& stage, const std::string& path) {
+                nb::dict nodes;
+                if (auto status = stage.graph_cook_status(pxr::SdfPath(path))) {
+                    for (const auto& node : status->nodes) {
+                        nb::dict state;
+                        state["required"] = node.required;
+                        state["missing_input"] = node.missing_input;
+                        state["primary_error"] = node.id == status->cause;
+                        state["error"] = node.error;
+                        state["upstream"] = node.upstream;
+                        state["port"] = node.port;
+                        nodes[nb::int_(node.id)] = state;
+                    }
+                }
+                return nodes;
+            })
+        .def_rw("save_on_destruct", &Stage::save_on_destruct)
         .def(
             nb::init<const std::string&>(),
             nb::arg("stage_path"),

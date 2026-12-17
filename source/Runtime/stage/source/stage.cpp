@@ -1,4 +1,5 @@
 #include "stage/stage.hpp"
+#include "RHI/interaction_trace.hpp"
 
 #include <pxr/base/gf/rotation.h>
 #include <pxr/pxr.h>
@@ -124,6 +125,7 @@ Stage::~Stage()
 
 void Stage::tick(float ellapsed_time)
 {
+    ui_trace::Scope tick_time("stage.tick");
     // NOTE: ecs::AnimationSystem is intentionally not ticked here — its
     // AnimationComponent was never populated in production. The live
     // per-prim driver is DynamicLogicComponent (view loop below);
@@ -149,12 +151,16 @@ void Stage::tick(float ellapsed_time)
                           render_time_code != last_sky_sync_time_;
     if (!pending_sun_syncs_.empty() ||
         (sky_time_moved && !sky_rigs_.empty())) {
+        RZ_UI_EVENT("sky.tick", "pending={} time_moved={} time={} rigs={}",
+                    pending_sun_syncs_.size(), sky_time_moved,
+                    render_time_code.GetValue(), sky_rigs_.size());
         last_sky_sync_time_ = render_time_code;
         last_sky_sync_time_valid_ = true;
         // maybe_emit inserts into sky_rigs_ on every sky edit, so the
         // discovered set is a superset of the pending queue.
         for (const pxr::SdfPath& sky_path : sky_rigs_) {
             std::string err;
+            ui_trace::Scope sun_sync("sky.sync_sun", 0, sky_path.GetText());
             if (!sync_sun_light(
                     stage, sky_path, &err, nullptr, render_time_code)) {
                 spdlog::warn("[hosek_sky] sun sync failed: {}", err);
@@ -174,10 +180,12 @@ void Stage::tick(float ellapsed_time)
     // legacy per-frame Traverse + animatable_prims map. Runs BEFORE the
     // character system: a brain graph on a character prim authors its move
     // intent here, and the body consumes it in the same tick.
+    std::vector<animation::WithDynamicLogicPrim*> graph_drivers;
     for (auto&& [entity, dynamic_logic] :
          registry_.view<ecs::DynamicLogicComponent>().each()) {
-        dynamic_logic.logic->update(ellapsed_time);
+        graph_drivers.push_back(dynamic_logic.logic.get());
     }
+    animation::WithDynamicLogicPrim::update_all(graph_drivers, ellapsed_time);
 
     // Camera rig: scene-driven follow + input integration (raw events were
     // forwarded by the viewport between ticks), then the camera lock —
@@ -237,6 +245,7 @@ pxr::UsdTimeCode Stage::get_render_time()
 
 void Stage::set_render_time(pxr::UsdTimeCode time)
 {
+    RZ_UI_EVENT("timeline.scrub", "time={}", time.GetValue());
     render_time_code = time;
 }
 
@@ -386,9 +395,10 @@ pxr::UsdLuxDomeLight Stage::create_dome_light(const pxr::SdfPath& path) const
     light.GetTextureFileAttr().Set(
         pxr::SdfAssetPath("usd/hd_RUZINO/resources/textures/default_dome.png"));
 
-    // Add custom shader_path attribute for dome light callable shader
+    // Hydra dirties the light when an inputs: attribute changes. A bare
+    // shader_path is readable but editing it does not cause a light sync.
     auto shader_path_attr = light.GetPrim().CreateAttribute(
-        pxr::TfToken("shader_path"), pxr::SdfValueTypeNames->String, false);
+        pxr::TfToken("inputs:shader_path"), pxr::SdfValueTypeNames->String, false);
     shader_path_attr.Set(std::string(""));  // Empty by default
 
     return light;
@@ -648,6 +658,97 @@ std::unique_ptr<Stage> create_custom_global_stage(const std::string& filename)
     return std::make_unique<Stage>(filename);
 }
 
+uint64_t Stage::graph_cook_count(const std::string& path) const
+{
+    auto it = path_to_entity_.find(pxr::SdfPath(path));
+    if (it == path_to_entity_.end())
+        return 0;
+    auto driver = registry_.try_get<ecs::DynamicLogicComponent>(it->second);
+    return driver ? driver->logic->cook_count() : 0;
+}
+
+std::string Stage::graph_cook_error(const std::string& path) const
+{
+    auto it = path_to_entity_.find(pxr::SdfPath(path));
+    if (it == path_to_entity_.end())
+        return "Unknown prim";
+    auto driver = registry_.try_get<ecs::DynamicLogicComponent>(it->second);
+    if (!driver)
+        return "Missing graph driver";
+    auto status = driver->logic->cook_status();
+    return status ? status->error : std::string{};
+}
+
+std::shared_ptr<const GraphCookStatus> Stage::graph_cook_status(
+    const pxr::SdfPath& path) const
+{
+    if (!animation::WithDynamicLogicPrim::is_static_graph(
+            stage->GetPrimAtPath(path)))
+        return nullptr;
+    auto it = path_to_entity_.find(path);
+    if (it != path_to_entity_.end()) {
+        if (auto* driver =
+                registry_.try_get<ecs::DynamicLogicComponent>(it->second)) {
+            if (auto status = driver->logic->cook_status())
+                return status;
+            static const auto pending =
+                std::make_shared<const GraphCookStatus>();
+            return pending;
+        }
+    }
+    static const auto missing =
+        std::make_shared<const GraphCookStatus>(GraphCookStatus{
+            0, 0, "Missing graph driver. Check the Animatable attribute." });
+    return missing;
+}
+
+bool Stage::request_graph_cook(const pxr::SdfPath& path)
+{
+    auto it = path_to_entity_.find(path);
+    if (it == path_to_entity_.end() ||
+        !animation::WithDynamicLogicPrim::is_static_graph(
+            stage->GetPrimAtPath(path)))
+        return false;
+    auto* driver = registry_.try_get<ecs::DynamicLogicComponent>(it->second);
+    if (!driver)
+        return false;
+    driver->logic->request_cook();
+    return true;
+}
+
+bool Stage::export_graph_output(
+    const pxr::SdfPath& path,
+    const std::string& port,
+    const std::string& attribute)
+{
+    if (!attribute.starts_with("outputs:") ||
+        !pxr::SdfPath::IsValidNamespacedIdentifier(attribute))
+        return false;
+    auto it = path_to_entity_.find(path);
+    auto prim = stage->GetPrimAtPath(path);
+    if (it == path_to_entity_.end() ||
+        !animation::WithDynamicLogicPrim::is_static_graph(prim))
+        return false;
+    auto* driver = registry_.try_get<ecs::DynamicLogicComponent>(it->second);
+    if (!driver)
+        return false;
+    auto value = driver->logic->output_value(port);
+    if (value.IsEmpty())
+        return false;
+    const auto type = pxr::SdfGetValueTypeNameForValue(value);
+    pxr::TfToken name(attribute);
+    auto attr = prim.GetAttribute(name);
+    if (!attr) {
+        if (prim.HasProperty(name))
+            return false;
+        attr = prim.CreateAttribute(name, type, true);
+    }
+    if (!attr || attr.GetTypeName() != type || attr.HasAuthoredConnections() ||
+        attr.GetNumTimeSamples())
+        return false;
+    return attr.Set(value);
+}
+
 bool Stage::get_prim_time_info(
     const pxr::SdfPath& path,
     pxr::UsdTimeCode& current_time,
@@ -686,6 +787,7 @@ void Stage::set_prim_render_time(
 
 void Stage::Save()
 {
+    ui_trace::Scope save("stage.save", 0);
     if (stage && !m_stage_path.empty()) {
         stage->GetRootLayer()->Save();
         spdlog::info("Stage saved to: {}", m_stage_path);
@@ -696,6 +798,7 @@ void Stage::Save()
 
 void Stage::SaveAs(const std::string& new_path)
 {
+    ui_trace::Scope save("stage.save_as", 0);
     if (!stage) {
         spdlog::error("No stage to save");
         return;
@@ -815,6 +918,7 @@ void Stage::load_modifier_layer()
 
 bool Stage::OpenStage(const std::string& path)
 {
+    ui_trace::Scope open("stage.open", 0);
     std::filesystem::path abs_path =
         std::filesystem::path(path).lexically_normal();
 
@@ -1035,9 +1139,6 @@ void Stage::install_stage_listener()
         on_prim_changed(path);
         hosek_sky_maybe_emit(path);
     });
-    // Don't call CapturePrimSnapshot - fully depend on USD notice mechanism.
-    // Prims that already exist are picked up by seed_dynamic_logic_entities()
-    // instead.
 }
 
 void Stage::seed_sky_rigs()
@@ -1064,11 +1165,8 @@ void Stage::seed_dynamic_logic_entities()
     // One-time catch-up for prims that predate the listener (loaded from
     // file); everything created later arrives through on_prim_added /
     // on_prim_changed.
-    for (const auto& prim : stage->Traverse()) {
-        attach_dynamic_logic(prim);
-        attach_character(prim);
-        attach_camera(prim);
-    }
+    for (const auto& prim : stage->Traverse())
+        on_prim_added(prim);
 }
 
 void Stage::attach_dynamic_logic(const pxr::UsdPrim& prim)
@@ -1306,6 +1404,7 @@ void Stage::hosek_sky_maybe_emit(const pxr::SdfPath& path)
         // Any change touching the sky proves the rig exists — keep the
         // discovered set (tick's playback follow) current as a side effect.
         sky_rigs_.insert(prim.GetPath());
+        RZ_UI_EVENT("sky.notice", "{}", path.GetText());
         events_.emit_any(HOSEK_SKY_SUN_EDITED, std::any(path.GetPrimPath()));
     }
 }
@@ -1367,6 +1466,11 @@ void Stage::on_prim_changed(const pxr::SdfPath& path)
     // `Animatable` or `character:controller`, or adding a node graph).
     attach_dynamic_logic(prim);
     attach_character(prim);
+    if (auto it = path_to_entity_.find(path); it != path_to_entity_.end()) {
+        if (auto* driver =
+                registry_.try_get<ecs::DynamicLogicComponent>(it->second))
+            driver->logic->invalidate_graph_source();
+    }
 
     // Camera refresh: `camera:main` marker edits and hidden toggles (the
     // legacy /FreeCamera is hidden by the rig migration).

@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <mutex>
+#include <set>
 
 #include "api.h"
 #include "stage_listener/api.h"
@@ -24,6 +25,7 @@ class STAGE_LISTENER_API StageListener : public pxr::TfWeakBase {
     using PrimChangedCallback = std::function<void(const pxr::SdfPath&)>;
 
     explicit StageListener(const pxr::UsdStagePtr& stage);
+    ~StageListener();
 
     void GetDirtyPaths(DirtyPathSet& outDirtyPaths);
 
@@ -44,18 +46,14 @@ class STAGE_LISTENER_API StageListener : public pxr::TfWeakBase {
     }
 
    private:
-    // 处理Prim结构变化（添加/删除）
-    void OnStageContentsChanged(
-        const pxr::UsdNotice::StageContentsChanged& notice);
-
     // 处理属性变化（如变换、几何数据）
     void OnObjectsChanged(const pxr::UsdNotice::ObjectsChanged& notice);
 
     pxr::UsdStagePtr stage_;
     std::mutex mutex_;
     DirtyPathSet dirtyPaths_;  // 脏Prim路径集合
-    pxr::TfNotice::Key stageContentsChangedKey_, objectsChangedKey_;
-    DirtyPathSet previousPrimPaths_;  // 上一帧的Prim路径集合
+    pxr::TfNotice::Key objectsChangedKey_;
+    std::set<pxr::SdfPath> previousPrimPaths_;
 
     // 回调函数
     PrimAddedCallback prim_added_callback_;

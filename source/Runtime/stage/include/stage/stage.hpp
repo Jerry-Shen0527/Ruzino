@@ -26,6 +26,8 @@
 
 RUZINO_NAMESPACE_OPEN_SCOPE
 
+struct GraphCookStatus;
+
 class STAGE_API Stage {
    public:
     Stage();
@@ -268,6 +270,19 @@ class STAGE_API Stage {
     {
         ++animation_revision_;
     }
+
+    uint64_t graph_cook_count(const std::string& path) const;
+    std::string graph_cook_error(const std::string& path) const;
+    // Null for ordinary graphs. Static graphs are evaluated only by tick().
+    std::shared_ptr<const GraphCookStatus> graph_cook_status(
+        const pxr::SdfPath& path) const;
+    bool request_graph_cook(const pxr::SdfPath& path);
+    // Explicit snapshot into the current edit target. Runtime ports never
+    // author USD opinions as a side effect of evaluation.
+    bool export_graph_output(
+        const pxr::SdfPath& path,
+        const std::string& port,
+        const std::string& attribute);
 
     bool save_on_destruct = true;
 

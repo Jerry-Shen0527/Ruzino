@@ -95,21 +95,21 @@ WithDynamicLogicPrim::WithDynamicLogicPrim(
     // single modifier
     if (modifier_stack_.empty()) {
         auto json_path = prim.GetAttribute(pxr::TfToken("node_json"));
-        if (json_path) {
-            auto json = pxr::VtValue();
-            json_path.Get(&json);
-
+        std::string json;
+        if (json_path && json_path.Get(&json) && !json.empty()) {
             ModifierInfo mod;
             mod.name = "Main";
             mod.order = 0;
             mod.enabled = true;
-            mod.node_graph_json = json.Get<std::string>();
+            mod.node_graph_json = std::move(json);
             modifier_stack_.modifiers.push_back(mod);
         }
     }
 
     // Deserialize the first modifier's node graph
-    if (!modifier_stack_.empty()) {
+    // Static graphs deserialize inside the scheduler's error boundary.
+    // A USD notice may arrive before an author has populated node_json.
+    if (!modifier_stack_.empty() && !is_static_graph(prim)) {
         tree_desc_cache = modifier_stack_.modifiers[0].node_graph_json;
         node_tree->deserialize(tree_desc_cache);
     }

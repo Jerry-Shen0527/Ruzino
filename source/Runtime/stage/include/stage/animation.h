@@ -8,6 +8,7 @@
 
 #include "nodes/core/node_exec.hpp"
 #include "nodes/system/node_system.hpp"
+#include "stage/graph_status.h"
 
 namespace Ruzino {
 class Stage;
@@ -66,6 +67,23 @@ class STAGE_API WithDynamicLogicPrim : public WithDynamicLogic {
     WithDynamicLogicPrim& operator=(const WithDynamicLogicPrim& prim);
 
     void update(float delta_time) const override;
+    static void update_all(const std::vector<WithDynamicLogicPrim*>&, float);
+    static bool is_static_graph(const pxr::UsdPrim& prim);
+    uint64_t cook_count() const
+    {
+        return static_cooks;
+    }
+    std::shared_ptr<const GraphCookStatus> cook_status() const
+    {
+        return status;
+    }
+    void request_cook()
+    {
+        status.reset();
+        source_dirty = true;
+    }
+    void invalidate_graph_source() { source_dirty = true; }
+    pxr::VtValue output_value(const std::string& port) const;
     static bool is_animatable(const pxr::UsdPrim& prim);
 
     // Each prim independently decides whether simulation should proceed
@@ -100,6 +118,10 @@ class STAGE_API WithDynamicLogicPrim : public WithDynamicLogic {
     ModifierStack load_modifier_stack(const pxr::UsdPrim& prim) const;
     void ensure_modifier_layer() const;
 
+    uint64_t static_cooks = 0;
+    bool source_dirty = true;
+    std::shared_ptr<const GraphCookStatus> status;
+    std::shared_ptr<struct GraphResult> graph_result;
     mutable bool simulation_begun = false;
     mutable bool use_modifier_mode = false;
     mutable ModifierStack modifier_stack_;
