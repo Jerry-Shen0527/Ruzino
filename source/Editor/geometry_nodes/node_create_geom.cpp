@@ -3,6 +3,11 @@
 #include "geom_node_base.h"
 
 NODE_DEF_OPEN_SCOPE
+NODE_DECLARATION_PARALLEL_SAFE(create_grid)
+NODE_DECLARATION_PARALLEL_SAFE(create_uv_sphere)
+NODE_DECLARATION_PARALLEL_SAFE(create_ico_sphere)
+NODE_DECLARATION_PARALLEL_SAFE(create_wave_mesh)
+
 NODE_DECLARATION_FUNCTION(create_grid)
 {
     b.add_input<int>("resolution").min(1).max(20).default_val(2);

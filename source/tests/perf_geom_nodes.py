@@ -78,11 +78,8 @@ def _build_graph(scenario):
     g.addEdge(grid, "Geometry", tf, "Geometry")
     g.addEdge(tf, "Geometry", tri, "Input")
     g.markOutput(tri, "Ouput")  # socket is spelled "Ouput" in the node def
-    # Inputs must go through prepare_and_execute(input_values=...): calling
-    # setInput() before prepare_tree is a silent no-op (executor index_cache
-    # is not built yet). NOTE: passing input_values marks the fed inputs
-    # uncached on every cook, so the graph re-executes each time — only pass
-    # inputs for scenarios that actually need them.
+    # Repeated scalar inputs may hit the eager cache. Only the max-resolution
+    # scenario needs an override.
     input_values = (
         {(grid, "resolution"): 20} if scenario == "grid_chain_max" else None)
     return g, input_values

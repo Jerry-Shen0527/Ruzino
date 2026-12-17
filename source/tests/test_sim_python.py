@@ -33,7 +33,8 @@ def test_python_graph_creation():
     assert len(g.nodes) == 2, f"Expected 2 nodes, got {len(g.nodes)}"
     assert len(g.links) == 1, f"Expected 1 link, got {len(g.links)}"
 
-    node_types = [n.name for n in g.nodes]
+    assert [n.name for n in g.nodes] == ["Sphere", "Output"]
+    node_types = [n.type_id for n in g.nodes]
     assert "create_uv_sphere" in node_types
     assert "write_usd" in node_types
 
@@ -101,12 +102,19 @@ def test_python_transform():
 
     result = g.getOutput(transform, "Geometry")
     geometry = geom.extract_geometry_from_meta_any(result)
+    # transform_geom stores a pending XformComponent. Baking a copy should
+    # leave the original local-space vertices and cached output untouched.
+    original = geom.Geometry(geometry)
+    geometry.apply_transform()
     mesh = geometry.get_mesh_component()
     assert mesh is not None, "No mesh after transform"
 
     vertices = mesh.get_vertices()
     x_mean = float(np.mean(vertices[:, 0]))
     assert abs(x_mean - 2.0) < 0.5, f"Expected x_mean ≈ 2.0 after translate, got {x_mean:.3f}"
+    local = original.get_mesh_component().get_vertices()
+    assert abs(float(np.mean(local[:, 0]))) < 1e-5
+    assert geom.geometry_summary(original)["bounds"][0][0] == pytest.approx(1.0)
 
 
 def test_python_graph_serialization():

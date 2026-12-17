@@ -76,18 +76,21 @@ python source/tests/perf_geom_nodes.py --only grid_chain_max --repeats 20
 Test: `source/tests/test_geom_node_profiler.py` (also asserts the profiler
 stays silent without the env var).
 
-### Gotcha: `input_values` defeat the cache
+### Input changes and parallel timing
 
-`RuzinoGraph.prepare_and_execute(input_values=...)` marks the fed inputs
-uncached on **every** cook (executor semantics, conservative but correct), so
-graphs driven through `input_values` re-execute each cook and show
-`cached:false` throughout. To see cache hits, cook a graph whose inputs are
-settled (defaults or a first `setInput`), as the `grid_repeat_cook` scenario
-does.
+The eager executor compares each supplied input with its previous value.
+Repeating a comparable scalar in `input_values` can hit the cache. Types
+without reliable value equality may still cause a recomputation. For a cold
+measurement, change an input or start a fresh graph. To measure cache hits,
+repeat a cook with fixed inputs as in `grid_repeat_cook`.
 
-Also note: `g.setInput(...)` called *before* the first
-`prepare_and_execute()` is a silent no-op — the executor's index cache is not
-built yet. Pass values through `prepare_and_execute(input_values=...)`.
+Independent CPU nodes can overlap. Use `g.execution_stats()["execute_ms"]`
+for elapsed execution time. Summing the individual node times counts that
+overlap more than once. See [execution and lifetime rules](node_execution_plan.md).
+
+`g.setInput(...)` queues a value until the node is scheduled. It works before
+the first execution. For structured step results, including cached and failed
+nodes, use [execute_traced](graph_workflows.md) without a profiling flag.
 
 ## Quick consumption
 

@@ -36,7 +36,7 @@ g.setSocketDefaults({
 ```
 
 **区别说明：**
-- `setInput()` / `setInputs()` - 设置临时执行值，**不会**被序列化
+- `setInput()` / `setInputs()` 会排队等到目标节点参与执行。执行前序列化不包含队列，执行时原生执行器可能更新已有的 socket 默认值。
 - `setSocketDefault()` / `setSocketDefaults()` - 设置默认值，**会被**序列化到节点图JSON
 
 ## 使用方法
