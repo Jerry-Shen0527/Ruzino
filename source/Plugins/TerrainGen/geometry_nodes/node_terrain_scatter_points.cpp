@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 #include "geom_node_base.h"
 #include "spdlog/spdlog.h"
 #include "terrain_carry.hpp"
+#include "terrain_surface.hpp"
 
 using namespace TerrainGen;
 
@@ -51,8 +53,8 @@ NODE_DECLARATION_FUNCTION(terrain_scatter_points)
     b.add_input<float>("Height Min").min(0.0f).max(1.0f).default_val(0.0f);
     b.add_input<float>("Height Max").min(0.0f).max(1.0f).default_val(1.0f);
     // Acceptance window on a named vertex scalar quantity riding the input
-    // mesh. Dense grids sample it bilinearly; adaptive meshes have no grid
-    // to interpolate on, so the mask is skipped there (with a warning).
+    // mesh. Dense grids use bilinear interpolation. Adaptive meshes use
+    // the barycentric coordinates of the same triangle as the hit.
     // Examples: Mask Field "biome", Min 2, Max 2 = grass only; Mask Field
     // "water", Max 0.01 = keep points out of lakes.
     b.add_input<std::string>("Mask Field").default_val("");
@@ -72,12 +74,11 @@ NODE_EXECUTION_FUNCTION(terrain_scatter_points)
 {
     auto input = params.get_input<Geometry>("Height Field");
 
-    // Dense grid first (exact bilinear sampling), adaptive rasterization
-    // otherwise (height/slope still valid; the mask's size check below
-    // rejects the heuristic adaptive resolution and disables it).
+    // Keep dense-grid sampling compatible with existing scatter recipes.
     Heightfield hf;
     std::string err;
-    if (!terrain_carry::heightfield_from_mesh_auto(input, hf, err)) {
+    const bool dense = terrain_carry::heightfield_from_mesh(input, hf, err);
+    if (!dense && !terrain_carry::heightfield_from_adaptive_mesh(input, hf, err)) {
         params.set_error(("terrain_scatter_points: " + err).c_str());
         return false;
     }
@@ -107,24 +108,20 @@ NODE_EXECUTION_FUNCTION(terrain_scatter_points)
     const float h_min = hf.min_height();
     const float relief = std::max(hf.max_height() - h_min, 1e-6f);
 
-    // Named-quantity mask, bilinear on the dense grid.
-    const float* mask_q = nullptr;
-    if (!mask_name.empty()) {
-        auto mesh = input.get_component<MeshComponent>();
-        const auto& q = mesh->get_vertex_scalar_quantity(mask_name);
-        if (q.size() == static_cast<size_t>(res) * res) {
-            mask_q = q.data();
+    auto mesh = input.get_const_component<MeshComponent>();
+    const auto& mask_q = mesh->get_vertex_scalar_quantity(mask_name);
+    if (!mask_name.empty() && mask_q.size() != mesh->get_vertices().size()) {
+        params.set_error(("Missing or incomplete scatter mask: " + mask_name).c_str());
+        return false;
+    }
+    std::optional<terrain::Surface> surface;
+    if (!dense) {
+        try {
+            surface.emplace(*mesh);
         }
-        else {
-            spdlog::warn(
-                "[terrain] scatter: mask field \"{}\" not found on the "
-                "input mesh ({} values, need {} for a {}x{} grid) — "
-                "masking disabled",
-                mask_name,
-                q.size(),
-                static_cast<size_t>(res) * res,
-                res,
-                res);
+        catch (const std::invalid_argument& e) {
+            params.set_error(e.what());
+            return false;
         }
     }
     const auto mask_at = [&](float gx, float gy) {
@@ -217,17 +214,28 @@ NODE_EXECUTION_FUNCTION(terrain_scatter_points)
         const float gy = (wz + half) / cell;
 
         // Height band (normalized like the bake node's snow/grass lines).
-        const float h = hf.sample(gx, gy);
+        terrain::Sample hit;
+        if (surface && !surface->sample({ wx, wz }, hit))
+            continue;
+        const float h = surface ? hit.y : hf.sample(gx, gy);
         const float t = (h - h_min) / relief;
         if (t < height_min || t > height_max)
             continue;
 
         glm::vec3 nrm;
-        if (slope_at(gx, gy, nrm) > slope_max)
+        float slope;
+        if (surface) {
+            nrm = hit.normal;
+            slope = glm::degrees(std::acos(std::clamp(nrm.y, 0.f, 1.f)));
+        }
+        else {
+            slope = slope_at(gx, gy, nrm);
+        }
+        if (slope > slope_max)
             continue;
 
-        if (mask_q) {
-            const float v = mask_at(gx, gy);
+        if (!mask_name.empty()) {
+            const float v = surface ? hit.interpolate(mask_q) : mask_at(gx, gy);
             if (v < mask_min || v > mask_max)
                 continue;
         }

@@ -20,6 +20,10 @@ add_nodes(
 
 target_link_libraries(node_points_to_mesh PRIVATE usd_ms)
 target_link_libraries(node_texture_io PRIVATE stb_image)
+target_link_libraries(node_geometry_formula PRIVATE exprtk)
+if(MSVC)
+    target_compile_options(node_geometry_formula PRIVATE /bigobj)
+endif()
 
 # Install geometry nodes shader files
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/SPH/shaders/

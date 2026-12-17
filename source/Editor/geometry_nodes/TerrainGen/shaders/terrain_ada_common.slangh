@@ -25,6 +25,7 @@ struct AdaConstants
     float sag_tolerance;  // curvature pass: max sag of a coarse quad (height
                           // units, world scale); 0 disables the term
     int pad2;
+    float focus_x, focus_z, focus_radius, pad3;
 };
 
 // ---- slot layout (mirror of AdaMesh.hpp) --------------------------------

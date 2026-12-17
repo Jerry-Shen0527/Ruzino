@@ -1,7 +1,7 @@
 #include "GCore/Components/CurveComponent.h"
 #include "GCore/Components/MeshComponent.h"
+#include "curve_frames.hpp"
 #include "geom_node_base.h"
-#include "pxr/base/gf/matrix3f.h"
 
 NODE_DEF_OPEN_SCOPE
 NODE_DECLARATION_FUNCTION(curve_to_mesh)
@@ -13,138 +13,83 @@ NODE_DECLARATION_FUNCTION(curve_to_mesh)
 }
 NODE_EXECUTION_FUNCTION(curve_to_mesh)
 {
-    Geometry mesh_geom = Geometry::CreateMesh();
-
-    auto curve_input = params.get_input<Geometry>("Curve");
-    auto profile_curve_input = params.get_input<Geometry>("Profile Curve");
-
-    auto curve = curve_input.get_component<CurveComponent>();
-    auto profile_curve = profile_curve_input.get_component<CurveComponent>();
-
-    // Suppose both curve are linear
-    using namespace pxr;
-
-    // Calculate the transformation
-
-    // The curve must have a normal.
-    std::vector<glm::vec3> curve_normals = curve->get_curve_normals();
-    // Only rotation is needed here.
-
-    auto guide_curve_verts = curve->get_vertices();
-    auto profile_curve_verts = profile_curve->get_vertices();
-
-    bool guide_curve_periodic = curve->get_periodic();
-
-    auto vert_count = guide_curve_verts.size();
-
-    auto mesh = mesh_geom.get_component<MeshComponent>();
-
-    std::vector<glm::vec2> texcoords_array;
-    std::vector<int> face_vertex_counts;
-    std::vector<glm::vec3> vertices;
-    std::vector<int> face_vertex_indices;
-    std::vector<glm::vec3> normals;
-
-    for (int i = 0; i < guide_curve_verts.size(); ++i) {
-        glm::vec3 normal = normalize(curve_normals[i]);
-        glm::vec3 tangent;
-
-        int this_vert_id = i;
-        int next_vert_id = (i + 1) % vert_count;
-        int prev_vert_id = (i - 1 + vert_count) % vert_count;
-
-        bool first_of_periodic = guide_curve_periodic && i == 0;
-
-        bool last_of_periodic =
-            guide_curve_periodic && i == guide_curve_verts.size() - 1;
-
-        bool first_of_nonperiodic = !guide_curve_periodic && i == 0;
-
-        bool last_of_nonperiodic =
-            !guide_curve_periodic && i == guide_curve_verts.size() - 1;
-
-        if (first_of_nonperiodic) {
-            tangent = guide_curve_verts[1] - guide_curve_verts[0];
-        }
-        else if (last_of_nonperiodic) {
-            tangent = guide_curve_verts[guide_curve_verts.size() - 1] -
-                      guide_curve_verts[guide_curve_verts.size() - 2];
-        }
-        else {
-            // For periodic curves or middle vertices, use weighted average of
-            // adjacent segments
-            auto vec1 = guide_curve_verts[next_vert_id] -
-                        guide_curve_verts[this_vert_id];
-            auto vec2 = guide_curve_verts[this_vert_id] -
-                        guide_curve_verts[prev_vert_id];
-
-            auto l1 = length(vec1);
-            auto l2 = length(vec2);
-
-            // Avoid division by zero
-            if (l1 < 1e-6f || l2 < 1e-6f) {
-                tangent = l1 > l2 ? normalize(vec1) : normalize(vec2);
-            }
-            else {
-                vec1 = normalize(vec1);
-                vec2 = normalize(vec2);
-                auto weight_1 = l2 / (l1 + l2);
-                tangent = weight_1 * vec1 + (1 - weight_1) * vec2;
+    auto guide = params.get_input<Geometry>("Curve");
+    auto shape = params.get_input<Geometry>("Profile Curve");
+    guide.apply_transform();
+    shape.apply_transform();
+    auto curve = guide.get_const_component<CurveComponent>();
+    auto profile = shape.get_const_component<CurveComponent>();
+    std::vector<sweep::Path> paths;
+    if (!curve || !profile || !sweep::paths(*curve, paths)) {
+        params.set_error(
+            "Provide a guide with distinct vertices and a profile curve");
+        return false;
+    }
+    auto ring = profile->get_vertices();
+    const bool closed = profile->get_periodic();
+    auto counts = profile->get_curve_counts();
+    if (!counts.empty() && (counts.size() != 1 || counts[0] != ring.size())) {
+        params.set_error("Expected a single profile curve");
+        return false;
+    }
+    if (closed && !ring.empty() &&
+        glm::distance(ring.front(), ring.back()) < 1e-6f)
+        ring.pop_back();
+    if (ring.size() < (closed ? 3 : 2)) {
+        params.set_error("Profile requires at least 2 points (3 if closed)");
+        return false;
+    }
+    size_t total = 0;
+    for (auto& path : paths)
+        total += path.frames.size();
+    if (total > 8000000 / ring.size()) {
+        params.set_error("Sweep exceeds eight million vertices");
+        return false;
+    }
+    const int m = static_cast<int>(ring.size());
+    std::vector<glm::vec3> vertices, normals;
+    std::vector<glm::vec2> uv;
+    std::vector<int> faces;
+    for (auto& path : paths) {
+        int offset = static_cast<int>(vertices.size());
+        int n = static_cast<int>(path.frames.size());
+        for (auto& f : path.frames) {
+            for (int j = 0; j < m; ++j) {
+                vertices.push_back(
+                    f.p + f.right * ring[j].x + f.up() * ring[j].y +
+                    f.tangent * ring[j].z);
+                uv.emplace_back(
+                    float(j) / (m - int(!closed)), f.distance / path.length);
             }
         }
-        tangent = normalize(tangent);
-        auto bitangent = cross(normal, tangent);
-
-        glm::mat3 tbn;
-
-        tbn[2] = tangent;
-        tbn[1] = bitangent;
-        tbn[0] = normal;
-
-        for (int j = 0; j < profile_curve_verts.size(); ++j) {
-            auto new_pos = tbn * profile_curve_verts[j] + guide_curve_verts[i];
-            vertices.push_back(new_pos);
-
-            // Add normal for this vertex (transform profile normal by tbn)
-            // Using profile position as approximation of normal direction
-            glm::vec3 profile_normal = normalize(profile_curve_verts[j]);
-            glm::vec3 transformed_normal = tbn * profile_normal;
-            transformed_normal = normalize(transformed_normal);
-            normals.push_back(transformed_normal);
-        }
-        // Removed per-iteration face count; faces will be built after vertex
-        // generation.
-    }
-
-    // Build face indices and face counts from the swept vertices.
-    int profileCount = profile_curve_verts.size();
-    int rings = guide_curve_verts.size();
-
-    // Determine how many ring connections to make
-    int connectionCount = guide_curve_periodic ? rings : rings - 1;
-
-    for (int i = 0; i < connectionCount; i++) {
-        int ring1Index = i * profileCount;
-        int ring2Index = ((i + 1) % rings) * profileCount;
-
-        for (int j = 0; j < profileCount; j++) {
-            int next_j = (j + 1) % profileCount;
-            face_vertex_indices.push_back(ring1Index + j);
-            face_vertex_indices.push_back(ring2Index + j);
-            face_vertex_indices.push_back(ring2Index + next_j);
-            face_vertex_indices.push_back(ring1Index + next_j);
-            face_vertex_counts.push_back(4);
+        for (int i = 0; i < n - int(!path.closed); ++i) {
+            int a = offset + i * m, b = offset + ((i + 1) % n) * m;
+            for (int j = 0; j < m - int(!closed); ++j) {
+                int k = (j + 1) % m;
+                faces.insert(faces.end(), { a + j, b + j, b + k, a + k });
+            }
         }
     }
+    // Derive the normals from actual faces, including non-circular profiles.
+    normals.resize(vertices.size(), glm::vec3(0));
+    for (size_t i = 0; i < faces.size(); i += 4) {
+        auto n = glm::cross(
+            vertices[faces[i + 2]] - vertices[faces[i]],
+            vertices[faces[i + 3]] - vertices[faces[i + 1]]);
+        for (int k = 0; k < 4; ++k)
+            normals[faces[i + k]] += n;
+    }
+    for (auto& n : normals)
+        n = glm::length(n) > 1e-10f ? glm::normalize(n) : glm::vec3(0, 1, 0);
+    auto result = Geometry::CreateMesh();
+    auto mesh = result.get_component<MeshComponent>();
     mesh->set_vertices(vertices);
-    mesh->set_face_vertex_counts(face_vertex_counts);
-    mesh->set_face_vertex_indices(face_vertex_indices);
-    mesh->set_normals(normals);  // Set the calculated normals
-    mesh->set_texcoords_array(texcoords_array);
-
-    params.set_output("Mesh", mesh_geom);
+    mesh->set_face_vertex_counts(std::vector<int>(faces.size() / 4, 4));
+    mesh->set_face_vertex_indices(faces);
+    mesh->set_normals(normals);
+    mesh->set_texcoords_array(uv);
+    params.set_output("Mesh", std::move(result));
     return true;
 }
-
 NODE_DECLARATION_UI(curve_to_mesh);
 NODE_DEF_CLOSE_SCOPE

@@ -339,6 +339,8 @@ namespace terrain_carry {
         mesh->set_face_vertex_indices(indices);
         mesh->set_normals(normals);
         mesh->set_texcoords_array(uvs);
+        // Opt in regular grids only. The RHI revalidates the topology.
+        mesh->add_vertex_scalar_quantity("rzTerrain", std::vector<float>(n, 1.f));
 
         // Display color: height ramp normalized by the ACTUAL range (the legacy
         // node normalized absolute heights by 1 and saturated everything

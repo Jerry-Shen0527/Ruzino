@@ -68,8 +68,11 @@ static bool write_instancer_over_spec(
                               const pxr::TfToken& name,
                               const pxr::SdfValueTypeName& type,
                               const pxr::VtValue& value) {
-        auto attr_spec = pxr::SdfAttributeSpec::New(
-            prim_spec, name, type, pxr::SdfVariabilityVarying);
+        auto attr_spec = prim_spec->GetLayer()->GetAttributeAtPath(
+            prim_spec->GetPath().AppendProperty(name));
+        if (!attr_spec)
+            attr_spec = pxr::SdfAttributeSpec::New(
+                prim_spec, name, type, pxr::SdfVariabilityVarying);
         return attr_spec && attr_spec->SetDefaultValue(value);
     };
 
@@ -101,7 +104,9 @@ static bool write_instancer_over_spec(
 
     if (inst->has_rotations_enabled()) {
         const auto& ori = inst->get_orientations();
-        if (!ori.empty()) {
+        // An edited rule may remove the entire population. Clear any arrays
+        // authored by the previous cook alongside the zero-length positions.
+        if (!ori.empty() || n == 0) {
             pxr::VtQuathArray orientations(n);
             for (size_t i = 0; i < n && i < ori.size(); ++i)
                 orientations[i] =
@@ -113,7 +118,7 @@ static bool write_instancer_over_spec(
         }
     }
     const auto& scl = inst->get_scales();
-    if (!scl.empty()) {
+    if (!scl.empty() || n == 0) {
         pxr::VtVec3fArray scales(n);
         for (size_t i = 0; i < n && i < scl.size(); ++i)
             scales[i] = pxr::GfVec3f(scl[i].x, scl[i].y, scl[i].z);
@@ -123,11 +128,15 @@ static bool write_instancer_over_spec(
             pxr::VtValue(scales));
     }
 
-    auto rel =
-        pxr::SdfRelationshipSpec::New(prim_spec, pxr::TfToken("prototypes"));
+    const pxr::TfToken prototypes_token("prototypes");
+    auto rel = modifier_layer->GetRelationshipAtPath(
+        instancer_path.AppendProperty(prototypes_token));
+    if (!rel) rel = pxr::SdfRelationshipSpec::New(prim_spec, prototypes_token);
     if (!rel) {
         return false;
     }
+    // A recook may change both the number and order of prototypes.
+    rel->GetTargetPathList().ClearEdits();
     // Multi-prototype: author each inline prototype as a child mesh
     // over-spec and target all of them. Legacy: target the single
     // own-mesh prototype path handed in by the caller.
@@ -163,8 +172,11 @@ static bool write_instancer_over_spec(
                                       const pxr::TfToken& name,
                                       const pxr::SdfValueTypeName& type,
                                       const pxr::VtValue& value) {
-                auto attr_spec = pxr::SdfAttributeSpec::New(
-                    child_spec, name, type, pxr::SdfVariabilityVarying);
+                auto attr_spec = child_spec->GetLayer()->GetAttributeAtPath(
+                    child_spec->GetPath().AppendProperty(name));
+                if (!attr_spec)
+                    attr_spec = pxr::SdfAttributeSpec::New(
+                        child_spec, name, type, pxr::SdfVariabilityVarying);
                 return attr_spec && attr_spec->SetDefaultValue(value);
             };
             if (!set_child_attr(
@@ -248,7 +260,11 @@ NODE_EXECUTION_FUNCTION(write_usd)
     pxr::UsdTimeCode time = global_payload.current_time;
 
     pxr::UsdStageRefPtr stage = global_payload.stage;
-    pxr::SdfPath sdf_path = global_payload.prim_path;
+    // Apply Sub Path *after* selecting the modifier root. Otherwise every
+    // writer on a live multi-output graph overwrites the same prim.
+    pxr::SdfPath sdf_path = global_payload.modifier_output_path.IsEmpty()
+                               ? global_payload.prim_path
+                               : global_payload.modifier_output_path;
 
     spdlog::info(
         "[write_usd] called: prim_path='{}', is_modifier_mode={}",
@@ -298,10 +314,7 @@ NODE_EXECUTION_FUNCTION(write_usd)
                 write_success);
         }
         else {
-            pxr::SdfPath output_path =
-                global_payload.modifier_output_path.IsEmpty()
-                    ? sdf_path
-                    : global_payload.modifier_output_path;
+            const auto& output_path = sdf_path;
 
             spdlog::debug(
                 "[MODIFIER] Writing to modifier layer, output_path='{}'",
@@ -370,12 +383,7 @@ NODE_EXECUTION_FUNCTION(write_usd)
     }
 
     if (stage) {
-        pxr::SdfPath visible_path =
-            global_payload.modifier_output_path.IsEmpty()
-                ? sdf_path
-                : global_payload.modifier_output_path;
-
-        auto prim = stage->GetPrimAtPath(visible_path);
+        auto prim = stage->GetPrimAtPath(sdf_path);
         if (prim) {
             pxr::UsdGeomImageable(prim).MakeVisible();
         }

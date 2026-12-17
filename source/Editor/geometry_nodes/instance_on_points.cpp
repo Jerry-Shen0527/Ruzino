@@ -1,3 +1,4 @@
+#include <bit>
 #include "GCore/Components/InstancerComponent.h"
 #include "GCore/Components/PointsComponent.h"
 #include "GCore/GOP.h"
@@ -25,6 +26,8 @@ NODE_DECLARATION_FUNCTION(instance_on_points)
         .min(0.01)
         .max(100.0)
         .default_val(1.0);
+    // Position-based yaw is shared by separate trunk and foliage instancers.
+    b.add_input<int>("Yaw Seed").min(-1).default_val(-1);
     b.add_output<Geometry>("Geometry");
 }
 
@@ -36,6 +39,7 @@ NODE_EXECUTION_FUNCTION(instance_on_points)
     auto geometry = params.get_input<Geometry>("Geometry");
     geometry.apply_transform();
 
+    const int yaw_seed = params.get_input<int>("Yaw Seed");
     const bool y_up = params.get_input<bool>("Y-up");
     const bool use_width_scale = params.get_input<bool>("Use Width as Scale");
     const float scale_multiplier = params.get_input<float>("Scale Multiplier");
@@ -62,7 +66,7 @@ NODE_EXECUTION_FUNCTION(instance_on_points)
 
     // Scales only travel to USD when rotations are enabled, so enable for
     // scaled instances even without normals (orientation stays identity).
-    instancer->set_has_rotations_enabled(has_normals || has_scales);
+    instancer->set_has_rotations_enabled(has_normals || has_scales || yaw_seed >= 0);
 
     // Default up direction follows the Y-up flag (Z-axis otherwise)
     glm::vec3 default_up(0.0f, 0.0f, 1.0f);
@@ -77,7 +81,7 @@ NODE_EXECUTION_FUNCTION(instance_on_points)
     std::vector<glm::vec3> scales;
 
     positions.reserve(num_points);
-    if (has_normals) {
+    if (has_normals || yaw_seed >= 0) {
         orientations.reserve(num_points);
     }
     if (has_scales) {
@@ -88,7 +92,7 @@ NODE_EXECUTION_FUNCTION(instance_on_points)
         const auto& point = points_vertices[i];
         positions.push_back(point);
 
-        // Only compute orientations if we have normals
+        glm::quat orientation(1.f, 0.f, 0.f, 0.f);
         if (has_normals) {
             const auto& normal = points_normals[i];
             glm::vec3 normalized_normal = glm::normalize(normal);
@@ -96,7 +100,6 @@ NODE_EXECUTION_FUNCTION(instance_on_points)
             // Calculate rotation from default up to normal
             float dot = glm::dot(default_up, normalized_normal);
 
-            glm::quat orientation;
             if (std::abs(dot - 1.0f) < 1e-6f) {
                 // Normal is already aligned with default up, no rotation needed
                 orientation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
@@ -113,8 +116,19 @@ NODE_EXECUTION_FUNCTION(instance_on_points)
                 float angle = std::acos(glm::clamp(dot, -1.0f, 1.0f));
                 orientation = glm::angleAxis(angle, axis);
             }
-            orientations.push_back(orientation);
         }
+        if (yaw_seed >= 0) {
+            uint32_t bits = std::bit_cast<uint32_t>(point.x) * 0x9e3779b9u ^
+                            std::bit_cast<uint32_t>(y_up ? point.z : point.y) ^
+                            uint32_t(yaw_seed);
+            bits = (bits ^ (bits >> 16)) * 0x7feb352du;
+            bits = (bits ^ (bits >> 15)) * 0x846ca68bu;
+            bits ^= bits >> 16;
+            float angle = float(bits >> 8) * (glm::two_pi<float>() / 16777216.f);
+            orientation *= glm::angleAxis(angle, default_up);
+        }
+        if (has_normals || yaw_seed >= 0)
+            orientations.push_back(orientation);
 
         if (has_scales) {
             const float s = points_width[i] * scale_multiplier;

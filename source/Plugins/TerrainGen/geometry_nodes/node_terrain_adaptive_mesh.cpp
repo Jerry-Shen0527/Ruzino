@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,7 @@ namespace {
         int max_slots;
         float sag_tolerance;
         int pad2;
+        float focus_x, focus_z, focus_radius, pad3;
     };
 
     struct AdaBuffers {
@@ -96,6 +98,10 @@ NODE_DECLARATION_FUNCTION(terrain_adaptive_mesh)
     // surfaces (quadric test 2026-09-08: a 38-deg dome stayed at level 0
     // because planar tilt is not error, only changing slope is).
     b.add_input<float>("Sag Tolerance").min(0.0f).max(100.0f).default_val(0.0f);
+    // In terrain coordinates. A zero radius keeps the view-independent mesh.
+    b.add_input<float>("Focus X").default_val(0.f);
+    b.add_input<float>("Focus Z").default_val(0.f);
+    b.add_input<float>("Focus Radius").min(0.f).max(10000.f).default_val(0.f);
 
     b.add_output<Geometry>("Height Field");
 }
@@ -201,6 +207,9 @@ NODE_EXECUTION_FUNCTION(terrain_adaptive_mesh)
     cb.inv_relief = 1.0f / std::max(hf.max_height() - hf.min_height(), 1e-6f);
     cb.max_slots = static_cast<int>(max_slots);
     cb.sag_tolerance = sag_tolerance;
+    cb.focus_x = params.get_input<float>("Focus X");
+    cb.focus_z = params.get_input<float>("Focus Z");
+    cb.focus_radius = params.get_input<float>("Focus Radius");
 
     nvrhi::BufferHandle cb_buf = rc.create(
         nvrhi::BufferDesc{}
@@ -222,11 +231,6 @@ NODE_EXECUTION_FUNCTION(terrain_adaptive_mesh)
         terrain_gpu::compile_shader(rc, "terrain_ada_emit_vtx.slang");
     auto prog_idx =
         terrain_gpu::compile_shader(rc, "terrain_ada_emit_idx.slang");
-    if (!prog_error || !prog_balance || !prog_count || !prog_vtx || !prog_idx) {
-        spdlog::warn("terrain_adaptive_mesh: shader compile failed");
-        params.set_output("Height Field", input);
-        return true;
-    }
     struct ProgsGuard {
         ResourceAllocator& rc;
         ProgramHandle& a;
@@ -236,13 +240,21 @@ NODE_EXECUTION_FUNCTION(terrain_adaptive_mesh)
         ProgramHandle& e;
         ~ProgsGuard()
         {
-            for (auto* p : { &a, &b, &c, &d, &e })
+            // RefCountPtr overloads operator& to expose its inner pointer.
+            for (auto* p : { std::addressof(a), std::addressof(b),
+                             std::addressof(c), std::addressof(d),
+                             std::addressof(e) })
                 if (*p)
                     rc.destroy(*p);
         }
     } progs_guard{
         rc, prog_error, prog_balance, prog_count, prog_vtx, prog_idx
     };
+    if (!prog_error || !prog_balance || !prog_count || !prog_vtx || !prog_idx) {
+        spdlog::warn("terrain_adaptive_mesh: shader compile failed");
+        params.set_output("Height Field", input);
+        return true;
+    }
 
     // 1. error -> level
     terrain_gpu::dispatch_shader(
@@ -446,9 +458,28 @@ NODE_EXECUTION_FUNCTION(terrain_adaptive_mesh)
     mesh->set_display_color(colors);
     mesh->set_face_vertex_counts(counts);
     mesh->set_face_vertex_indices(indices);
+    mesh->add_vertex_scalar_quantity("rzTerrain", std::vector<float>(vertices.size(), 1.f));
     mesh->add_vertex_scalar_quantity(terrain_carry::Q_WATER, q_water);
     mesh->add_vertex_scalar_quantity(terrain_carry::Q_SEDIMENT, q_sed);
     mesh->add_vertex_scalar_quantity(terrain_carry::Q_WEAR, q_wear);
+
+    // The emitter samples integer grid coordinates and records them in UV.
+    // Carry arbitrary upstream fields through the same subsampling.
+    auto source = input.get_const_component<MeshComponent>();
+    for (const auto& name : source->get_vertex_scalar_quantity_names()) {
+        if (!mesh->get_vertex_scalar_quantity(name).empty())
+            continue;
+        const auto& q = source->get_vertex_scalar_quantity(name);
+        if (q.size() != size_t(res) * res)
+            continue;
+        std::vector<float> values(total_vtx);
+        for (size_t i = 0; i < total_vtx; ++i) {
+            int x = int(std::lround(uvs[i].x * (res - 1)));
+            int z = int(std::lround(uvs[i].y * (res - 1)));
+            values[i] = q[z * res + x];
+        }
+        mesh->add_vertex_scalar_quantity(name, values);
+    }
 
     spdlog::info(
         "[terrain] adaptive mesh: res={} tiles={}{} verts {} (dense {}) "

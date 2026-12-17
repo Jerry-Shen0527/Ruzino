@@ -11,3 +11,7 @@ add_nodes(
 	# terrain_texture_bake) are globbed from this directory.
 )
 target_link_libraries(node_terrain_texture_bake PRIVATE stb_image)
+target_link_libraries(node_terrain_population PRIVATE exprtk)
+if(MSVC)
+    target_compile_options(node_terrain_population PRIVATE /bigobj)
+endif()

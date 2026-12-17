@@ -90,6 +90,19 @@ def _load_mesh():
     return pts, fvi
 
 
+def test_focus_refines_selected_bank():
+    # Make slope refinement negligible so the two views of the same field
+    # only differ by the requested local focus.
+    for x in (-30., 30.):
+        _run_chain("focus", {"Detail": 0., "Slope Weight": 0.,
+                            "Focus X": x, "Focus Z": 0., "Focus Radius": 9.})
+        pts, _ = _load_mesh()
+        near = np.hypot(pts[:, 0]-x, pts[:, 2]) < 8.
+        far = np.hypot(pts[:, 0]+x, pts[:, 2]) < 8.
+        assert near.sum() > 5 * far.sum()
+        assert near.sum() > 800
+
+
 def test_adaptive_mesh_watertight_and_reduced():
     _run_chain("ada", {"Detail": 0.4, "Slope Weight": 1.0,
                        "Max Subdiv": 4})

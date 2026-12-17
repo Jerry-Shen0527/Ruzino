@@ -82,6 +82,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     int level = int(max(level_f, level_curv));
+    // Refine near the supplied view without discarding curvature detail.
+    // Balance and stitching still run on the combined level field.
+    if (cb.focus_radius > 0.0f) {
+        float2 origin = float2(ox, oy) * cb.cell_size - cb.world_half;
+        float2 focus = float2(cb.focus_x, cb.focus_z);
+        float d = distance(focus, clamp(focus, origin, origin + C * cb.cell_size));
+        float scale = max(1.0f, d / cb.focus_radius);
+        level = max(level, cb.max_level - int(ceil(log2(scale))));
+    }
     level = clamp(level, 0, cb.max_level);
     tile_level[uint(tile)] = float(level);
 }
