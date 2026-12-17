@@ -82,9 +82,10 @@ GBufferMaterialData _decode_preview_surface(
     GBufferMaterialData m;
     m.base_color    = float3(asfloat(blob.data[0]), asfloat(blob.data[1]),
                              asfloat(blob.data[2]));
-    m.emission      = float3(0.0);
+    m.emission      = float3(asfloat(blob.data[3]), asfloat(blob.data[4]),
+                             asfloat(blob.data[5]));
     m.metalness     = 0.0;
-    m.roughness     = 0.5;
+    m.roughness     = saturate(asfloat(blob.data[11]));
     m.opacity       = float3(1.0);
     m.normal        = vi.normalW;
     m.tangent       = vi.tangentW.xyz;

@@ -23,6 +23,7 @@
 //
 // #define __GNUC__
 #include "mesh.h"
+#include "terrain_clusters.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -131,6 +132,9 @@ void Hd_RUZINO_Mesh::_UpdatePrimvarSources(
     HD_TRACE_FUNCTION();
     const SdfPath& id = GetId();
 
+    for (const auto& key : {TfToken("rzNeedles"), TfToken("rzLss"), TfToken("rzTerrain")})
+        if (HdChangeTracker::IsPrimvarDirty(dirtyBits, id, key))
+            _primvarSourceMap.erase(key);
     HdPrimvarDescriptorVector primvars;
     // Hydra 2.0 direct read (primvars container) with legacy fallback. The
     // full list is read once per Sync; each descriptor carries its own
@@ -201,7 +205,7 @@ void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
 
     if (!copy_commandlist)
         copy_commandlist =
-            device->createCommandList({ .enableImmediateExecution = false });
+            device->createCommandList();
 
     auto descriptor_table =
         render_param->InstanceCollection->get_buffer_descriptor_table();
@@ -266,6 +270,41 @@ void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
             sizeof(int);
     }
 
+    auto marked = [&](const char* key) {
+        auto it = _primvarSourceMap.find(TfToken(key));
+        return it != _primvarSourceMap.end() &&
+               it->second.data.IsHolding<int>() &&
+               it->second.data.UncheckedGet<int>() == 1;
+    };
+    const bool needles = marked("rzNeedles");
+    const bool terrain = !needles && marked("rzTerrain");
+    const auto segments = _primvarSourceMap.find(TfToken("rzLss"));
+    const VtVec4fArray* ends = nullptr;
+    if (!needles && !terrain && subset_material_id.empty() &&
+        segments != _primvarSourceMap.end() &&
+        segments->second.data.IsHolding<VtVec4fArray>())
+        ends = &segments->second.data.UncheckedGet<VtVec4fArray>();
+    const bool tubes = ends && !ends->empty();
+    bool lss = tubes && ends->size() % 2 == 0 &&
+               rt_geometry::enabled("RZ_TREE_LSS") &&
+               device->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D12 &&
+               device->queryFeatureSupport(nvrhi::Feature::LinearSweptSpheres);
+    if (lss) {
+        for (size_t i = 0; i < ends->size(); i += 2) {
+            const auto& a = (*ends)[i];
+            const auto& b = (*ends)[i + 1];
+            const GfVec3f d(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+            if (!(a[3] > 0 && b[3] > 0 && std::isfinite(d.GetLengthSq()) &&
+                  d.GetLengthSq() > (a[3] - b[3]) * (a[3] - b[3]))) {
+                lss = false;
+                break;
+            }
+        }
+    }
+    const size_t endpointOffset = (total_buffer_size + 15) & ~size_t(15);
+    if (lss)
+        total_buffer_size = endpointOffset + ends->size() * sizeof(GfVec4f);
+
     nvrhi::BufferDesc desc =
         nvrhi::BufferDesc{}
             .setCanHaveRawViews(true)
@@ -321,38 +360,141 @@ void Hd_RUZINO_Mesh::create_gpu_resources(Hd_RUZINO_RenderParam* render_param)
             subset_mat_id_offset);
     }
 
+    if (lss)
+        copy_commandlist->writeBuffer(
+            vertexBuffer,
+            ends->data(),
+            ends->size() * sizeof(GfVec4f),
+            endpointOffset);
     {
         std::lock_guard lock(execution_launch_mutex);
+        const bool stats = (tubes || terrain) &&
+                           rt_geometry::enabled("RZ_RT_BUILD_STATS", false);
+        nvrhi::TimerQueryHandle timer;
+        if (stats)
+            timer = device->createTimerQuery();
+        terrainClusters.reset();
+        BLAS = nullptr;
+        if (terrain) {
+            auto tiles = std::make_unique<rt_geometry::TerrainClusters>();
+            if (tiles->build(
+                    device,
+                    copy_commandlist,
+                    points,
+                    triangulatedIndices,
+                    timer))
+                terrainClusters = std::move(tiles);
+        }
+        if (terrainClusters) {
+            blasAddress = terrainClusters->bottom->getGpuVirtualAddress();
+        }
+        else {
+            nvrhi::rt::AccelStructDesc blas_desc;
+            nvrhi::rt::GeometryDesc geometry_desc;
+            geometry_desc.geometryType = nvrhi::rt::GeometryType::Triangles;
+            nvrhi::rt::GeometryTriangles triangles;
+            triangles.setVertexBuffer(vertexBuffer)
+                .setVertexOffset(0)
+                .setIndexBuffer(vertexBuffer)
+                .setIndexOffset(index_buffer_offset)
+                .setIndexCount(triangulatedIndices.size() * 3)
+                .setVertexCount(points.size())
+                .setVertexStride(3 * sizeof(float))
+                .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
+                .setIndexFormat(nvrhi::Format::R32_UINT);
+            if (needles) {
+                bool attached = needleMaps.attach(
+                    device,
+                    copy_commandlist,
+                    triangles,
+                    unsigned(triangulatedIndices.size()));
+                spdlog::info(
+                    "TreeGen {}: {} triangles, coverage={}",
+                    GetId().GetText(),
+                    triangulatedIndices.size(),
+                    attached ? "OMM" : "any-hit");
+            }
+            if (lss) {
+                nvrhi::rt::GeometryLss lines;
+                lines.setVertexBuffer(vertexBuffer)
+                    .setVertexPositionFormat(nvrhi::Format::RGB32_FLOAT)
+                    .setVertexRadiusFormat(nvrhi::Format::R32_FLOAT)
+                    .setVertexPositionOffset(endpointOffset)
+                    .setVertexRadiusOffset(endpointOffset + 12)
+                    .setVertexPositionStride(16)
+                    .setVertexRadiusStride(16)
+                    .setVertexCount(uint32_t(ends->size()))
+                    .setPrimitiveCount(uint32_t(ends->size() / 2))
+                    .setPrimitiveFormat(
+                        nvrhi::rt::GeometryLssPrimitiveFormat::List)
+                    .setEndcapMode(nvrhi::rt::GeometryLssEndcapMode::Chained);
+                geometry_desc.setLss(lines);
+            }
+            else
+                geometry_desc.setTriangles(triangles);
+            blas_desc.addBottomLevelGeometry(geometry_desc);
+            blas_desc.isTopLevel = false;
+            BLAS = device->createAccelStruct(blas_desc);
 
-        nvrhi::rt::AccelStructDesc blas_desc;
-        nvrhi::rt::GeometryDesc geometry_desc;
-        geometry_desc.geometryType = nvrhi::rt::GeometryType::Triangles;
-        nvrhi::rt::GeometryTriangles triangles;
-        triangles.setVertexBuffer(vertexBuffer)
-            .setVertexOffset(0)
-            .setIndexBuffer(vertexBuffer)
-            .setIndexOffset(index_buffer_offset)
-            .setIndexCount(triangulatedIndices.size() * 3)
-            .setVertexCount(points.size())
-            .setVertexStride(3 * sizeof(float))
-            .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
-            .setIndexFormat(nvrhi::Format::R32_UINT);
-        geometry_desc.setTriangles(triangles);
-        blas_desc.addBottomLevelGeometry(geometry_desc);
-        blas_desc.isTopLevel = false;
-        BLAS = device->createAccelStruct(blas_desc);
-
-        nvrhi::utils::BuildBottomLevelAccelStruct(
-            copy_commandlist, BLAS, blas_desc);
+            blasAddress = BLAS->getDeviceAddress();
+            if (timer) {
+                copy_commandlist->setBufferState(
+                    vertexBuffer, nvrhi::ResourceStates::AccelStructBuildInput);
+                copy_commandlist->commitBarriers();
+                copy_commandlist->beginTimerQuery(timer);
+            }
+            nvrhi::utils::BuildBottomLevelAccelStruct(
+                copy_commandlist, BLAS, blas_desc);
+            if (timer)
+                copy_commandlist->endTimerQuery(timer);
+        }
         copy_commandlist->close();
         device->executeCommandList(copy_commandlist);
         render_param->mesh_uploads_pending.store(true);
+        if (terrain || tubes) {
+            spdlog::info(
+                "RTGeometry {} kind={} backend={} triangles={} units={}",
+                GetId().GetText(),
+                terrain ? "terrain" : "tree",
+                terrainClusters ? "CLAS" : (lss ? "LSS" : "triangles"),
+                triangulatedIndices.size(),
+                terrainClusters
+                    ? terrainClusters->tiles
+                    : (lss ? ends->size() / 2 : triangulatedIndices.size()));
+            if (timer) {
+                auto bytes =
+                    terrainClusters
+                        ? device->getBufferMemoryRequirements(
+                                    terrainClusters->bottom)
+                                  .size +
+                              device
+                                  ->getBufferMemoryRequirements(
+                                      terrainClusters->clusters)
+                                  .size
+                        : device->getAccelStructMemoryRequirements(BLAS).size;
+                spdlog::info(
+                    "RTBuild {} kind={} gpu_us={:.3f} as_bytes={}",
+                    GetId().GetText(),
+                    terrain ? "terrain" : "tree",
+                    1e6 * device->getTimerQueryTime(timer),
+                    bytes);
+            }
+        }
 
         descriptor_handle = descriptor_table->CreateDescriptorHandle(
             nvrhi::BindingSetItem::RawBuffer_SRV(0, vertexBuffer.Get()));
     }
 
-    MeshDesc mesh_desc;
+    MeshDesc mesh_desc{};
+    mesh_desc.flags = needles ? uint32_t(MeshFlags::NeedleCards) : 0u;
+    if (terrainClusters) {
+        mesh_desc.flags |= uint32_t(MeshFlags::TerrainClusters);
+        mesh_desc.rtData = terrainClusters->tilesPerRow;
+    }
+    if (lss) {
+        mesh_desc.flags |= uint32_t(MeshFlags::SweptSegments);
+        mesh_desc.rtData = uint32_t(endpointOffset);
+    }
     mesh_desc.vbOffset = 0;
     mesh_desc.ibOffset = index_buffer_offset;
     mesh_desc.normalOffset = normal_buffer_offset;
@@ -467,7 +609,7 @@ void Hd_RUZINO_Mesh::updateTLAS(
             GetId(),
             instanceBuffer,
             rt_instanceBuffer,
-            BLAS->getDeviceAddress(),
+            blasAddress,
             transform,
             material_location,
             mesh_desc_buffer->index());
@@ -486,7 +628,7 @@ void Hd_RUZINO_Mesh::updateTLAS(
         instanceBuffer->write_data(&instance_data);
 
         nvrhi::rt::InstanceDesc rt_instance;
-        rt_instance.blasDeviceAddress = BLAS->getDeviceAddress();
+        rt_instance.blasDeviceAddress = blasAddress;
         rt_instance.instanceMask = 1;
         rt_instance.flags = nvrhi::rt::InstanceFlags::None;
 
@@ -535,6 +677,7 @@ void Hd_RUZINO_Mesh::updateEmissiveEntry(Hd_RUZINO_RenderParam* render_param)
     }
 
     EmissiveMeshEntry entry;
+    entry.primPath = GetId();
     entry.instanceSlot = instanceBuffer->index();
     entry.meshDescIndex = mesh_desc_buffer->index();
     entry.triangleCount = static_cast<uint32_t>(triangulatedIndices.size());
@@ -609,10 +752,11 @@ void Hd_RUZINO_Mesh::Sync(
 
     if (*dirtyBits & HdChangeTracker::DirtyMaterialId) {
         _SetMaterialId(sceneDelegate, this);
-        // Notify renderer that material assignments changed so path tracing
-        // rebuilds the shader pipeline.
+        // Mesh bindings select existing material slots. Only a change to the
+        // materials themselves changes the compiled callables. In particular,
+        // mesh sync can follow shader prewarm in the same frame.
         auto render_param = static_cast<Hd_RUZINO_RenderParam*>(renderParam);
-        render_param->InstanceCollection->mark_materials_dirty();
+        render_param->InstanceCollection->mark_material_parameters_dirty();
     }
 
     TfToken prim_type;
@@ -682,7 +826,22 @@ void Hd_RUZINO_Mesh::Sync(
     if (HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->normals) ||
         HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->widths) ||
         HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, HdTokens->primvar)) {
+        const auto has_needles = [&]() {
+            auto it = _primvarSourceMap.find(TfToken("rzNeedles"));
+            return it != _primvarSourceMap.end() &&
+                   it->second.data.IsHolding<int>() &&
+                   it->second.data.UncheckedGet<int>() == 1;
+        };
+        bool before = has_needles();
         _UpdatePrimvarSources(sceneDelegate, *dirtyBits, renderParam);
+        if (before != has_needles() ||
+            HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, TfToken("rzLss")) ||
+            HdChangeTracker::IsPrimvarDirty(*dirtyBits, id, TfToken("rzTerrain")) ||
+            HdChangeTracker::IsPrimvarDirty(
+                                           *dirtyBits, id, HdTokens->normals)) {
+            requires_rebuild_tlas = true;
+            requires_rebuild_blas = true;
+        }
     }
 
     // UsdSkel supplies points through an external computation rather than
@@ -1193,6 +1352,8 @@ void Hd_RUZINO_Mesh::Finalize(HdRenderParam* renderParam)
     }
 
     vertexBuffer = nullptr;
+    terrainClusters.reset();
+    blasAddress = 0;
     BLAS = nullptr;
     instanceBuffer = nullptr;
     rt_instanceBuffer = nullptr;

@@ -84,7 +84,7 @@ void RayGen()
     RayDesc current_ray = get_ray_desc(ray);
     current_ray.TMax = 50000.0;
 
-    TraceRay(SceneBVH, RAY_FLAG_NONE, 0xFF, 0, 1, 0, current_ray, payload);
+    TraceRay(SceneBVH, RAY_FLAG_NONE, 0xFF, 0, 0, 0, current_ray, payload);
 
     // Row-major linear index -- matches the host's texture upload.
     // (The pixel_targets buffer itself is column-major; see raygen notes

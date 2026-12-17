@@ -114,14 +114,19 @@ void main(uint2 dispatchThreadID : SV_DispatchThreadID)
             L = normalize(-light.dirW);
             attenuation = 1.0;
         }
-        else if (light.type == uint(LightType::Point)) {
+        else if (light.type == uint(LightType::Point) ||
+                 light.type == uint(LightType::Sphere)) {
             float3 toLight = light.posW - hitPos;
             float dist = length(toLight);
             L = toLight / max(dist, 0.001);
             attenuation = 1.0 / max(dist * dist, 0.001);
+            // Projected area of a uniformly emitting sphere. Use the same
+            // small-source approximation as the rain and fog pass.
+            if (light.type == uint(LightType::Sphere))
+                attenuation = min(PI, 0.25 * light.surfaceArea * attenuation);
         }
         else {
-            // Other light types (sphere/rect/disc): skip for now.
+            // Other light types (rect/disc): skip for now.
             continue;
         }
 
@@ -133,6 +138,21 @@ void main(uint2 dispatchThreadID : SV_DispatchThreadID)
         float3 diffuseContrib = m.base_color / PI *
                                 light.intensity * attenuation * NdotL;
         lit += diffuseContrib;
+        if (light.type == uint(LightType::Sphere)) {
+            // Dielectric GGX highlight from the projected spherical emitter.
+            float3 eye = mul(float4(0, 0, 0, 1), viewConstant.matViewToWorld).xyz;
+            float3 V = normalize(eye - hitPos);
+            float3 H = normalize(V + L);
+            float nv = max(dot(N, V), 1e-4);
+            float nh = saturate(dot(N, H));
+            float a2 = max(pow(max(m.roughness, 0.08), 4.0), attenuation / (4.0 * PI));
+            float denom = nh * nh * (a2 - 1.0) + 1.0;
+            float D = a2 / (PI * denom * denom);
+            float vis = 0.5 / (NdotL * sqrt(nv*nv*(1.0-a2) + a2)
+                              + nv * sqrt(NdotL*NdotL*(1.0-a2) + a2));
+            float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(V, H)), 5.0);
+            lit += light.intensity * attenuation * NdotL * F * D * vis;
+        }
     }
 
     // Add emissive

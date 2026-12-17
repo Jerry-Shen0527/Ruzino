@@ -36,7 +36,11 @@
 #include "pxr/pxr.h"
 // SceneTypes
 #include "../nodes/shaders/Scene/SceneTypes.slang"
+#include "foliage_omm.hpp"
 RUZINO_NAMESPACE_OPEN_SCOPE
+namespace rt_geometry {
+struct TerrainClusters;
+}
 class Hd_RUZINO_RenderParam;
 using namespace pxr;
 
@@ -57,9 +61,12 @@ class HD_RUZINO_API Hd_RUZINO_Mesh final : public HdMesh {
 
     void Finalize(HdRenderParam* renderParam) override;
 
+    foliage::Maps needleMaps;
     nvrhi::rt::AccelStructHandle BLAS;
 
    protected:
+    std::unique_ptr<rt_geometry::TerrainClusters> terrainClusters;
+    uint64_t blasAddress = 0;
     nvrhi::BufferHandle vertexBuffer = nullptr;
     DescriptorHandle descriptor_handle;
     CommandListHandle copy_commandlist;

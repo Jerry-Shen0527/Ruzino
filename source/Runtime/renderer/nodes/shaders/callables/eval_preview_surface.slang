@@ -40,7 +40,7 @@ void eval_preview_surface(inout EvalCallableData data)
         data.V,
         data.eta_flipped,
         params.diffuseColor,
-        params.emissiveColor,
+        float3(0.0),  // Le is accumulated separately via data.emissionLe.
         params.useSpecularWorkflow,
         params.specularColor,
         params.metallic,
@@ -83,7 +83,7 @@ void eval_preview_surface(inout EvalCallableData data)
         data.V,
         data.eta_flipped,
         params.diffuseColor,
-        params.emissiveColor,
+        float3(0.0),  // Emission must never enter the bounce weight.
         params.useSpecularWorkflow,
         params.specularColor,
         params.metallic,

@@ -64,7 +64,7 @@ void RayGen()
     object.Invoke(SceneBVH, object, payload);
 #else
     // If not using SER, we launch the ray, like a normal hlsl shader
-    TraceRay(SceneBVH, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray_desc, payload);
+    TraceRay(SceneBVH, RAY_FLAG_NONE, 0xFF, 0, 0, 0, ray_desc, payload);
 #endif
     random_seeds[DispatchRaysIndex().x] = payload.seed;
 }
@@ -120,7 +120,7 @@ void ClosestHit(
     shadow_ray_desc.TMax = 1000.0;
 
     TraceRay(
-        SceneBVH, RAY_FLAG_NONE, 0xFF, 1, 1, 1, shadow_ray_desc, shadowPayload);
+        SceneBVH, RAY_FLAG_NONE, 0xFF, 1, 0, 1, shadow_ray_desc, shadowPayload);
     var result = shadowPayload.shadow_mask;
 
     var material_id = instanceDescBuffer[instance_id].materialID;

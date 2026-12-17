@@ -205,11 +205,11 @@ struct VolumeDesc {
     float layerTop;        ///< Height fraction (in AABB [0,1]) of cloud top.
     float layerBottom;     ///< Height fraction of cloud base.
     float detailErosion;   ///< [0,1] how much the Worley detail erodes the base shape.
-    float _cloudPad0;      ///< Keep 16-byte aligned (row with the scalars above).
-    float _cloudPad1;      ///<
+    float weatherTime;     ///< Seconds sampled from the authored weather clock.
+    float evolutionRate;   ///< Vertical turnover in noise cells per second.
     float3 noiseFreq;      ///< Per-axis fbm frequency (.x=horizontal X, .y=vertical, .z=horizontal Z). Allows anisotropic clouds over thin/wide slabs.
     float3 worleyFreq;     ///< Per-axis Worley erosion frequency.
-    float2 _cloudPad2;     ///< Keep 16-byte aligned.
+    float2 windXZ;         ///< Horizontal wind in metres per second.
 };
 
 enum class MeshFlags : uint32_t {
@@ -229,6 +229,9 @@ enum class MeshFlags : uint32_t {
         0x40,  ///< Point cloud: each prim is a capsule segment — endpoint A at
                ///< vbOffset, endpoint B at normalOffset, radius at ibOffset
                ///< (debug bristles).
+    NeedleCards = 0x80,
+    SweptSegments = 0x100,
+    TerrainClusters = 0x200,
 };
 
 /** Mesh data stored in 32B.
@@ -255,7 +258,7 @@ struct MeshDesc {
     InterpolationType normalInterpolation;
     InterpolationType tangentInterpolation;
 
-    uint padding;
+    uint rtData; ///< LSS byte offset or terrain tile count per row.
 
     bool use16BitIndices() CONST_FUNCTION
     {

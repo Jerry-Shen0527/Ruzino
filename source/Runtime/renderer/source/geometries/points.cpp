@@ -409,24 +409,22 @@ void Hd_RUZINO_Points::updateTLAS(
             id.GetText());
     }
 
-    size_t instance_count = 1;
-
-    // Determine instance count
+    VtMatrix4fArray transforms;
     if (sceneDelegate && !GetInstancerId().IsEmpty()) {
-        HdRenderIndex& renderIndex = sceneDelegate->GetRenderIndex();
-        HdInstancer* instancer = renderIndex.GetInstancer(GetInstancerId());
-        VtIntArray instanceIndices =
-            sceneDelegate->GetInstanceIndices(GetInstancerId(), GetId());
-        instance_count = instanceIndices.size();
-        spdlog::info(
-            "Points {} has instancer {} with {} instances",
-            id.GetText(),
-            GetInstancerId().GetText(),
-            instance_count);
+        auto instancer = static_cast<Hd_RUZINO_Instancer*>(
+            sceneDelegate->GetRenderIndex().GetInstancer(GetInstancerId()));
+        if (instancer)
+            transforms = instancer->ComputeInstanceTransforms(GetId());
     }
     else {
-        spdlog::info(
-            "Points {} has no instancer, using single instance", id.GetText());
+        transforms.push_back(GfMatrix4f(1.f));
+    }
+    const size_t instance_count = transforms.size();
+    if (!instance_count) {
+        instanceBuffer = nullptr;
+        rt_instanceBuffer = nullptr;
+        render_param->InstanceCollection->set_require_rebuild_tlas();
+        return;
     }
 
     auto& rt_instance_pool = render_param->InstanceCollection->rt_instance_pool;
@@ -442,31 +440,33 @@ void Hd_RUZINO_Points::updateTLAS(
         material->ensure_material_data_handle(render_param);
     }
 
-    // CPU path: Single instance or manual instancing
-    GeometryInstanceData instance_data;
-    instance_data.geometryID =
-        mesh_desc_buffer->index();  // Use sphere mesh descriptor
-    instance_data.materialID = material ? material->GetMaterialLocation() : -1;
-    memcpy(&instance_data.transform, transform.data(), sizeof(pxr::GfMatrix4f));
-    instance_data.flags = 0;
+    // write_data uploads the entire allocation. Supply one initialized
+    // descriptor and one shading transform per live row, including points
+    // used as PointInstancer prototypes.
+    std::vector<GeometryInstanceData> instances(instance_count);
+    std::vector<nvrhi::rt::InstanceDesc> descriptors(instance_count);
+    for (size_t i = 0; i < instance_count; ++i) {
+        const GfMatrix4f world = transform * transforms[i];
+        auto& instance_data = instances[i];
+        instance_data.geometryID = mesh_desc_buffer->index();
+        instance_data.materialID = material ? material->GetMaterialLocation() : -1;
+        memcpy(&instance_data.transform, world.data(), sizeof(GfMatrix4f));
+        instance_data.flags = 0;
 
-    instanceBuffer->write_data(&instance_data);
-
-    nvrhi::rt::InstanceDesc rt_instance;
-    rt_instance.blasDeviceAddress = BLAS->getDeviceAddress();
-    rt_instance.instanceMask = 1;
-    rt_instance.instanceContributionToHitGroupIndex =
-        debug_segments ? 10 : 2;  // sphere hit groups (2/3) or capsule (10/11)
-    rt_instance.flags = nvrhi::rt::InstanceFlags::None;
-
-    GfMatrix4f mat_transposed = transform.GetTranspose();
-    memcpy(
-        rt_instance.transform,
-        mat_transposed.data(),
-        sizeof(nvrhi::rt::AffineTransform));
-    rt_instance.instanceID = instanceBuffer->index();
-
-    rt_instanceBuffer->write_data(&rt_instance);
+        auto& rt_instance = descriptors[i];
+        rt_instance.blasDeviceAddress = BLAS->getDeviceAddress();
+        rt_instance.instanceMask = 1;
+        rt_instance.instanceContributionToHitGroupIndex = debug_segments ? 10 : 2;
+        rt_instance.flags = nvrhi::rt::InstanceFlags::None;
+        GfMatrix4f mat_transposed = world.GetTranspose();
+        memcpy(
+            rt_instance.transform,
+            mat_transposed.data(),
+            sizeof(nvrhi::rt::AffineTransform));
+        rt_instance.instanceID = instanceBuffer->index() + i;
+    }
+    instanceBuffer->write_data(instances.data());
+    rt_instanceBuffer->write_data(descriptors.data());
 
     render_param->InstanceCollection->set_require_rebuild_tlas();
 

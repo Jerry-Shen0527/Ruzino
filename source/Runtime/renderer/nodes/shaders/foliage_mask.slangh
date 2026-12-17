@@ -1,0 +1,38 @@
+#define RZ_SPRAY_LEVEL 9
+#define RZ_SPRAY_GRID (1 << RZ_SPRAY_LEVEL)
+// One triangle is one side of a spray. Coordinates are integers at three
+// times the microgrid resolution. The host baker and both graphics paths
+// evaluate exactly the same cutout, including at a sub-triangle's tip.
+#ifdef __cplusplus
+inline
+#endif
+bool rzNeedleCoverage(int x, int y, int variant)
+{
+    const int span = 3*RZ_SPRAY_GRID;
+    if (y <= 9 + (span-x)/38) return true;
+    // The longitudinal coordinate follows a curved needle. Tip sweep and
+    // taper vary across each spray. Integer arithmetic keeps the DXR
+    // fallback and the offline micromap bake bit-identical.
+    int sweep = y*(28 + variant*4)/64 - (y*y)/(span*3);
+    int phase = x - sweep;
+    if (phase < 0) return false;
+    int pitch = 47 + 3*variant;
+    int row = phase / pitch;
+    int h = (row*37 + variant*13 + row*row*7) % 61;
+    int reach = (span-x)*(49+h)/100;
+    if (y > reach) return false;
+    int drift = ((h*23)%17 - 8)*y/(reach+1);
+    int offset = (h*11 + row*17 + variant*5)%11 - 5;
+    int halfWidth = 3 + (15*(reach-y))/(reach+1);
+    return abs(phase%pitch - pitch/2 - drift - offset) <= halfWidth;
+}
+
+#ifndef __cplusplus
+bool rzNeedleAt(float2 bary, uint primitive)
+{
+    float2 cell = clamp(bary * RZ_SPRAY_GRID, 0.0, RZ_SPRAY_GRID - 0.0001);
+    int2 xy = int2(cell);
+    int center = frac(cell.x) + frac(cell.y) > 1.0 ? 2 : 1;
+    return rzNeedleCoverage(3*xy.x+center,3*xy.y+center,int(primitive&3u));
+}
+#endif

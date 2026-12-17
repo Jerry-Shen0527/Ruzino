@@ -12,6 +12,7 @@
 // Fix: explicit register(t3/t4/t5) annotations in MaterialEvaluation.slang
 // (matching BindlessMaterial.slang's conventions) make allocation deterministic.
 #include "utils/view_cb.h"
+#include "foliage_mask.slangh"
 import Scene.SceneTypes;
 import Scene.VertexInfo;
 import Scene.MaterialEvaluation;
@@ -27,6 +28,8 @@ struct VSOutput {
     float2 texcoord : TEXCOORD0;
 #endif
 
+    float2 needleBary : TEXCOORD6;
+    nointerpolation uint spray : TEXCOORD7;
     nointerpolation uint materialID : MATERIAL_ID;
 };
 
@@ -41,6 +44,7 @@ void main(
     out float o_material_id: SV_Target5,
     out float depth: SV_Depth)
 {
+    if (input.spray != 0u && !rzNeedleAt(input.needleBary,input.spray-1u)) discard;
     // Build a VertexInfo (world-space) the material decode expects.
     VertexInfo vi;
     vi.posW    = input.worldPos;

@@ -81,7 +81,7 @@ bool EmissiveMeshRegistry::build_gpu_buffers(
         instancePoolSize, MeshLightData::kInvalidIndex);
 
     uint32_t triOffset = 0;
-    uint32_t meshIdx = 0;
+
 
     for (const auto& [instanceSlot, entry] : entries_) {
         if (instanceSlot >= instancePoolSize)
@@ -107,7 +107,7 @@ bool EmissiveMeshRegistry::build_gpu_buffers(
         EmissiveMeshWorkItem item;
         item.instanceID = instanceSlot;
         item.meshDescIndex = entry.meshDescIndex;
-        item.triangleOffset = triOffset;
+        item.triangleOffset = 0;
         item.triangleCount = entry.triangleCount;
         item.emissionRadiance[0] = radiance[0];
         item.emissionRadiance[1] = radiance[1];
@@ -117,11 +117,20 @@ bool EmissiveMeshRegistry::build_gpu_buffers(
         item._pad0 = 0;
         item._pad1 = 0;
         workList.push_back(item);
+    }
 
-        perInstanceOffset[instanceSlot] = triOffset;
-
-        triOffset += entry.triangleCount;
-        meshIdx++;
+    // Allocation slots and hash iteration depend on parallel sync order.
+    // Keep the emitter BVH and its random sampling sequence reproducible.
+    std::sort(
+        workList.begin(), workList.end(), [&](const auto& a, const auto& b) {
+            return entries_.at(a.instanceID).primPath <
+                   entries_.at(b.instanceID).primPath;
+        });
+    const uint32_t meshIdx = static_cast<uint32_t>(workList.size());
+    for (auto& item : workList) {
+        item.triangleOffset = triOffset;
+        perInstanceOffset[item.instanceID] = triOffset;
+        triOffset += item.triangleCount;
     }
 
     triangleCount_ = triOffset;
@@ -181,20 +190,6 @@ bool EmissiveMeshRegistry::build_gpu_buffers(
             program ? program->get_error_string() : "program is null");
         return false;
     }
-    // Return the program to the allocator's pool on exit (the same rent/
-    // return idiom the render nodes use). The pool re-hands out the compiled
-    // program on the next build, so repeated geometry edits don't re-run the
-    // slang compiler. Not returning it here meant every build was a pool miss
-    // and paid a full recompile.
-    struct ProgramReturner {
-        ResourceAllocator& allocator;
-        ProgramHandle& handle;
-        ~ProgramReturner()
-        {
-            allocator.destroy(handle);
-        }
-    } program_returner{ res_alloc(), program };
-
     ProgramVars vars(res_alloc(), program);
 
     // Upload work list to a temporary buffer.
@@ -242,7 +237,7 @@ bool EmissiveMeshRegistry::build_gpu_buffers(
     // Command list is only used for the two uploads above — return it to the
     // allocator pool. Without this, every geometry edit leaked one
     // CommandList (261 edits in a session = 261 leaked command lists).
-    res_alloc().destroy(cmd);
+    res_alloc().release(cmd);
 
     // Bind resources.
     vars["g_Params"] = paramsBuffer;
@@ -280,8 +275,8 @@ bool EmissiveMeshRegistry::build_gpu_buffers(
     // The GPU is done reading the upload buffers (waitForIdle above) — return
     // them to the allocator pool. Without this, every geometry edit leaked
     // two Buffers (work list + params), growing unboundedly across a session.
-    res_alloc().destroy(workListBuffer);
-    res_alloc().destroy(paramsBuffer);
+    res_alloc().release(workListBuffer);
+    res_alloc().release(paramsBuffer);
 
     // --- Build LightBVH (CPU) ---
     // Read back the emissive triangle data from the GPU, compute per-triangle

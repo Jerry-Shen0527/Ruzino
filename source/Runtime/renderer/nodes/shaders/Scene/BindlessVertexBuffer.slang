@@ -85,6 +85,49 @@ StaticVertexData load_vertex(MeshDesc mesh_data, uint vertex_id, ByteAddressBuff
     return data;
 }
 
+// The SBT multiplier is zero for mesh rays. The geometry index is free
+// to identify the 8x8 tile, independently of its instance and material.
+uint sourceTriangle(MeshDesc mesh, uint localID)
+{
+    if ((mesh.flags & uint(MeshFlags::TerrainClusters)) == 0)
+        return localID;
+    uint tile = GeometryIndex();
+    uint width = mesh.rtData;
+    if (width == 0)
+        return tile * 80 + localID; // adaptive mesh, contiguous triangle runs
+    uint row = (tile / width) * 8 + localID / 16;
+    return row * width * 16 + (tile % width) * 16 + localID % 16;
+}
+
+// Recover the envelope normal of the swept sphere, including the two
+// spherical endcaps. Projecting onto the axis alone fails for tapered limbs.
+VertexInfo sweptVertex(MeshDesc mesh, ByteAddressBuffer vb, uint segment)
+{
+    uint addr = mesh.rtData + segment * 32;
+    float4 a = asfloat(vb.Load4(addr));
+    float4 b = asfloat(vb.Load4(addr + 16));
+    float3 p = ObjectRayOrigin() + ObjectRayDirection() * RayTCurrent();
+    float3 d = b.xyz - a.xyz;
+    float dr = b.w - a.w;
+    float t = saturate((dot(p - a.xyz, d) + a.w * dr) /
+                       max(1e-20, dot(d, d) - dr * dr));
+    float3 n = p - (a.xyz + t * d);
+    float3 normal = normalize(mul(n, (float3x3)WorldToObject3x4()));
+    float3 tangent = mul((float3x3)ObjectToWorld3x4(), d);
+    tangent -= dot(normal, tangent) * normal;
+    if (dot(tangent, tangent) < 1e-16)
+        tangent = cross(normal, abs(normal.y) < .95 ? float3(0,1,0) : float3(1,0,0));
+    VertexInfo result = (VertexInfo)0;
+    result.posW = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
+    result.normalW = normal;
+    result.faceNormalW = normal;
+    result.tangentW = float4(normalize(tangent), 1);
+    result.texC = float2(t, .5);
+    result.curveRadius = lerp(a.w, b.w, t);
+    result.subsetMaterialID = uint(-1);
+    return result;
+}
+
 VertexInfo get_interpolated_vertex(
     uint instance_id,
     uint primitive_id,
@@ -99,6 +142,9 @@ VertexInfo get_interpolated_vertex(
     ByteAddressBuffer vertex_buffer =
         t_BindlessBuffers[NonUniformResourceIndex(mesh.bindlessIndex)];
 
+    if ((mesh.flags & uint(MeshFlags::SweptSegments)) != 0)
+        return sweptVertex(mesh, vertex_buffer, primitive_id);
+    primitive_id = sourceTriangle(mesh, primitive_id);
     uint i0 = primitive_id * 3;
     uint i1 = primitive_id * 3 + 1;
     uint i2 = primitive_id * 3 + 2;
@@ -161,6 +207,8 @@ VertexInfo get_interpolated_vertex_simple(
     float2 baricentric2,
     uint subset_material_id)
 {
+    if ((mesh.flags & uint(MeshFlags::SweptSegments)) != 0)
+        return sweptVertex(mesh, vertex_buffer, primitive_id);
     uint i0 = primitive_id * 3;
     uint i1 = primitive_id * 3 + 1;
     uint i2 = primitive_id * 3 + 2;

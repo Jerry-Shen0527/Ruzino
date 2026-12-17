@@ -32,6 +32,7 @@ class Hd_RUZINO_Material;
 /// itself. The actual vertex/index data is read directly from the mesh's
 /// existing bindless vertexBuffer on the GPU (zero CPU→GPU copy).
 struct EmissiveMeshEntry {
+    SdfPath primPath;  ///< Stable ordering key across parallel Hydra syncs.
     uint32_t instanceSlot =
         0xffffffffu;  ///< instance_pool index (== InstanceID())
     uint32_t meshDescIndex =

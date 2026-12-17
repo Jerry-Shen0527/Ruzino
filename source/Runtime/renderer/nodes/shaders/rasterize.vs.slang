@@ -34,6 +34,8 @@ struct VSOutput {
 
     // Material header index — used by the pixel shader to look up the material
     // blob + type from materialHeaderBuffer / the material-type LUT.
+    float2 needleBary : TEXCOORD6;
+    nointerpolation uint spray : TEXCOORD7;
     nointerpolation uint materialID : MATERIAL_ID;
 };
 
@@ -45,6 +47,10 @@ void main(
     var InstanceData =
         instanceDescBuffer[g_InstanceBase.x + i_instanceID];
     var MeshData = meshDescBuffer[InstanceData.geometryID];
+
+    uint corner = i_vertexID % 3u;
+    o_output.needleBary = float2(corner == 1u ? 1.0 : 0.0,corner == 2u ? 1.0 : 0.0);
+    o_output.spray = (MeshData.flags & 0x80u) != 0 ? 1u + (i_vertexID / 3u) % 4u : 0u;
 
     // Get the model matrix for the current instance
     float4x4 modelMatrix = InstanceData.transform;
