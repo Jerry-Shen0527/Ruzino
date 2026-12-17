@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ruzino · 执行记录</title>
+<style>
+:root{color-scheme:dark;--ink:#e9edf2;--dim:#99a7b9;--line:#303a47;--ok:#72e3bb;--hot:#ffa996;--blue:#93bcff}
+*{box-sizing:border-box}
+body{margin:0;background:#10141b;color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+header,nav,.row,.top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header,nav,main{padding:18px 4vw}
+header,nav{border-bottom:1px solid var(--line)}
+header{background:#151b24}
+strong{letter-spacing:.19em;font-size:13px;color:var(--ok)}
+h1,h2,p{margin:0}h1{font-size:19px}h2{font-size:17px}
+small,.dim,code{font-size:12px;color:var(--dim)}
+code,.num{font-family:Consolas,monospace;font-variant-numeric:tabular-nums}
+button{background:#1b222e;border:1px solid var(--line);color:inherit;font:inherit;border-radius:7px;padding:5px 12px;cursor:pointer}
+button:hover,button:focus-visible{border-color:var(--blue)}
+button:disabled{opacity:.4;cursor:default}
+.push{margin-left:auto}.ok{color:var(--ok)}.bad{color:var(--hot)}
+#plane{overflow:auto;max-height:60vh;background-color:#0e131a;background-image:radial-gradient(#283240 1px,transparent 1px);background-size:19px 19px;border-bottom:1px solid var(--line)}
+#flow{width:max-content;min-width:100%;display:flex;justify-content:center;gap:66px;position:relative;padding:48px 4vw}
+#lines{position:absolute;inset:0;pointer-events:none;width:100%;height:100%}
+.col{display:flex;flex-direction:column;justify-content:center;gap:28px}
+.card{width:258px;text-align:left;position:relative;background:#19212d;border-radius:12px;padding:16px;box-shadow:0 5px 14px #0002;overflow-wrap:anywhere}
+.card[aria-pressed=true]{border-color:var(--ok);box-shadow:0 0 0 3px #72e3bb1c}
+.card.failed,.card.missing_input{border-color:var(--hot)}
+.card.not_requested{opacity:.55}
+.card b{font-size:16px}
+.card svg{display:block;background:#121923;border-radius:6px;margin:12px 0;width:100%;height:132px}
+.card p{padding-top:10px;font-size:13px}.top{gap:8px}
+.card .num{color:var(--dim);font-size:12px}
+nav{padding-block:13px}nav button{padding:4px 11px}
+input{accent-color:var(--ok)}
+section{display:grid;grid-template-columns:1fr 1fr;gap:4vw;margin-top:12px}
+article{min-width:0}
+.row{border-bottom:1px solid #26303d;padding:10px 0;align-items:baseline;gap:8px}
+.row>*{overflow-wrap:anywhere}
+.row span{margin-left:auto;max-width:62%;text-align:right}
+.row code{display:block}
+.row button{font-size:12px;color:var(--blue);padding:1px 7px}
+.details{font-size:12px;color:var(--dim);padding:6px 0;overflow-wrap:anywhere}
+main{padding-bottom:42px}
+@media(max-width:760px){section{grid-template-columns:1fr}header .push,nav .push{margin-left:0}#flow{padding:26px 18px;gap:42px}}
+</style>
+<header><strong>RUZINO</strong><h1 id="name"></h1><div class="push" id="status"></div><small id="stats"></small></header>
+<div id="plane"><div id="flow"><svg id="lines"></svg></div></div>
+<nav>
+<button id="prev" aria-label="上一步">←</button><span id="index" class="num"></span><button id="next" aria-label="下一步">→</button>
+<h2 id="selected"></h2><code id="type"></code>
+<label class="push" id="angleLabel">预览视角　<input type="range" id="angle" min="-180" max="180" value="30"></label>
+</nav>
+<main><p class="bad" id="error"></p><section>
+<article><strong>输入</strong><div id="inputs"></div></article>
+<article><strong>输出</strong><div id="outputs"></div></article>
+</section></main>
+<script type="application/json" id="trace">__TRACE_JSON__</script>
+<script>
+const $ = id => document.getElementById(id);
+const report = JSON.parse($("trace").textContent);
+const {nodes, edges} = report;
+const states = {executed:"已执行", cached:"缓存", missing_input:"缺少输入", failed:"失败", not_requested:"未请求"};
+const sources = {default:"默认", script:"脚本", link:"连接", unset:"可选", missing:"缺失"};
+const cards = new Map(), levels = new Map(), columns = [], meshes = [];
+const byId = new Map(nodes.map((n,i)=>[n.id,i]));
+const nameOf = id => nodes[byId.get(id)]?.name ?? String(id);
+const number = v => Number(v.toPrecision(5)).toString();
+const fmt = v => {
+    if (v == null) return "—";
+    if (typeof v === "number") return number(v);
+    if (Array.isArray(v)) return "["+v.map(fmt).join(", ")+"]";
+    if (typeof v !== "object") return String(v);
+    if (v.type) return v.preview_error || v.type;
+    const parts = [["vertices","顶点"],["faces","面"],["points","点"],["curves","曲线"]]
+        .filter(([k])=>k in v).map(([k,label])=>v[k]+" "+label);
+    return parts.join(" · ") || v.components+" 个组件";
+};
+function el(parent, tag, text, cls=""){
+    const item = document.createElement(tag);
+    item.textContent = text;
+    item.className = cls;
+    parent.append(item);
+    return item;
+}
+function svg(parent, tag, attrs){
+    const item = document.createElementNS("http://www.w3.org/2000/svg",tag);
+    for (const [k,v] of Object.entries(attrs)) item.setAttribute(k,v);
+    parent.append(item);
+    return item;
+}
+function preview(canvas,mesh){
+    const rad = +$("angle").value*Math.PI/180, c=Math.cos(rad), s=Math.sin(rad);
+    const pts=mesh.positions.map(([x,y,z])=>[x*c-y*s,(x*s+y*c)*.62-z*.78]);
+    if(!pts.length || !pts.flat().every(Number.isFinite)) return;
+    const xs=pts.map(v=>v[0]), ys=pts.map(v=>v[1]);
+    const x0=Math.min(...xs), y0=Math.min(...ys), w=Math.max(...xs)-x0, h=Math.max(...ys)-y0;
+    const scale=Math.min(198/(w||1e-6),110/(h||1e-6));
+    const coords=pts.map(([x,y])=>[112+(x-x0-w/2)*scale,66+(y-y0-h/2)*scale].join(","));
+    let start=0,d="";
+    for(const count of mesh.counts){
+        const face=mesh.indices.slice(start,start+count).map(i=>coords[i]);
+        if(face.length && face.every(Boolean)) d+="M"+face.join("L")+"Z";
+        start+=count;
+    }
+    canvas.replaceChildren();
+    svg(canvas,"path",{d,stroke:"#8ddcc7","stroke-width":.95,fill:"#53cdae","fill-opacity":.11,"stroke-linejoin":"round"});
+}
+$("name").textContent = report.graph;
+$("status").textContent = report.ok?"运行成功":"运行异常";
+$("status").className = "push "+(report.ok?"ok":"bad");
+const active=nodes.filter(n=>n.status!=="not_requested");
+$("stats").textContent = active.length+" / "+nodes.length+" 节点　·　"+active.filter(n=>n.status==="cached").length+" 缓存　·　CPU "+active.reduce((t,n)=>t+n.cpu_ms,0).toFixed(3)+" ms";
+nodes.forEach((n,i)=>{
+    const parents=edges.filter(e=>e.to===n.id).map(e=>levels.get(e.from)??-1);
+    const level=1+Math.max(-1,...parents);
+    levels.set(n.id,level);
+    const col=columns[level]??=el($("flow"),"div","","col");
+    const card=el(col,"button","","card "+n.status);
+    cards.set(n.id,card);
+    const top=el(card,"div","","top");
+    el(top,"span",String(i+1).padStart(2,"0"),"num");
+    el(top,"b",n.name);
+    el(top,"small",states[n.status],"push "+(n.error?"bad":"ok"));
+    el(card,"code",n.type);
+    const values=Object.values(n.outputs).map(p=>p.value);
+    const mesh=values.find(v=>v?.positions);
+    if(mesh){
+        const canvas=svg(card,"svg",{viewBox:"0 0 224 132"});
+        meshes.push([canvas,mesh]);preview(canvas,mesh);
+    }
+    const summary=n.error||values.map(fmt).join(" · ")||"—";
+    el(card,"p",summary.length>90?summary.slice(0,90)+"…":summary,n.error?"bad":"");
+    if(n.cpu_ms!=null)el(card,"small",n.cpu_ms.toFixed(3)+" ms","num");
+    card.onclick=()=>select(i);
+});
+$("angleLabel").hidden=!meshes.length;
+$("angle").oninput=()=>meshes.forEach(([canvas,mesh])=>preview(canvas,mesh));
+let current=0;
+function lines(){
+    $("lines").replaceChildren();
+    for(const e of edges){
+        const a=cards.get(e.from), b=cards.get(e.to);
+        const x=a.offsetLeft+a.offsetWidth,y=a.offsetTop+a.offsetHeight/2;
+        const u=b.offsetLeft,v=b.offsetTop+b.offsetHeight/2,m=(x+u)/2;
+        const color=[e.from,e.to].includes(nodes[current].id)?"#72e3bb":"#66758b";
+        const line=svg($("lines"),"path",{d:"M"+x+" "+y+" C"+m+" "+y+" "+m+" "+v+" "+u+" "+v,stroke:color,"stroke-width":1.7,fill:"none"});
+        svg(line,"title",{}).textContent=e.output+" → "+e.input;
+        svg($("lines"),"path",{d:"M"+u+" "+v+" l-8 -4 v8 Z",fill:color});
+    }
+}
+function select(i){
+    if(i<0||i>=nodes.length)return;
+    current=i;
+    const n=nodes[i];
+    cards.forEach((card,id)=>card.setAttribute("aria-pressed",id===n.id));
+    cards.get(n.id).scrollIntoView({block:"nearest",inline:"nearest"});
+    $("prev").disabled=i===0;$("next").disabled=i===nodes.length-1;
+    $("index").textContent=(i+1)+" / "+nodes.length;
+    $("selected").textContent=n.name;$("type").textContent=n.type;
+    $("error").textContent=n.error||"";
+    for(const kind of ["inputs","outputs"]){
+        const box=$(kind);
+        box.replaceChildren();
+        if(!Object.keys(n[kind]).length)el(box,"p","—","dim");
+        for(const [key,p] of Object.entries(n[kind])){
+            const row=el(box,"div","","row");
+            const name=el(row,"div",key);
+            el(name,"code",p.type);
+            if(p.from){
+                const [id,port]=p.from;
+                el(row,"button",nameOf(id)+"."+port).onclick=()=>select(byId.get(id));
+            }else if(p.source)el(row,"small",sources[p.source],p.source==="missing"?"bad":"dim");
+            el(row,"span",fmt(p.value),"num");
+            if(p.value?.bounds)el(box,"div","包围盒　"+p.value.bounds.map(fmt).join(" → "),"details");
+        }
+    }
+    lines();
+}
+select(Math.max(0,nodes.findIndex(n=>n.error)));
+new ResizeObserver(lines).observe($("flow"));
+document.addEventListener("keydown",e=>{
+    if(e.target.tagName==="INPUT")return;
+    if(e.key==="ArrowRight")select(current+1);
+    if(e.key==="ArrowLeft")select(current-1);
+});
+</script>
+</html>

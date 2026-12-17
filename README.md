@@ -1,3 +1,8 @@
+## 脚本驱动节点图
+
+已有 Release 构建时，在仓库根目录运行 `python313 scripts/rzgraph.py run scripts/examples/grid.json`。
+命令返回 JSON 结果和可交互的流程图报告。参见[节点发现、执行记录与 USD 示例](docs/graph_workflows.md)。
+
 # Building
 
 Windows 的 CUDA Release SDK 发布在 [GitHub Releases](https://github.com/Jerry-Shen0527/Ruzino/releases)，标签以 `sdk-win-x64-release-cuda-` 开头。将与源码对应的 `SDK.zip` 下载到仓库根目录。在已安装 MSVC、CUDA Toolkit、Vulkan SDK、CMake、Ninja 和 Python 3.13 的机器上，从新检出的仓库根目录运行：

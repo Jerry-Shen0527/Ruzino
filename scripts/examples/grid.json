@@ -1,0 +1,11 @@
+{
+  "name": "网格变换与三角化",
+  "nodes": [
+    {"id": "网格", "type": "create_grid", "inputs": {"resolution": 6, "size": 3}},
+    {"id": "旋转", "type": "transform_geom", "inputs": {
+      "Geometry": {"from": "网格.Geometry"}, "Rotate X": 40, "Rotate Z": 20
+    }},
+    {"id": "三角化", "type": "triangulate", "inputs": {"Input": {"from": "旋转.Geometry"}}}
+  ],
+  "outputs": ["三角化.Ouput"]
+}
