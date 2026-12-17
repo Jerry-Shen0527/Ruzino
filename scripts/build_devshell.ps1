@@ -22,7 +22,9 @@ param(
     # 避免不同 SDK ABI 的 DLL 混进共享 Binaries。
     [string]$OutBinaryDir = "",
     [string]$LogFile = "",
-    [switch]$MachineReadable
+    [switch]$MachineReadable,
+    # Explicit toolchain migration. Regenerate CMake metadata only.
+    [switch]$RefreshToolchain
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,7 +67,33 @@ if (Test-Path $DevShellModule) {
 # ======== Step 2: 检查 build 目录 ========
 $BuildPath = Join-Path $RootDir $BuildDir
 
-if ($Reconfigure -or -not (Test-Path "$BuildPath\build.ninja")) {
+# Keep nvcc's host compiler, standard library and the cached Ninja rules on
+# the same toolset. Only opt in via setup_cuda_msvc.ps1 or its existing cache.
+$portable = Join-Path $RootDir 'build-tools/msvc-14.51/VC/Tools/MSVC/14.51.36231'
+$cache = Join-Path $BuildPath 'CMakeCache.txt'
+$cachedCompiler = if (Test-Path -LiteralPath $cache) {
+    (Select-String -LiteralPath $cache -Pattern '^CMAKE_CXX_COMPILER:FILEPATH=(.*)$').Matches |
+        ForEach-Object { $_.Groups[1].Value }
+}
+$localCompiler = Join-Path $portable 'bin/Hostx64/x64/cl.exe'
+if ($RefreshToolchain -or
+    ($cachedCompiler -and [IO.Path]::GetFullPath($cachedCompiler) -eq [IO.Path]::GetFullPath($localCompiler)) -or
+    (!$cachedCompiler -and (Test-Path -LiteralPath $localCompiler))) {
+    if (!(Test-Path -LiteralPath $localCompiler)) {
+        throw 'Missing local MSVC toolset. Run pwsh -File scripts/setup_cuda_msvc.ps1.'
+    }
+    $env:VCToolsInstallDir = "$portable\"
+    $env:VCToolsVersion = Split-Path $portable -Leaf
+    $env:Path = "$(Split-Path $localCompiler);$env:Path"
+    $env:INCLUDE = "$portable\include;$env:INCLUDE"
+    $env:LIB = "$portable\lib\x64;$env:LIB"
+    $env:LIBPATH = "$portable\lib\x64;$env:LIBPATH"
+    Write-Host "CUDA host toolset: $portable"
+} elseif ($cachedCompiler -and !(Test-Path -LiteralPath $cachedCompiler)) {
+    throw "CMake references a missing compiler: $cachedCompiler. See docs/windows_cuda.md to refresh the build cache."
+}
+
+if ($RefreshToolchain -or $Reconfigure -or -not (Test-Path "$BuildPath\build.ninja")) {
     Write-Host "✓ CMake 配置中..." -ForegroundColor Cyan
     if (-not (Test-Path $BuildPath)) {
         New-Item -ItemType Directory -Path $BuildPath | Out-Null
@@ -86,7 +114,19 @@ if ($Reconfigure -or -not (Test-Path "$BuildPath\build.ninja")) {
     )
     if ($SdkFolder) { $cmakeArgs += "-DSDK_FOLDER=$SdkFolder" }
     if ($OutBinaryDir) { $cmakeArgs += "-DOUT_BINARY_DIR=$OutBinaryDir" }
-    $cmakeArgs += ".."
+    if ($RefreshToolchain) {
+        # A compiler switch requires re-probing CUDA as well as C and C++.
+        # Keep cached dependency checkouts usable offline.
+        $cmakeArgs += "--fresh"
+        if (Test-Path -LiteralPath $cache) {
+            foreach ($entry in (Get-Content -LiteralPath $cache)) {
+                if ($entry -match '^(FETCHCONTENT_SOURCE_DIR_\w+|CMAKE_MAKE_PROGRAM):\w+=(.+)$') {
+                    $cmakeArgs += "-D$($Matches[1])=$($Matches[2])"
+                }
+            }
+        }
+    }
+    $cmakeArgs += @("-S", $RootDir, "-B", $BuildPath)
     cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) {
         Write-Host "✗ CMake 配置失败" -ForegroundColor Red
@@ -119,7 +159,13 @@ if ($Clean) {
 
 Write-Host "✓ 构建中..." -ForegroundColor Cyan
 $buildArgs = @('--build', '.')
-if ($Target) { $buildArgs += @('--target', $Target) }
+# One DevShell / Ninja invocation can build a related set of tests or plugins.
+# Example: -Target nodes_core_test,nodes_exec_test,socket_group_bugs_test
+if ($Target) {
+    $targets = @($Target -split ',' | ForEach-Object { $_.Trim() })
+    if ($targets -contains '') { throw "Empty build target" }
+    $buildArgs += @('--target') + $targets
+}
 # Windows 符号构建同时运行大量编译器进程时可能出现瞬时失败。
 # 优先接受调用方设置的 CMAKE_BUILD_PARALLEL_LEVEL。
 if ($BuildType -eq 'RelWithDebInfo' -and -not $env:CMAKE_BUILD_PARALLEL_LEVEL) {
