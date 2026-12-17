@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>林间栈桥 · Ruzino Geometry</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0d171b;color:#e9eff0;font:15px/1.6 "Microsoft YaHei",sans-serif}
+main{margin:auto;max-width:1430px;padding:2.8vw}
+header,nav,footer{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #34474b;padding-bottom:18px}
+small,code{color:#acc5c6;font:14px Consolas,monospace;letter-spacing:.06em}
+h1{font-size:26px;font-weight:520;margin:0}
+a{color:#8fdac7;text-decoration:none}
+button,select,input{background:#17282e;color:#e5efec;border:1px solid #38535b;padding:7px 10px;font:inherit;border-radius:5px;min-width:0}
+button,select{cursor:pointer}button:hover,a:hover{color:#ffc982}
+button[aria-pressed=true],#save{background:#fbcb8a;color:#131a1e}
+article{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(295px,1fr);gap:2vw;margin-top:24px}
+aside{padding:0 8px;min-width:0}
+img{display:block;width:100%;border-radius:5px}
+nav{margin:14px 0 22px;gap:8px}
+#scene{margin-left:auto}
+h2{font-size:21px;margin:4px 0 0;color:#ffe0b5}
+p{color:#a8bfc4;margin:10px 0 14px}
+label{display:grid;grid-template-columns:108px 1fr;align-items:center;gap:8px;margin:8px 0;font:14px Consolas,monospace;color:#b8d0cf}
+select{width:100%}input{font:15px Consolas,monospace}
+label.expr{display:block}label.expr input{display:block;margin-top:4px;width:100%}
+#pins{max-height:520px;overflow:auto;padding-right:5px}
+#near{display:flex;gap:8px;flex-wrap:wrap}#near button{font:14px Consolas,monospace;text-align:left}
+canvas{display:block;width:100%;background:#102024;border-radius:6px;margin-top:12px}
+footer{margin:24px 0 10px;padding-top:16px;border-top:1px solid #34474b}
+#save{margin-left:auto}
+#species{display:flex;gap:10px;flex-wrap:wrap}
+#species button{border-top:3px solid var(--key);font-variant-numeric:tabular-nums}
+#species button[aria-pressed=true]{background:#1b3436;color:#eff5f4}
+#species button[aria-pressed=false]{opacity:.52}
+#cases{margin:12px 0}#cooks{font-size:13px}
+@media(max-width:850px){article{grid-template-columns:1fr}aside{padding:0}header{gap:6px}#pins{max-height:none}}
+</style>
+<main>
+<header><h1>林间栈桥　<small>RUZINO / GEOMETRY</small></h1><small id="stats"></small></header>
+<article>
+<div><a id="full"><img id="image" alt="栈桥的离线渲染"></a>
+<nav><!--shots--><a id="scene">场景 USDC ↗</a></nav>
+<section id="experiments" hidden><h2>林地干预实验</h2>
+<p>每项实验都从同一个现场开始。下图显示栈桥附近的实测点位，数量统计覆盖整片地形。上方为原始林地的渲染。</p>
+<nav id="cases"></nav><div id="species"></div><p id="cooks"></p></section>
+<section><h2>场景中的 Prim</h2><p id="summary"></p>
+<div id="parts" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+<p><a id="smallGraph"></a></p></section>
+<h2>顺着连线看</h2><p>选择一个相邻节点。箭头指向数据流动的方向。</p><div id="near"></div>
+<div id="plan"><h2 style="margin-top:22px">从上方看林地</h2>
+<canvas id="map" width="1200" height="460" aria-label="树木位置和路径平面图"></canvas>
+<p id="legend"></p><button id="centre">调整中心线</button>
+<button id="straight">拉直</button> <button id="curve">加大弯度</button></div></div>
+<aside><select aria-label="选择建模节点" id="pick"></select>
+<h2 id="title"></h2><code id="kind"></code><p id="intro"></p>
+<div id="pins"></div></aside></article>
+<footer><a href="trail.json">原始节点图 ↗</a><button id="reset">还原参数</button><button id="save">下载修改后的 JSON</button></footer>
+<p>这里显示预渲染镜头。右侧编辑的是建图参数，导出后再按 Prim 拆分执行。参数编辑只修改本页内存中的节点图。将下载的文件放在 Binaries/Release 下，执行以下命令重新生成场景。</p>
+<code>python313 ../../source/tests/procedural_trail.py --graph trail-edit.json --out test_output/trail_edit</code>
+</main>
+<script>
+const original = __TRAIL_GRAPH__
+let g=structuredClone(original)
+const id=k=>document.getElementById(k)
+const ids=Object.keys(g.nodes_info).sort((a,b)=>a-b)
+const stands=__STANDS__
+const study=__STUDY__
+let current=0
+const colors=['#65a794','#4d8599','#b3da85','#76db6c','#f5c66b','#ce814b']
+const species=['近岸成树','远处成树','幼树','蕨类','莎草','矮草']
+const enabled=species.map(()=>true)
+function inspect(i){
+ current=i
+ const run=study[i]
+ id('cases').replaceChildren()
+ id('species').replaceChildren()
+ study.forEach((r,j)=>{
+   const b=document.createElement('button')
+   b.textContent=r.title
+   b.setAttribute('aria-pressed',String(j===i))
+   b.onclick=()=>inspect(j)
+   id('cases').append(b)
+ })
+ run.counts.forEach((n,j)=>{
+   const b=document.createElement('button')
+   const delta=n-study[0].counts[j]
+   b.style.setProperty('--key',colors[j])
+   b.textContent=species[j]+' '+n+(delta?' ('+(delta>0?'+':'')+delta+')':'')
+   b.setAttribute('aria-pressed',String(enabled[j]))
+   b.onclick=()=>{enabled[j]=!enabled[j];inspect(i)}
+   id('species').append(b)
+ })
+ id('cooks').textContent='执行了 '+run.cooks.length+' 张图 · '+run.cooks.join(' / ')
+ plan()
+}
+function plan(){
+ const c=id('map').getContext('2d')
+ c.clearRect(0,0,1200,460)
+ const layers=study.length?study[current].layers:stands
+ for(const b of [1,0,2,5,4,3]){
+   if(!layers[b]||!enabled[b])continue
+   c.fillStyle=colors[b]+(b<3?'80':'c0')
+   for(const [x,z,s] of layers[b]){
+     c.beginPath();c.arc(210-z*19,195+x*19,s*[14,19,6,3.4,2.5,1.55][b],0,Math.PI*2);c.fill()
+   }
+ }
+ const fields=Object.values(g.nodes_info[ids[0]].inputs).map(k=>g.sockets_info[k])
+ const get=name=>fields.find(p=>p.identifier===name).value
+ const preview=get('X')==='a*(1-cos(b*u))' && get('Z')==='8-c*u'
+ if(preview){
+   c.beginPath()
+   for(let i=0;i<=250;i++){
+     const u=i/250
+     c.lineTo(210-19*(8-get('C')*u),195+19*get('A')*(1-Math.cos(get('B')*u)))
+   }
+   c.strokeStyle='#ffc98235';c.lineWidth=46;c.stroke()
+   c.strokeStyle='#ffcd8b';c.lineWidth=4;c.stroke()
+ }
+ id('legend').textContent=study.length?'点选物种可隐藏或显示点位。橙线预览路径，点位大小表示实例缩放。':'近树 '+stands[0].length+' · 远树 '+stands[1].length+' · 幼树 '+stands[2].length+'。树位来自完整场景，画面只显示栈桥周边。'+(preview?'橙线预览当前弯道。树位和渲染图需重新生成。':'自定义公式需重新生成场景。')
+}
+function bend(amount){
+ const pins=Object.values(g.nodes_info[ids[0]].inputs).map(k=>g.sockets_info[k])
+ pins.find(p=>p.identifier==='A').value=amount
+ show(ids[0])
+}
+id('straight').onclick=()=>bend(0)
+id('curve').onclick=()=>bend(4)
+id('centre').onclick=()=>show(ids[0])
+const owners={}
+for(const key of ids){
+ const n=g.nodes_info[key]
+ id('pick').add(new Option(g.labels[key]+'  /  '+n.id_name,key))
+ for(const socket of [...Object.values(n.inputs),...Object.values(n.outputs)]) owners[socket]=key
+}
+id('stats').textContent=ids.length+' RECIPE NODES    /    '+Object.keys(g.links_info).length+' LINKS'
+const intro={
+ geometry_formula:'u、v 是归一化参数，i、j 是列号和行号。a、b、c 对应三个数值输入。r 每个点变化，s 每行变化。使用 tau 表示一整圈。',
+ terrain_habitat:'用实际水面和地形计算水线高差、坡度、汇水面积与湿度。Rainfall 调整土壤湿润度，Patch Size 控制斑块尺度。',
+ terrain_influence:'把树冠投影回地面。Radius 是原型半径，Use Width 可让它随个体缩放。相同名字的遮盖率逐层叠加。',
+ terrain_population:'Rule 可以读取 x、y、z 和地形顶点字段。Rule 乘以 Density 后限定在 0 到 1。Min Distance 控制同一批植物的最小间隔。',
+ plant_rosette:'Leaflets 为零时生成折叠的长叶。增加它可在每根叶轴两侧长出成对的小叶。',
+ terrain_grade:'沿中心线调整河床的高度。Half Width 控制河床半宽，Falloff 控制两岸过渡距离。',
+ curve_array:'按路径弧长布置物体。Side 表示横向偏移，Lift 表示高度。Roll Jitter 单位为度。',
+ tree_conifer:'改变树冠、垂枝和轮生枝层数。Detail 只改变枝叶细节。',
+ terrain_scatter_points:'按地形坡度和路径距离筛选位置。改变密度时也可以调整最小间距。'
+}
+const parts=__PARTS__
+const views=__SHOTS__
+const groups=Object.keys(parts)
+const member=k=>groups.find(name=>parts[name].labels.includes(g.labels[k]))
+function linkParts(key){
+ const name=member(key)
+ const box=id('parts')
+ box.replaceChildren()
+ if(!name)return
+ id('smallGraph').textContent='/Trail/'+name+' · '+parts[name].size+' 节点 ↗'
+ id('smallGraph').href='graphs/'+name+'.json'
+ for(const group of groups){
+  const b=document.createElement('button')
+  const up=parts[name].upstream.includes(group),down=parts[group].upstream.includes(name)
+  b.textContent=(up?'← ':down?'→ ':'')+group
+  b.setAttribute('aria-pressed',String(group===name))
+  b.onclick=()=>show(ids.find(k=>member(k)===group))
+  box.append(b)
+ }
+ id('summary').textContent=groups.length+' 张独立图 · '+groups.reduce((n,k)=>n+parts[k].size,0)+' 个运行节点。← 上游输入　→ 下游使用'
+}
+function show(key){
+ linkParts(key)
+ const n=g.nodes_info[key]
+ id('pick').value=key
+ id('title').textContent=g.labels[key]
+ id('kind').textContent=n.id_name+'   #'+key
+ id('intro').textContent=key===ids[0]?'试试把 A 从 2.5 改成 0，让整条栈桥变直。B 控制弯曲频率，C 控制纵向长度。':intro[n.id_name]||'从相邻节点继续查看上游输入和下游输出。'
+ const pins=id('pins'),near=id('near')
+ pins.replaceChildren();near.replaceChildren()
+ for(const slot of Object.values(n.inputs)){
+  const s=g.sockets_info[slot]
+  if(!('value' in s))continue
+  const label=document.createElement('label'),input=document.createElement('input')
+  label.textContent=s.identifier
+  const kind=typeof s.value
+  if(kind==='boolean'){input.type='checkbox';input.checked=s.value}
+  else if(kind==='number'){input.type='number';input.step=s.id_name==='int'?'1':'any';input.value=s.value}
+  else {input.value=s.value;label.className='expr'}
+  if(n.id_name==='write_usd')input.readOnly=true
+  input.onchange=()=>{
+    if(kind==='number'&&(!input.checkValidity()||!input.value)){input.value=s.value;return}
+    s.value=kind==='boolean'?input.checked:kind==='number'?Number(input.value):input.value
+    plan()
+  }
+  label.append(input);pins.append(label)
+ }
+ for(const {StartPinID:a,EndPinID:b} of Object.values(g.links_info)){
+  if(owners[a]!==key&&owners[b]!==key)continue
+  const into=owners[b]===key,other=owners[into?a:b]
+  const button=document.createElement('button')
+  button.textContent=(into?'← ':'→ ')+g.labels[other]+' · '+g.sockets_info[into?b:a].identifier
+  button.onclick=()=>show(other);near.append(button)
+ }
+ pins.scrollTop=0
+ plan()
+}
+function look(k){
+ for(const name of views)id(name).setAttribute('aria-pressed',String(k===name))
+ id('full').href=id('image').src='final/'+k+'_dxr_0000.png'
+ id('scene').href=k+'.usdc'
+}
+id('pick').onchange=e=>show(e.target.value)
+id('reset').onclick=()=>{g=structuredClone(original);show(id('pick').value)}
+id('save').onclick=()=>{
+ const a=document.createElement('a')
+ a.download='trail-edit.json'
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(g,null,2)],{type:'application/json'}))
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+}
+for(const k of views)id(k).onclick=()=>look(k)
+if(study.length){
+ id('experiments').hidden=false
+ id('experiments').append(id('plan'))
+ inspect(0)
+}
+show(study.length?ids.find(k=>g.labels[k]==='Fern sites'):ids[0]);look(views[0])
+</script></html>
